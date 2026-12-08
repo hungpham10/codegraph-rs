@@ -863,6 +863,12 @@ pub struct FlowStep {
     /// Điều kiện nhánh / điều kiện throw (nếu có).
     #[serde(default)]
     pub condition: Option<String>,
+    /// Vị trí call-site trong chain của caller (để join Call với Return).
+    #[serde(default)]
+    pub call_pos: Option<usize>,
+    /// Biến nhận kết quả call (let x = f() -> x).
+    #[serde(default)]
+    pub into_var: Option<String>,
 }
 
 /// Một full-flow path hoàn chỉnh từ hàm start đến hàm target.
