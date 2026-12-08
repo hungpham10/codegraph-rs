@@ -725,8 +725,8 @@ fn catch_matches(thrown: Option<&str>, handler: Option<&str>) -> bool {
 struct SimFrame {
     func_id: u64,
     chain: Vec<u64>,
-    /// position → (tên call, line, condition) — loại record nhãn nhánh.
-    calls: HashMap<usize, (String, u32, Option<String>)>,
+    /// position → (tên call, line, condition, into_var) — loại record nhãn nhánh.
+    calls: HashMap<usize, (String, u32, Option<String>, Option<String>)>,
     /// position → nhãn marker (điều kiện if, case, exception type...).
     labels: HashMap<usize, String>,
     pos: usize,
@@ -752,7 +752,17 @@ impl SimFrame {
                 .calls
                 .iter()
                 .filter(|c| !c.to_name.is_empty())
-                .map(|c| (c.position, (c.to_name.clone(), c.line, c.condition.clone())))
+                .map(|c| {
+                    (
+                        c.position,
+                        (
+                            c.to_name.clone(),
+                            c.line,
+                            c.condition.clone(),
+                            c.into_var.clone(),
+                        ),
+                    )
+                })
                 .collect(),
             labels: fr
                 .branch_labels
@@ -3145,6 +3155,8 @@ impl GraphIndex {
                 action: TraceAction::Call,
                 stack_depth: 1,
                 condition: None,
+                call_pos: None,
+                into_var: None,
             });
 
             self.run_flow_sim(
@@ -3180,27 +3192,123 @@ impl GraphIndex {
                 ))
                 .await;
 
-                for call_path in paths_to_target
-                    .into_iter()
-                    .take(max_paths - all_paths.len())
-                {
-                    // Steps từ call path
-                    let mut base_steps: Vec<FlowStep> = Vec::new();
-                    for (i, &sid) in call_path.iter().enumerate() {
-                        let sym = self.symbols.get(&sid);
-                        base_steps.push(FlowStep {
-                            symbol_id: sid,
-                            symbol_name: sym.map(|s| s.name.clone()).unwrap_or_default(),
-                            file: sym.map(|s| s.file.clone()).unwrap_or_default(),
-                            line: sym.map(|s| s.line).unwrap_or(0),
-                            action: TraceAction::Call,
-                            stack_depth: i + 1,
-                            condition: None,
-                        });
-                    }
+                // Cache flow() per caller to get call-site lines/positions
+                let mut flow_cache: HashMap<u64, Option<FlowResult>> = HashMap::new();
 
+                // For each symbol-level call path, expand to all call-site variants
+                // One caller may call the same callee at multiple positions (call-site identity)
+                let mut expanded_paths: Vec<Vec<FlowStep>> = Vec::new();
+
+                for call_path in paths_to_target {
+                    if expanded_paths.len() >= max_paths {
+                        break;
+                    }
+                    // Build prefix steps for the first hop
+                    let mut prefixes: Vec<Vec<FlowStep>> = vec![Vec::new()];
+                    for i in 0..call_path.len() - 1 {
+                        let caller_sid = call_path[i];
+                        let callee_sid = call_path[i + 1];
+                        let caller_flow = match flow_cache.get(&caller_sid) {
+                            Some(r) => r.clone(),
+                            None => {
+                                let r = self.flow(caller_sid).await.ok();
+                                flow_cache.insert(caller_sid, r.clone());
+                                r
+                            }
+                        };
+                        // Find ALL call sites from caller to this callee (owned data)
+                        let call_sites: Vec<(u32, usize)> = if let Some(fr) = &caller_flow {
+                            fr.calls
+                                .iter()
+                                .filter(|c| c.to_id == Some(callee_sid))
+                                .map(|c| (c.line, c.position))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut new_prefixes = Vec::new();
+                        for prefix in prefixes {
+                            if call_sites.is_empty() {
+                                // Fallback: no call-site info, use symbol
+                                let sym = self.symbols.get(&caller_sid);
+                                let mut p = prefix.clone();
+                                p.push(FlowStep {
+                                    symbol_id: caller_sid,
+                                    symbol_name: sym.map(|s| s.name.clone()).unwrap_or_default(),
+                                    file: sym.map(|s| s.file.clone()).unwrap_or_default(),
+                                    line: sym.map(|s| s.line).unwrap_or(0),
+                                    action: TraceAction::Call,
+                                    stack_depth: i + 1,
+                                    condition: None,
+                                    call_pos: None,
+                                    into_var: None,
+                                });
+                                new_prefixes.push(p);
+                            } else {
+                                for (line, pos) in &call_sites {
+                                    // Get into_var from FlowCall at this position
+                                    let into_var = if let Some(fr) = &caller_flow {
+                                        fr.calls
+                                            .iter()
+                                            .find(|c| {
+                                                c.to_id == Some(callee_sid) && c.position == *pos
+                                            })
+                                            .and_then(|c| c.into_var.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let sym = self.symbols.get(&caller_sid);
+                                    let mut p = prefix.clone();
+                                    p.push(FlowStep {
+                                        symbol_id: caller_sid,
+                                        symbol_name: sym
+                                            .map(|s| s.name.clone())
+                                            .unwrap_or_default(),
+                                        file: sym.map(|s| s.file.clone()).unwrap_or_default(),
+                                        line: *line,
+                                        action: TraceAction::Call,
+                                        stack_depth: i + 1,
+                                        condition: None,
+                                        call_pos: Some(*pos),
+                                        into_var,
+                                    });
+                                    new_prefixes.push(p);
+                                }
+                            }
+                        }
+                        prefixes = new_prefixes;
+                        if prefixes.len() > max_paths {
+                            prefixes.truncate(max_paths);
+                        }
+                    }
+                    // Add the target itself as the final step in each prefix
+                    let target_sym = self.symbols.get(&target_id);
+                    for mut p in prefixes {
+                        p.push(FlowStep {
+                            symbol_id: target_id,
+                            symbol_name: target_sym.map(|s| s.name.clone()).unwrap_or_default(),
+                            file: target_sym.map(|s| s.file.clone()).unwrap_or_default(),
+                            line: target_sym.map(|s| s.line).unwrap_or(0),
+                            action: TraceAction::Call,
+                            stack_depth: call_path.len(),
+                            condition: None,
+                            call_pos: None,
+                            into_var: None,
+                        });
+                        expanded_paths.push(p);
+                        if expanded_paths.len() >= max_paths {
+                            break;
+                        }
+                    }
+                }
+
+                for base_steps in expanded_paths {
                     // Trace nội bộ target (descend vào callee, throw→catch...)
-                    let base_callers = call_path[..call_path.len() - 1].to_vec();
+                    let base_callers = base_steps
+                        .iter()
+                        .take(base_steps.len() - 1)
+                        .map(|s| s.symbol_id)
+                        .collect::<Vec<_>>();
                     self.run_flow_sim(
                         target_id,
                         &flow,
@@ -3295,86 +3403,6 @@ impl GraphIndex {
         }
     }
 
-    /// DFS tìm tất cả call path từ `start_id` đến `target_id` trên call graph
-    /// (dùng `callees`). `visited` tránh cycle. Giới hạn `max_depth` hop.
-    #[allow(dead_code)]
-    async fn find_call_paths(
-        &self,
-        start_id: u64,
-        target_id: u64,
-        max_depth: usize,
-        max_paths: usize,
-    ) -> Result<Vec<Vec<u64>>> {
-        let mut paths: Vec<Vec<u64>> = Vec::new();
-        let mut current: Vec<u64> = vec![start_id];
-        let mut visited: HashSet<u64> = HashSet::from([start_id]);
-
-        self.dfs_call_paths(
-            start_id,
-            target_id,
-            0,
-            max_depth,
-            max_paths,
-            &mut current,
-            &mut visited,
-            &mut paths,
-        )
-        .await?;
-
-        Ok(paths)
-    }
-
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    async fn dfs_call_paths(
-        &self,
-        current_id: u64,
-        target_id: u64,
-        depth: usize,
-        max_depth: usize,
-        max_paths: usize,
-        current: &mut Vec<u64>,
-        visited: &mut HashSet<u64>,
-        paths: &mut Vec<Vec<u64>>,
-    ) -> Result<()> {
-        if paths.len() >= max_paths {
-            return Ok(());
-        }
-        if depth > max_depth {
-            return Ok(());
-        }
-        if current_id == target_id && current.len() > 1 {
-            paths.push(current.clone());
-            return Ok(());
-        }
-
-        let callees = self.callees(current_id).await?;
-        for callee in &callees {
-            let cid = callee.id;
-            if visited.contains(&cid) {
-                continue;
-            }
-            visited.insert(cid);
-            current.push(cid);
-            Box::pin(self.dfs_call_paths(
-                cid,
-                target_id,
-                depth + 1,
-                max_depth,
-                max_paths,
-                current,
-                visited,
-                paths,
-            ))
-            .await?;
-            current.pop();
-            visited.remove(&cid);
-        }
-
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn run_flow_sim(
         &self,
@@ -3475,6 +3503,8 @@ impl GraphIndex {
                         action: TraceAction::Return,
                         stack_depth: d,
                         condition: None,
+                        call_pos: None,
+                        into_var: None,
                     });
                     if st.frames.is_empty() {
                         paths.push(FullFlowPath {
@@ -3502,6 +3532,8 @@ impl GraphIndex {
                             action: TraceAction::Return,
                             stack_depth: d,
                             condition: None,
+                            call_pos: None,
+                            into_var: None,
                         });
                         if st.frames.is_empty() {
                             paths.push(FullFlowPath {
@@ -3527,6 +3559,8 @@ impl GraphIndex {
                                 action: TraceAction::Throw,
                                 stack_depth: d,
                                 condition: thrown_label.clone(),
+                                call_pos: None,
+                                into_var: None,
                             });
                         }
                         // Unwind: tìm frame có handler khớp exception type; hết
@@ -3575,6 +3609,8 @@ impl GraphIndex {
                                         action: TraceAction::Throw,
                                         stack_depth: d,
                                         condition: Some("unwound".into()),
+                                        call_pos: None,
+                                        into_var: None,
                                     });
                                     // Caller có try bọc call site khớp type?
                                     let fr = match flow_cache.get(&cid) {
@@ -3663,6 +3699,8 @@ impl GraphIndex {
                                 action: TraceAction::Throw,
                                 stack_depth: d,
                                 condition: Some("unwound".into()),
+                                call_pos: None,
+                                into_var: None,
                             });
                         }
                         if caught {
@@ -3694,6 +3732,8 @@ impl GraphIndex {
                                 action: TraceAction::Branch,
                                 stack_depth: d,
                                 condition,
+                                call_pos: None,
+                                into_var: None,
                             }
                         };
                         // Fork nhánh false: vào thẳng else body (sau IF_FALSE,
@@ -3765,6 +3805,12 @@ impl GraphIndex {
                         let next_is_return =
                             f0.chain.get(pos + 1).is_none_or(|&e| e == MARKER_RETURN);
                         let leaf = f0.leaf_pending;
+                        // Extract call info before mutating f0
+                        let call_pos = Some(pos);
+                        let into_var = f0
+                            .calls
+                            .get(&(pos + 1))
+                            .and_then(|(_, _, _, iv)| iv.clone());
                         let f0 = st.frames.last_mut().unwrap();
                         f0.leaf_pending = false;
                         if !next_is_return && !leaf {
@@ -3781,6 +3827,8 @@ impl GraphIndex {
                                 action: TraceAction::Return,
                                 stack_depth: d,
                                 condition: None,
+                                call_pos,
+                                into_var,
                             });
                         }
                         let f = st.frames.last_mut().unwrap();
@@ -3806,6 +3854,8 @@ impl GraphIndex {
                             action: TraceAction::Loop,
                             stack_depth: d,
                             condition: label,
+                            call_pos: None,
+                            into_var: None,
                         });
                         let f = st.frames.last_mut().unwrap();
                         f.loops.push((pos, back));
@@ -3838,6 +3888,8 @@ impl GraphIndex {
                                     action: TraceAction::Loop,
                                     stack_depth: d,
                                     condition: Some("max_iter".into()),
+                                    call_pos: None,
+                                    into_var: None,
                                 });
                                 let f = st.frames.last_mut().unwrap();
                                 f.loops.pop();
@@ -3913,6 +3965,8 @@ impl GraphIndex {
                                 action: TraceAction::Branch,
                                 stack_depth: d,
                                 condition: label,
+                                call_pos: None,
+                                into_var: None,
                             });
                             let k = state_key(&cst);
                             if seen.insert(k) {
@@ -3971,12 +4025,12 @@ impl GraphIndex {
                     f.calls
                         .get(&pos)
                         .cloned()
-                        .unwrap_or_else(|| (String::new(), 0, None)),
+                        .unwrap_or_else(|| (String::new(), 0, None, None)),
                 )
             };
             if is_leaf {
                 // Leaf: unresolved / self — record từ call records.
-                let (name, line, cond) = call_info;
+                let (name, line, cond, into_var) = call_info;
                 let d = st.base_depth + st.frames.len() + 1;
                 st.steps.push(FlowStep {
                     symbol_id: 0,
@@ -3986,6 +4040,8 @@ impl GraphIndex {
                     action: TraceAction::Call,
                     stack_depth: d,
                     condition: cond,
+                    call_pos: Some(pos),
+                    into_var,
                 });
                 let f = st.frames.last_mut().unwrap();
                 f.leaf_pending = true; // CALL_EXIT sẽ không ghi Return (leaf)
@@ -4051,12 +4107,14 @@ impl GraphIndex {
         };
         let fr = fr.filter(|fr| fr.chain.len() <= MAX_DESCEND_CHAIN);
         let sym = self.symbols.get(&callee);
+        // Get into_var from call info at pos+1 (CALL_EXIT position)
+        let into_var = f.calls.get(&(pos + 1)).and_then(|(_, _, _, iv)| iv.clone());
         st.steps.push(FlowStep {
             symbol_id: callee,
             symbol_name: sym.map(|s| s.name.clone()).unwrap_or_else(|| {
                 f.calls
                     .get(&(pos + 1))
-                    .map(|(n, _, _)| n.clone())
+                    .map(|(n, _, _, _)| n.clone())
                     .unwrap_or_default()
             }),
             file: sym.map(|s| s.file.clone()).unwrap_or_default(),
@@ -4064,12 +4122,15 @@ impl GraphIndex {
             action: TraceAction::Call,
             stack_depth: d,
             condition: None,
+            call_pos: Some(pos),
+            into_var,
         });
         let f = st.frames.last_mut().unwrap();
         match fr.filter(|fr| fr.chain.len() > 1) {
             Some(fr) => {
-                // Descend: caller dừng tại phần tử callee id, resume ở CALL_EXIT.
-                f.pos = pos + 1;
+                // Descend: caller dừng SAU CALLEE (pos+2), ở CALL_EXIT.
+                // pos+1 là chính callee id — nếu không nhảy qua, re-enter cùng call.
+                f.pos = pos + 2;
                 st.frames.push(SimFrame::from_flow(callee, &fr));
             }
             None => {
