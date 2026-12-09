@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
 use std::path::PathBuf;
 
-use codegraph_graph::diff::parse_unified_diff;
+use codegraph_graph::parse_unified_diff;
 use codesmell::engine::{evaluate, CheckScope};
 use codesmell::guide;
 use codesmell::index::build_index;

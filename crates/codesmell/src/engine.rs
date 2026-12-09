@@ -2,7 +2,7 @@
 //! produce a sorted report.
 
 use codegraph_core::SymbolKind;
-use codegraph_graph::{diff::ParsedDiff, GraphIndex};
+use codegraph_graph::{GraphIndex, ParsedDiff};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
