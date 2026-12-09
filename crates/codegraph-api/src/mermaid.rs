@@ -795,6 +795,7 @@ mod tests {
             is_new_var: false,
             resolved_via: codegraph_core::ResolutionKind::default(),
             candidate_names: Vec::new(),
+            candidate_ids: Vec::new(),
         }
     }
 

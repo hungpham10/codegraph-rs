@@ -83,6 +83,7 @@ use tokio::sync::RwLock;
 mod bloom;
 mod diff;
 mod embeddings;
+mod flow;
 mod lru;
 mod meminfo;
 mod memtrack;
@@ -102,6 +103,12 @@ pub use crate::diff::{FileDiff, Hunk, ParsedDiff, parse_unified_diff};
 #[cfg(feature = "fastembed")]
 pub use crate::embeddings::warm_model_cache;
 pub use crate::embeddings::{EmbeddingConfig, set_embedding_config};
+pub use crate::flow::{
+    ExceptionRecord as FlowException, ExceptionType as FlowExceptionType,
+    ExecutionSlice as FlowSlice, ExplorationBudget as FlowBudget, FlowExplorer as FlowEngine,
+    PartialReason as FlowPartialReason, SliceStatus as FlowSliceStatus, SliceStep as FlowSliceStep,
+    SliceStepKind as FlowStepKind,
+};
 pub use crate::meminfo::{MemTracker, fmt_bytes, peak_rss_bytes, rss_bytes};
 pub use crate::memtrack::MemBreakdown;
 
@@ -721,12 +728,21 @@ fn catch_matches(thrown: Option<&str>, handler: Option<&str>) -> bool {
 
 // ── State model ──
 
+/// Metadata của một call-site (hoặc record nhãn nhánh) trong chain.
+#[derive(Clone)]
+struct CallMeta {
+    name: String,
+    line: u32,
+    condition: Option<String>,
+    into_var: Option<String>,
+}
+
 #[derive(Clone)]
 struct SimFrame {
     func_id: u64,
     chain: Vec<u64>,
-    /// position → (tên call, line, condition, into_var) — loại record nhãn nhánh.
-    calls: HashMap<usize, (String, u32, Option<String>, Option<String>)>,
+    /// position → metadata của call/record nhãn nhánh tại vị trí đó.
+    calls: HashMap<usize, CallMeta>,
     /// position → nhãn marker (điều kiện if, case, exception type...).
     labels: HashMap<usize, String>,
     pos: usize,
@@ -755,12 +771,12 @@ impl SimFrame {
                 .map(|c| {
                     (
                         c.position,
-                        (
-                            c.to_name.clone(),
-                            c.line,
-                            c.condition.clone(),
-                            c.into_var.clone(),
-                        ),
+                        CallMeta {
+                            name: c.to_name.clone(),
+                            line: c.line,
+                            condition: c.condition.clone(),
+                            into_var: c.into_var.clone(),
+                        },
                     )
                 })
                 .collect(),
@@ -3066,6 +3082,7 @@ impl GraphIndex {
                             .iter()
                             .filter_map(|&cid| self.symbols.get(&cid).map(|s| s.name.clone()))
                             .collect(),
+                        candidate_ids: rec.candidates.clone(),
                     });
                 }
                 continue;
@@ -3096,6 +3113,7 @@ impl GraphIndex {
                             .collect()
                     })
                     .unwrap_or_default(),
+                candidate_ids: rec.map(|r| r.candidates.clone()).unwrap_or_default(),
             });
         }
 
@@ -3805,12 +3823,9 @@ impl GraphIndex {
                         let next_is_return =
                             f0.chain.get(pos + 1).is_none_or(|&e| e == MARKER_RETURN);
                         let leaf = f0.leaf_pending;
-                        // Extract call info before mutating f0
-                        let call_pos = Some(pos);
-                        let into_var = f0
-                            .calls
-                            .get(&(pos + 1))
-                            .and_then(|(_, _, _, iv)| iv.clone());
+                        // Call-site identity is the callee slot, matching Call steps.
+                        let call_pos = Some(pos.saturating_sub(1));
+                        let into_var = f0.calls.get(&(pos - 1)).and_then(|m| m.into_var.clone());
                         let f0 = st.frames.last_mut().unwrap();
                         f0.leaf_pending = false;
                         if !next_is_return && !leaf {
@@ -4022,15 +4037,22 @@ impl GraphIndex {
                 let f = st.frames.last().unwrap();
                 (
                     callee == 0 || callee == f.func_id || is_marker(callee),
-                    f.calls
-                        .get(&pos)
-                        .cloned()
-                        .unwrap_or_else(|| (String::new(), 0, None, None)),
+                    f.calls.get(&pos).cloned().unwrap_or_else(|| CallMeta {
+                        name: String::new(),
+                        line: 0,
+                        condition: None,
+                        into_var: None,
+                    }),
                 )
             };
             if is_leaf {
                 // Leaf: unresolved / self — record từ call records.
-                let (name, line, cond, into_var) = call_info;
+                let CallMeta {
+                    name,
+                    line,
+                    condition: cond,
+                    into_var,
+                } = call_info;
                 let d = st.base_depth + st.frames.len() + 1;
                 st.steps.push(FlowStep {
                     symbol_id: 0,
@@ -4108,13 +4130,13 @@ impl GraphIndex {
         let fr = fr.filter(|fr| fr.chain.len() <= MAX_DESCEND_CHAIN);
         let sym = self.symbols.get(&callee);
         // Get into_var from call info at pos+1 (CALL_EXIT position)
-        let into_var = f.calls.get(&(pos + 1)).and_then(|(_, _, _, iv)| iv.clone());
+        let into_var = f.calls.get(&(pos + 1)).and_then(|m| m.into_var.clone());
         st.steps.push(FlowStep {
             symbol_id: callee,
             symbol_name: sym.map(|s| s.name.clone()).unwrap_or_else(|| {
                 f.calls
                     .get(&(pos + 1))
-                    .map(|(n, _, _, _)| n.clone())
+                    .map(|m| m.name.clone())
                     .unwrap_or_default()
             }),
             file: sym.map(|s| s.file.clone()).unwrap_or_default(),
@@ -4122,7 +4144,7 @@ impl GraphIndex {
             action: TraceAction::Call,
             stack_depth: d,
             condition: None,
-            call_pos: Some(pos),
+            call_pos: Some(pos + 1),
             into_var,
         });
         let f = st.frames.last_mut().unwrap();

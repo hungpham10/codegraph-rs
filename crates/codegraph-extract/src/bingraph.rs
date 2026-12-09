@@ -861,6 +861,7 @@ impl BinaryGraph {
                 is_new_var: rec.map(|r| r.is_new_var).unwrap_or(false),
                 resolved_via: codegraph_core::ResolutionKind::default(),
                 candidate_names: Vec::new(),
+                candidate_ids: Vec::new(),
             });
         }
         Ok(FlowResult {

@@ -1,0 +1,138 @@
+# Interprocedural flow explorer
+
+The flow explorer reconstructs execution paths forward from an entry function:
+calls, returns, branches, loops, exceptions, stack unwinding and `finally`
+completion. It is the engine behind `GraphIndex::explore_flow` and
+`GraphIndex::explore_flow_paths`.
+
+It answers a different question than `codegraph_trace_full_flow`. That tool starts
+from a target and walks *backwards* through callers; the explorer starts from an
+entry and walks *forwards* across function boundaries, so it can answer "what can
+this function reach, and through which transitions".
+
+## Why it exists next to `trace_full_flow`
+
+| Requirement | `trace_full_flow` | Explorer |
+|---|---|---|
+| Entry-forward exploration | No (caller-driven) | Yes |
+| Interprocedural depth | 2–3 frames | `max_depth` (default 32) |
+| Exception types | string prefix compare | superclass/subtype walk |
+| Multi-catch (`A \| B`) | first type only | every type in the union |
+| `finally` | not modelled | regions + completion stack |
+| Partial vs complete | indistinguishable | `SliceStatus` on every slice |
+| Value provenance | none | `TransitionEvidence` |
+
+`trace_full_flow` is unchanged and remains the regression oracle for Phase 1
+call/return behaviour.
+
+## Entry points
+
+```rust
+// Richest slice only.
+let slice = index.explore_flow(entry_id, None).await?;
+
+// Every explored path, richest first — this is what shows both branch arms.
+let paths = index.explore_flow_paths(entry_id, None).await?;
+```
+
+`None` uses [`ExplorationBudget::default`]: 20 000 states, 50 000 steps,
+32 frames, 2 loop iterations.
+
+## Budgets and status
+
+Every slice carries `SliceStatus`:
+
+- `Complete` — the path reached a return or an uncaught exception without
+  hitting a cap.
+- `Partial { reason }` — `Budget`, `DepthLimit`, `UnresolvedType` or
+  `IndeterminateHandler`.
+
+A slice is never `Complete` when the thrown type could not be resolved, or when
+handler resolution lacked hierarchy data. Those are the two cases where "we
+found no handler" and "we cannot tell" differ.
+
+## Region model
+
+Each function's chain is parsed once into `TryRegion`s (`body`, ordered
+`catches`, optional `finally`, `span_end`). The explorer keeps a per-frame stack
+of open regions, which is what makes ordering implementable:
+
+| Situation | Order |
+|---|---|
+| Caught by the innermost open region | catch body, then that region's `finally` |
+| Caught by an outer region | inner `finally` bodies, then the outer catch, then the outer `finally` |
+| Normal completion of a body | that region's `finally`, then the next statement |
+| Return from inside a body | `finally` bodies of every region crossed, innermost first |
+
+A `finally` body runs exactly once per exit: `completed_finallys` records the
+regions already executed, so a sequence that reaches `FINALLY_START` directly
+does not run it a second time.
+
+## Exception semantics
+
+`ExceptionRecord` keeps identity, origin (symbol, file, line, call site), the
+propagation chain, and how it relates to the exception already in flight:
+
+- `Replaces` — a `throw` inside a `finally` discards the pending exception. This
+  is what the JVM does; it is **not** Java suppression.
+- `Suppresses` — reserved for try-with-resources close-time failures.
+- `Rethrows` — `throw e` on a caught binding keeps the identity.
+
+Handler resolution walks open regions innermost first and returns `Matched`,
+`NoMatch`, or `Indeterminate`. `NoMatch` requires knowing the thrown type *and*
+having its supertypes in the index.
+
+## Value provenance
+
+Each call transition records `TransitionEvidence`:
+
+- `data_dependencies` — `ValueId`s for arguments that are identifiable locals.
+  An argument that cannot be resolved contributes nothing rather than a guessed
+  binding.
+- `transformations` — inferred effects, each tagged with an `EvidenceSource`:
+  `ExplicitEffect`, `ResolvedCallTarget`, `KnownApi`, `NameHeuristic`, `Unknown`.
+  A function merely named `decodeInput` yields `NameHeuristic`.
+
+`ValueId` is `(BindingId, ValueVersion)`, so shadowed same-name variables stay
+distinct and a reassignment produces a new version rather than overwriting the
+old provenance.
+
+## Deduplication
+
+Two states merge only when their `StateSignature` agrees: frames (function,
+position, call site, open regions), completion frames, exception identity,
+loop iteration counts, the ordered branch decisions taken, and live value
+versions.
+
+Terminal states (empty frame stack) are never merged with each other — doing so
+collapses distinct branch arms into one slice.
+
+## Supported semantics
+
+Explicit `throw new T(...)`; catch with exact and superclass subtype matching;
+multiple catch clauses in source order; multi-catch unions; nested
+try/catch/finally; catch-before-finally within a region and
+inner-finally-before-outer-catch across regions; normal completion running
+`finally`; return through `finally`; throw inside `finally` replacing the pending
+exception; exceptions raised in a nested callee unwinding with call-site
+provenance; explicit uncaught termination.
+
+## Unsupported (never reported as complete)
+
+Implicit runtime exceptions (NPE, AIOOBE, ClassCast) unless the IR declares
+them; virtual dispatch beyond the index's candidate fan-out; JSR/`ret` bytecode
+finally; exceptions crossing threads or async boundaries; `System.exit` and
+`assert`; numeric arithmetic on values; value flow into mutable fields or
+collections; catch clauses on type variables; transformations inferred from
+names, which are tagged `NameHeuristic` and never upgraded; `finally` sharing a
+region with `try` in grammars that nest it differently.
+
+## Benchmark
+
+```bash
+cargo bench -p codegraph-graph --bench flow_explore
+```
+
+The bench also prints exploration statistics, because state growth is the real
+cost: linear chains, independent branch pairs (2^n paths), and an
+exception-heavy flow.
