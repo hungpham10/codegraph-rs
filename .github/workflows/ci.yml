@@ -91,8 +91,12 @@ jobs:
       # Graph-crate tests only: they cover the engines and keep the disk budget
       # well under the runner limit. The full workspace (including the CLI,
       # installer and CLI binary builds) runs on Linux in the `test` job.
-      - name: Test (graph crate, sqlite/lmdb backends)
-        run: cargo test -p codegraph-graph --features sqlite,lmdb,bloom-search
+      #
+      # `lmdb` is excluded: its tests allocate MAP_SIZE-sized maps and the
+      # windows-latest runner runs out of disk ("There is not enough space on
+      # the disk"). LMDB is still covered on Linux (`test` and `clippy` jobs).
+      - name: Test (graph crate, sqlite backend)
+        run: cargo test -p codegraph-graph --features sqlite,bloom-search
 
   test:
     name: test (${{ matrix.os }})
