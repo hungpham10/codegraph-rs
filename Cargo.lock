@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "codesmell"
-version = "2.2.11"
+version = "2.2.15"
 dependencies = [
  "anyhow",
  "camino",
