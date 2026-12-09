@@ -24,3 +24,10 @@ targets = [
     "x86_64-unknown-linux-musl",
     "x86_64-pc-windows-msvc",
 ]
+
+# Override the default runner for aarch64-apple-darwin (macOS arm64).
+# The built-in default for this target in dist 0.32.0 is 'macos-14', which has
+# been retired from GitHub-hosted runners. 'macos-15' is the current GA arm64
+# image and matches the OS family the x86_64-apple-darwin leg already uses
+# (macos-15-intel).
+github-custom-runners = { aarch64-apple-darwin = "macos-15" }
