@@ -24,7 +24,11 @@ jobs:
   # (xem crates/codegraph-bench, bench target `codspeed`).
   codspeed:
     name: Bench
-    runs-on: ubuntu-latest
+    # Pinned on purpose: the CodSpeed instrumented runner supports
+    # ubuntu-22.04 / ubuntu-24.04. `ubuntu-latest` now resolves to 26.04, where
+    # the runner exits with `Unsupported system`. Bump this only once CodSpeed
+    # lists the newer image.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
