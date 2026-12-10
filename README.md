@@ -16,7 +16,7 @@ Agents that consult the semantic graph instead of grepping the filesystem make *
 
 - **Fewer tool calls** — agents navigate call chains (`codegraph_flow`), not grep
 - **Local & fast** — full re-index 139 files in ~190 ms, nothing leaves your machine
-- **Works everywhere** — 17 languages, 6 storage backends, 42 MCP tools, one binary
+- **Works everywhere** — 17 languages, 6 storage backends, 44 MCP tools, one binary
 - **Semantic, not syntactic** — symbols have global IDs; edges derived from call chains with markers (`LOOP`, `IF_TRUE`, `RETURN`, …)
 - **Binary analysis** — builds call graphs directly from ELF/PE/Mach-O binaries via [radare2](docs/binary-analysis.md), no source needed
 
