@@ -304,7 +304,10 @@ impl CodegraphServer {
                         .get("format")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
                     tools::dispatch_doc_ingest(doc_graph, path, format, limit)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))
@@ -379,7 +382,10 @@ impl CodegraphServer {
                             None,
                         )
                     })?;
-                    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
                     tools::dispatch_doc_ingest(doc_graph, path, None, limit)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))
@@ -404,7 +410,10 @@ impl CodegraphServer {
                         })
                 }
                 "codegraph_graphdoc_patterns" => {
-                    let refresh = args.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let refresh = args
+                        .get("refresh")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                     let min_count =
                         args.get("min_count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;

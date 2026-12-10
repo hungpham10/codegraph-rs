@@ -60,10 +60,21 @@ fn tool(name: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
     if name != "codegraph_init" {
         format.as_object_mut().unwrap().remove("default");
     }
-    ToolDef { name, desc, schema, hidden: false, canonical: name }
+    ToolDef {
+        name,
+        desc,
+        schema,
+        hidden: false,
+        canonical: name,
+    }
 }
 
-fn hidden_tool(name: &'static str, canonical: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
+fn hidden_tool(
+    name: &'static str,
+    canonical: &'static str,
+    desc: &'static str,
+    mut schema: Value,
+) -> ToolDef {
     let props = schema["properties"]
         .as_object_mut()
         .expect("tool properties");
@@ -87,7 +98,13 @@ fn hidden_tool(name: &'static str, canonical: &'static str, desc: &'static str, 
     if name != "codegraph_init" {
         format.as_object_mut().unwrap().remove("default");
     }
-    ToolDef { name, desc, schema, hidden: true, canonical }
+    ToolDef {
+        name,
+        desc,
+        schema,
+        hidden: true,
+        canonical,
+    }
 }
 
 /// `tools/list` payload — chuyển mọi định nghĩa ở trên qua `rmcp::model::Tool`.
@@ -750,10 +767,7 @@ pub async fn dispatch_with_api(
                 .get("max_loop_iter")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2) as usize;
-            let max_paths = args
-                .get("max_paths")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1) as usize;
+            let max_paths = args.get("max_paths").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let budget = ExplorationBudget {
                 max_states,
                 max_steps,
@@ -916,13 +930,16 @@ pub async fn dispatch_with_api(
         "codegraph_graphcode_stats" => {
             // Alias for codegraph_status: return same code stats format for backward compat
             let stats = api.stats_cached().await;
-            emit_value(root.as_str(), json!({
-                "files": stats.files,
-                "symbols": stats.symbols,
-                "chains": stats.chains,
-                "calls": stats.edges,
-                "next_id": stats.next_id,
-            }))
+            emit_value(
+                root.as_str(),
+                json!({
+                    "files": stats.files,
+                    "symbols": stats.symbols,
+                    "chains": stats.chains,
+                    "calls": stats.edges,
+                    "next_id": stats.next_id,
+                }),
+            )
         }
         "codegraph_search_symbol" => {
             let q = arg_str(&args, "query")?;
@@ -1801,7 +1818,9 @@ pub async fn dispatch_doc_ingest(
         emit_value("", json!({"path": path, "doc_id": inserted}))
     } else if meta.is_dir() {
         if format.is_some() {
-            return Err(Error::Invalid("format parameter is only valid for a single file, not a directory".into()));
+            return Err(Error::Invalid(
+                "format parameter is only valid for a single file, not a directory".into(),
+            ));
         }
         let limit = limit.unwrap_or(500);
         dispatch_doc_ingest_dir(doc_graph, path, limit).await
@@ -2200,7 +2219,9 @@ pub async fn dispatch_doc_list(doc_graph: Arc<crate::SharedDocGraph>) -> Result<
 /// Ingest hàng loạt mọi file document (theo extension) trong thư mục
 /// `path` (đệ quy). `limit` chặn số file — tránh nghẹn graph khi trỏ vào
 /// repo lớn; trả về tổng kết.
-const EXTS: [&str; 10] = ["yaml", "yml", "json", "toml", "tf", "hcl", "md", "markdown", "conf", "nginx"];
+const EXTS: [&str; 10] = [
+    "yaml", "yml", "json", "toml", "tf", "hcl", "md", "markdown", "conf", "nginx",
+];
 
 pub async fn dispatch_doc_ingest_dir(
     doc_graph: Arc<crate::SharedDocGraph>,

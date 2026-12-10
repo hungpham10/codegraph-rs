@@ -179,13 +179,34 @@ fn hidden_aliases_still_routable() {
         assert!(tools::is_known_tool(alias), "alias {alias} should be known");
     }
     // Check each alias maps to its canonical
-    assert_eq!(tools::canonical_name("codegraph_explore_flow_paths"), "codegraph_explore_flow");
-    assert_eq!(tools::canonical_name("codegraph_graphcode_stats"), "codegraph_status");
-    assert_eq!(tools::canonical_name("codegraph_graphdoc_stats"), "codegraph_status");
-    assert_eq!(tools::canonical_name("codegraph_graphbin_stats"), "codegraph_status");
-    assert_eq!(tools::canonical_name("codegraph_graphdoc_ingest_dir"), "codegraph_graphdoc_ingest");
-    assert_eq!(tools::canonical_name("codegraph_graphdoc_mine_patterns"), "codegraph_graphdoc_patterns");
-    assert_eq!(tools::canonical_name("codegraph_graphdoc_list_patterns"), "codegraph_graphdoc_patterns");
+    assert_eq!(
+        tools::canonical_name("codegraph_explore_flow_paths"),
+        "codegraph_explore_flow"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphcode_stats"),
+        "codegraph_status"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_stats"),
+        "codegraph_status"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphbin_stats"),
+        "codegraph_status"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_ingest_dir"),
+        "codegraph_graphdoc_ingest"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_mine_patterns"),
+        "codegraph_graphdoc_patterns"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_list_patterns"),
+        "codegraph_graphdoc_patterns"
+    );
 }
 
 #[tokio::test]
