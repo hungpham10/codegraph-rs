@@ -44,12 +44,25 @@ Every slice carries `SliceStatus`:
 
 - `Complete` — the path reached a return or an uncaught exception without
   hitting a cap.
-- `Partial { reason }` — `Budget`, `DepthLimit`, `UnresolvedType` or
-  `IndeterminateHandler`.
+- `Partial { reason }` — `Budget`, `DepthLimit`, `UnresolvedType`,
+  `IndeterminateHandler` or `UnresolvedDispatch`.
 
-A slice is never `Complete` when the thrown type could not be resolved, or when
-handler resolution lacked hierarchy data. Those are the two cases where "we
-found no handler" and "we cannot tell" differ.
+A slice is never `Complete` when the thrown type could not be resolved, when
+handler resolution lacked hierarchy data, or when a dynamic-dispatch call site
+has no known implementers. Those are the cases where "we found no target" and
+"we cannot tell" differ.
+
+## Calls and dispatch
+
+A resolved call site descends into the callee and resumes the caller at
+`CALL_ENTER + 2`. Hierarchy fan-out sites leave the chain slot at `0` and keep
+the implementers in the call record, so the explorer forks one state per
+implementer and explores each arm. Plain unresolved calls (library calls with no
+dispatch metadata) stay leaves and do not downgrade the slice.
+
+Each fan-out arm records a distinct branch decision, so the arms stay separate
+even after they converge back at the caller. Without that, deduplication would
+keep one arm and drop the other's callee steps.
 
 ## Region model
 
