@@ -28,8 +28,8 @@ figma export-assets <file_key> 1:2 3:4 -f png -s 2   # export node images
 ## Step 2 — Ingest into the document graph
 
 ```
-codegraph_graphdoc_ingest {"path": "design.json"}          # returns doc id + node count
-codegraph_graphdoc_stats {}
+codegraph_graphdoc_ingest {"path": "design.json"}          # returns doc id + node count (also accepts directories)
+codegraph_status {}                                        # includes doc stats (documents, nodes)
 ```
 
 The design JSON becomes a queryable document tree (MAP/ARRAY/FIELD nodes).
@@ -41,12 +41,12 @@ The design JSON becomes a queryable document tree (MAP/ARRAY/FIELD nodes).
 | Everything under `components` / `styles` | `codegraph_graphdoc_search {"pattern": "components"}` (dotted paths, matches at increasing depth) |
 | Find nodes by value (name, color, font) | `codegraph_graphdoc_search_value {"query": "Button"}` |
 | Find by structure (e.g. `MAP, FIELD, NUMBER` leaves) | `codegraph_graphdoc_search_struct {"pattern": "MAP,FIELD,NUMBER"}` |
-| Characteristic/rare structures in the design | `codegraph_graphdoc_mine_patterns {}` → then `codegraph_graphdoc_list_patterns` |
+| Characteristic/rare structures in the design | `codegraph_graphdoc_patterns {"refresh": true}` → then `codegraph_graphdoc_patterns {"refresh": false}` |
 | Expand one node into a small payload (path, key, value, children) | `codegraph_graphdoc_hydrate {"node_id": 123, "max_depth": 2}` |
 | Paginate/large docs | `codegraph_graphdoc_hydrate` with small `max_depth` (1–3) |
 | Remove a re-exported design | `codegraph_graphdoc_remove {"doc_id": <id>}` |
 
-Use `codegraph_graphdoc_mine_patterns` first on a large design — rare patterns often reveal the component scaffolding; background structures rank last.
+Use `codegraph_graphdoc_patterns {"refresh": true}` first on a large design — rare patterns often reveal the component scaffolding; background structures rank last.
 
 ## Step 4 — Map onto the codebase
 

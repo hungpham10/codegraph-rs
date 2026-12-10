@@ -26,20 +26,20 @@ codegraph_graphbin_list {"flag": "export"}                  # exported functions
 codegraph_graphbin_list {"flag": "import"}                  # imported library calls (API surface)
 codegraph_graphbin_list {"flag": "jni"}                     # JNI symbols (Android/Java interop)
 codegraph_graphbin_list {"flag": "import", "kind": "Function", "limit": 100, "offset": 0}
-codegraph_graphbin_addr {"addr": 4198400}                   # O(1) lookup at a virtual address
-codegraph_graphbin_addr {"path": "/path/to/binary"}         # entrypoints of one binary
-codegraph_graphbin_stats {}                                 # overview: what got indexed
+codegraph_graphbin_list {"addr": 4198400}                   # O(1) lookup at a virtual address (start address exact match)
+codegraph_graphbin_list {"flag": "entrypoint"}              # entrypoints of one binary (or all)
+codegraph_graphbin_stats {}                                 # overview: what got indexed (alias for codegraph_status)
 ```
 
 - Results come back in two sections: `code` (source index hits) and `binary` (binary graph hits) when searching with `codegraph_search_symbol` and `source: "all"`. Use `source: "binary"` to restrict to binary symbols only.
-- `codegraph_graphbin_addr` gives exact symbol-at-address lookups — use it to name addresses found in disassembly or crash logs.
+- `codegraph_graphbin_list` with `addr` gives exact symbol-at-address lookups — use it to name addresses found in disassembly or crash logs. Hidden alias: `codegraph_graphbin_addr` (same behavior).
 
 ## Typical analysis flow
 
 1. `codegraph_graphbin_stats` → what binaries and symbol classes exist.
 2. `codegraph_graphbin_list {flag: "entrypoint"}` → anchor list.
 3. From an entrypoint symbol, switch to the source-side tools (`codegraph_flow`, `codegraph_callers`) when the binary was built from indexed sources — the shared symbol space lets you trace chains across both datasets.
-4. `codegraph_graphbin_addr` to resolve any address you encounter.
+4. `codegraph_graphbin_list {"addr": ...}` to resolve any address you encounter.
 
 ## Notes
 

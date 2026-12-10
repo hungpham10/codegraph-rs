@@ -61,8 +61,8 @@ CodeGraph-docs supports parsing structured configuration and document files into
 Parsed documents are stored in a `DocumentGraph` backed by `codegraph-graph`'s `InMemoryStorage` (persistent tries) with `Search<DocToken>` indices for path, type, value, struct, and pattern queries.
 
 **Access points:**
-- **MCP**: `codegraph_graphdoc_ingest` / `codegraph_graphdoc_ingest_dir` / `codegraph_graphdoc_remove`, `codegraph_graphdoc_search` / `codegraph_graphdoc_search_value` / `codegraph_graphdoc_search_struct`, `codegraph_graphdoc_hydrate`, `codegraph_graphdoc_list`, `codegraph_graphdoc_stats`, `codegraph_graphdoc_mine_patterns` / `codegraph_graphdoc_list_patterns`
-- **GraphQL**: `graphdocList`, `graphdocSearch`, `graphdocSearchValue`, `graphdocHydrate`, `graphdocStats`, `graphdocListPatterns` queries and `graphdocIngest`, `graphdocIngestDir`, `graphdocRemove`, `graphdocMinePatterns` mutations
+- **MCP**: `codegraph_graphdoc_ingest` (file or directory), `codegraph_graphdoc_remove`, `codegraph_graphdoc_search` / `codegraph_graphdoc_search_value` / `codegraph_graphdoc_search_struct`, `codegraph_graphdoc_hydrate`, `codegraph_graphdoc_list`, `codegraph_graphdoc_patterns` (mine or list). Hidden aliases: `codegraph_graphdoc_ingest_dir`, `codegraph_graphdoc_mine_patterns`, `codegraph_graphdoc_list_patterns`.
+- **GraphQL**: `graphdocList`, `graphdocSearch`, `graphdocSearchValue`, `graphdocHydrate`, `graphdocStats`, `graphdocListPatterns` queries and `graphdocIngest` (file or directory), `graphdocRemove`, `graphdocMinePatterns` mutations
 
 **Format auto-detection**: `.tf`/`.hcl` → hcl, `.yaml`/`.yml` → yaml, `.json` → json, `.toml` → toml, `.conf`/`.nginx` → nginx, `.md`/`.markdown` → markdown.
 

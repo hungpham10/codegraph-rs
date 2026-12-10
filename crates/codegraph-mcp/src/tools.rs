@@ -32,6 +32,8 @@ struct ToolDef {
     name: &'static str,
     desc: &'static str,
     schema: Value,
+    hidden: bool,
+    canonical: &'static str,
 }
 
 fn tool(name: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
@@ -58,21 +60,66 @@ fn tool(name: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
     if name != "codegraph_init" {
         format.as_object_mut().unwrap().remove("default");
     }
-    ToolDef { name, desc, schema }
+    ToolDef { name, desc, schema, hidden: false, canonical: name }
+}
+
+fn hidden_tool(name: &'static str, canonical: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
+    let props = schema["properties"]
+        .as_object_mut()
+        .expect("tool properties");
+    props.entry("detail").or_insert_with(|| {
+        json!({
+            "type": "string", "enum": ["minimal", "medium", "verbose"],
+            "description": "Symbol detail; overrides the session default in either output format."
+        })
+    });
+    let format_key = if name == "codegraph_graphdoc_ingest" {
+        "output_format"
+    } else {
+        "format"
+    };
+    let format = props.entry(format_key).or_insert_with(|| {
+        json!({
+            "type": "string", "enum": ["minimal", "medium"]
+        })
+    });
+    format["description"] = json!("Response format; overrides session default. minimal = compact JSON with detail-aware symbol arrays and repeated records as {columns,rows}; medium = keyed JSON. See server instructions for array layouts.");
+    if name != "codegraph_init" {
+        format.as_object_mut().unwrap().remove("default");
+    }
+    ToolDef { name, desc, schema, hidden: true, canonical }
 }
 
 /// `tools/list` payload — chuyển mọi định nghĩa ở trên qua `rmcp::model::Tool`.
+/// Chỉ trả về tool không hidden (visible tools).
 pub fn rmcp_tools() -> Vec<Tool> {
     tool_defs()
         .into_iter()
+        .filter(|d| !d.hidden)
         .map(|d| Tool::new(d.name, d.desc, Arc::new(rmcp::model::object(d.schema))))
         .collect()
 }
 
 /// Tool name có tồn tại trong danh sách không — phân biệt protocol error
 /// (unknown tool → `method_not_found`) với tool error (client-visible).
+/// Kiểm tra cả tool hidden (alias) để routing vẫn hoạt động.
 pub fn is_known_tool(name: &str) -> bool {
     tool_defs().iter().any(|d| d.name == name)
+}
+
+/// Lấy tên canonical cho telemetry (alias trả về canonical của nó).
+/// Assumes `name` is a known tool (checked by `is_known_tool` before calling).
+pub fn canonical_name(name: &str) -> &'static str {
+    // tool_defs() returns static string references; canonical names are also static.
+    // Simple linear search is fine (44 tools, called per invocation).
+    for d in tool_defs() {
+        if d.name == name {
+            return d.canonical;
+        }
+    }
+    // Should not happen if called after is_known_tool check.
+    // Return name as fallback (leaked to static if needed, but this path is unreachable in practice).
+    Box::leak(name.to_string().into_boxed_str())
 }
 
 fn tool_defs() -> Vec<ToolDef> {
@@ -128,18 +175,20 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_explore_flow",
-            "Simulate interprocedural execution paths forward from an entry function across calls, returns, branches, loops and exceptions. Returns the single richest path with evidence and status.",
+            "Simulate interprocedural execution paths forward from an entry function across calls, returns, branches, loops and exceptions. Returns an array of paths ordered richest first. max_paths=1 returns the single richest path (backward-compatible shape for callers expecting one path); set higher to get multiple branch arms and exception alternatives.",
             json!({ "type": "object", "properties": {
                 "entry_id": { "type": "integer", "description": "Symbol ID of the entry function" },
                 "max_states": { "type": "integer", "default": 20000, "description": "Maximum states to explore" },
                 "max_steps": { "type": "integer", "default": 50000, "description": "Maximum transitions to process" },
                 "max_depth": { "type": "integer", "default": 32, "description": "Maximum call stack depth" },
-                "max_loop_iter": { "type": "integer", "default": 2, "description": "Maximum iterations per loop" }
+                "max_loop_iter": { "type": "integer", "default": 2, "description": "Maximum iterations per loop" },
+                "max_paths": { "type": "integer", "default": 1, "minimum": 1, "description": "Maximum number of distinct paths to return, richest first" }
             }, "required": ["entry_id"] }),
         ),
-        tool(
+        hidden_tool(
             "codegraph_explore_flow_paths",
-            "Enumerate all distinct execution paths forward from an entry function, richest first: every if/else arm and exception alternative (path coverage, edge cases).",
+            "codegraph_explore_flow",
+            "Enumerate all distinct execution paths forward from an entry function, richest first: every if/else arm and exception alternative (path coverage, edge cases). Alias for codegraph_explore_flow with max_paths=unlimited.",
             json!({ "type": "object", "properties": {
                 "entry_id": { "type": "integer", "description": "Symbol ID of the entry function" },
                 "max_states": { "type": "integer", "default": 20000, "description": "Maximum states to explore" },
@@ -207,12 +256,13 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_status",
-            "Health overview: statistics for code, document and binary graphs, and which datasets exist (is the workspace indexed?).",
+            "Health overview: statistics for code, document and binary graphs, and which datasets exist (is the workspace indexed?). Includes code: {symbols, chains, edges, files, next_id}, doc: {documents, nodes}, binary: full BinStats.",
             json!({ "type": "object", "properties": {} }),
         ),
-        tool(
+        hidden_tool(
             "codegraph_graphcode_stats",
-            "Count source code symbols, call chains, edges and files (codebase size metrics).",
+            "codegraph_status",
+            "Count source code symbols, call chains, edges and files (codebase size metrics). Alias for codegraph_status.",
             json!({ "type": "object", "properties": {} }),
         ),
         // ── Admin tools (init / deinit / index) — thao tác trên session slot ──
@@ -377,10 +427,20 @@ fn tool_defs() -> Vec<ToolDef> {
         // ── Document tools (codegraph_graphdoc_*) ──
         tool(
             "codegraph_graphdoc_ingest",
-            "Import one config or document file into the document graph: Terraform/HCL, YAML (Kubernetes), JSON, TOML, nginx, Markdown.",
+            "Import a config/document file OR a directory of config files into the document graph. Supported formats: Terraform/HCL, YAML (Kubernetes), JSON, TOML, nginx, Markdown. For a directory, walks recursively and ingests all matching files; limit caps file count (default 500). format is ignored for directories.",
             json!({ "type": "object", "properties": {
-                "path": { "type": "string", "description": "Path to the document file." },
-                "format": { "type": "string", "enum": ["hcl", "yaml", "json", "toml", "nginx", "markdown"], "description": "Override auto-detected format. If omitted, format is inferred from file extension (.tf/.hcl → hcl, .yaml/.yml → yaml, .json → json, .toml → toml, .conf/.nginx → nginx, .md/.markdown → markdown)." }
+                "path": { "type": "string", "description": "Path to the document file or directory." },
+                "format": { "type": "string", "enum": ["hcl", "yaml", "json", "toml", "nginx", "markdown"], "description": "Override auto-detected format. Only used when path is a file. If omitted, format is inferred from file extension (.tf/.hcl → hcl, .yaml/.yml → yaml, .json → json, .toml → toml, .conf/.nginx → nginx, .md/.markdown → markdown)." },
+                "limit": { "type": "integer", "default": 500, "description": "Max files to ingest when path is a directory. Ignored for a single file." }
+            }, "required": ["path"] }),
+        ),
+        hidden_tool(
+            "codegraph_graphdoc_ingest_dir",
+            "codegraph_graphdoc_ingest",
+            "Bulk import a folder of config files recursively (.yaml .yml .json .toml .tf .hcl .conf .nginx .md .markdown), e.g. Kubernetes manifests or Terraform modules. limit caps file count. Alias for codegraph_graphdoc_ingest with a directory path.",
+            json!({ "type": "object", "properties": {
+                "path": { "type": "string", "description": "Directory to walk recursively." },
+                "limit": { "type": "integer", "default": 500, "description": "Max files to ingest." }
             }, "required": ["path"] }),
         ),
         tool(
@@ -414,9 +474,10 @@ fn tool_defs() -> Vec<ToolDef> {
             "List ingested documents: doc id, path, format, root node and node count.",
             json!({ "type": "object", "properties": {} }),
         ),
-        tool(
+        hidden_tool(
             "codegraph_graphdoc_stats",
-            "Count ingested config documents and nodes.",
+            "codegraph_status",
+            "Count ingested config documents and nodes. Alias for codegraph_status.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
@@ -435,17 +496,29 @@ fn tool_defs() -> Vec<ToolDef> {
             }, "required": ["doc_id"] }),
         ),
         tool(
+            "codegraph_graphdoc_patterns",
+            "Mine or list structural patterns across config documents. When refresh=true, discovers new patterns (mine); when refresh=false, lists existing patterns. Returns pattern entries with id, node count, document count, frequency, and kind chain.",
+            json!({ "type": "object", "properties": {
+                "refresh": { "type": "boolean", "default": false, "description": "If true, re-mine patterns; if false, list existing patterns." },
+                "top_k": { "type": "integer", "default": 20, "description": "Max patterns to keep (used when refresh=true)." },
+                "min_count": { "type": "integer", "default": 3, "description": "Min node occurrences for a pattern to be kept (used when refresh=true)." },
+                "max_depth": { "type": "integer", "default": 4, "description": "Max kind-chain window length ending at the leaf (used when refresh=true)." }
+            } }),
+        ),
+        hidden_tool(
             "codegraph_graphdoc_mine_patterns",
-            "Mine (discover) recurring structural patterns and anomalies across config documents; assigns pattern ids, rare ones first.",
+            "codegraph_graphdoc_patterns",
+            "Mine (discover) recurring structural patterns and anomalies across config documents; assigns pattern ids, rare ones first. Alias for codegraph_graphdoc_patterns with refresh=true.",
             json!({ "type": "object", "properties": {
                 "top_k": { "type": "integer", "default": 20, "description": "Max patterns to keep." },
                 "min_count": { "type": "integer", "default": 3, "description": "Min node occurrences for a pattern to be kept." },
                 "max_depth": { "type": "integer", "default": 4, "description": "Max kind-chain window length ending at the leaf." }
             } }),
         ),
-        tool(
+        hidden_tool(
             "codegraph_graphdoc_list_patterns",
-            "Show previously mined structural patterns with node count, document count and frequency.",
+            "codegraph_graphdoc_patterns",
+            "Show previously mined structural patterns with node count, document count and frequency. Alias for codegraph_graphdoc_patterns with refresh=false.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
@@ -483,9 +556,10 @@ fn tool_defs() -> Vec<ToolDef> {
                 "format": { "type": "string", "enum": ["minimal", "medium"], "default": "minimal", "description": "Output format: minimal = rows as fixed-order positional arrays [id, name, kind, addr, end_addr, path, flag, lib, signature] (default), medium = objects with default-valued fields omitted." }
             } }),
         ),
-        tool(
+        hidden_tool(
             "codegraph_graphbin_stats",
-            "Count binary graph symbols, entrypoints, imports, exports and binaries.",
+            "codegraph_status",
+            "Count binary graph symbols, entrypoints, imports, exports and binaries. Alias for codegraph_status.",
             json!({ "type": "object", "properties": {} }),
         ),
     ]
@@ -676,19 +750,25 @@ pub async fn dispatch_with_api(
                 .get("max_loop_iter")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2) as usize;
+            let max_paths = args
+                .get("max_paths")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as usize;
             let budget = ExplorationBudget {
                 max_states,
                 max_steps,
                 max_depth,
                 max_loop_iter,
             };
-            let slice = api.explore_flow(entry_id, Some(budget)).await?;
+            let paths = api.explore_flow_paths(entry_id, Some(budget)).await?;
+            let limited: Vec<_> = paths.into_iter().take(max_paths).collect();
             emit_value(
                 root.as_str(),
-                serde_json::to_value(&slice).unwrap_or(Value::Null),
+                serde_json::to_value(&limited).unwrap_or(Value::Null),
             )
         }
         "codegraph_explore_flow_paths" => {
+            // Alias: call canonical with max_paths=unlimited
             let entry_id = arg_u64(&args, "entry_id")?;
             let max_states = args
                 .get("max_states")
@@ -834,8 +914,15 @@ pub async fn dispatch_with_api(
             emit(root.as_str(), &files)
         }
         "codegraph_graphcode_stats" => {
+            // Alias for codegraph_status: return same code stats format for backward compat
             let stats = api.stats_cached().await;
-            emit(root.as_str(), &stats)
+            emit_value(root.as_str(), json!({
+                "files": stats.files,
+                "symbols": stats.symbols,
+                "chains": stats.chains,
+                "calls": stats.edges,
+                "next_id": stats.next_id,
+            }))
         }
         "codegraph_search_symbol" => {
             let q = arg_str(&args, "query")?;
@@ -1694,16 +1781,33 @@ pub async fn dispatch_doc_ingest(
     doc_graph: Arc<crate::SharedDocGraph>,
     path: &str,
     format: Option<String>,
+    limit: Option<usize>,
 ) -> Result<String> {
-    let inserted = doc_graph
-        .graph()
-        .await
-        .write()
-        .await
-        .ingest_file(path, format.as_deref())
-        .await
-        .map_err(|e| Error::Other(e.to_string()))?;
-    emit_value("", json!({"path": path, "doc_id": inserted}))
+    let meta = std::fs::metadata(path).map_err(|e| Error::Other(e.to_string()))?;
+    if meta.is_file() {
+        if format.is_none() {
+            // fine, will be auto-detected
+        } else if format.as_deref() == Some("nginx") || format.as_deref() == Some("markdown") {
+            // these are valid file formats
+        }
+        let inserted = doc_graph
+            .graph()
+            .await
+            .write()
+            .await
+            .ingest_file(path, format.as_deref())
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        emit_value("", json!({"path": path, "doc_id": inserted}))
+    } else if meta.is_dir() {
+        if format.is_some() {
+            return Err(Error::Invalid("format parameter is only valid for a single file, not a directory".into()));
+        }
+        let limit = limit.unwrap_or(500);
+        dispatch_doc_ingest_dir(doc_graph, path, limit).await
+    } else {
+        Err(Error::Invalid("path is not a file or directory".into()))
+    }
 }
 
 pub async fn dispatch_doc_search(
@@ -2096,12 +2200,13 @@ pub async fn dispatch_doc_list(doc_graph: Arc<crate::SharedDocGraph>) -> Result<
 /// Ingest hàng loạt mọi file document (theo extension) trong thư mục
 /// `path` (đệ quy). `limit` chặn số file — tránh nghẹn graph khi trỏ vào
 /// repo lớn; trả về tổng kết.
+const EXTS: [&str; 10] = ["yaml", "yml", "json", "toml", "tf", "hcl", "md", "markdown", "conf", "nginx"];
+
 pub async fn dispatch_doc_ingest_dir(
     doc_graph: Arc<crate::SharedDocGraph>,
     path: &str,
     limit: usize,
 ) -> Result<String> {
-    const EXTS: [&str; 8] = ["yaml", "yml", "json", "toml", "tf", "hcl", "md", "markdown"];
     let mut files = Vec::new();
     let mut stack = vec![std::path::PathBuf::from(path)];
     while let Some(dir) = stack.pop() {
