@@ -42,6 +42,8 @@ pub enum Marker {
     TryStart = 22,
     TryEnd = 23,
     CatchStart = 24,
+    FinallyStart = 28,
+    FinallyEnd = 29,
     /// Go `go f()` — call bất đồng bộ.
     Go = 25,
     /// Go `defer f()` — call hoãn đến khi return.
@@ -52,7 +54,7 @@ pub enum Marker {
 
 impl Marker {
     /// All variant values (các hằng MARKER_*).
-    pub const ALL: [Marker; 23] = [
+    pub const ALL: [Marker; 25] = [
         Marker::Loop,
         Marker::RecCall,
         Marker::IfTrue,
@@ -73,6 +75,8 @@ impl Marker {
         Marker::TryStart,
         Marker::TryEnd,
         Marker::CatchStart,
+        Marker::FinallyStart,
+        Marker::FinallyEnd,
         Marker::Go,
         Marker::Defer,
         Marker::Await,
@@ -111,6 +115,8 @@ impl Marker {
             25 => Some(Marker::Go),
             26 => Some(Marker::Defer),
             27 => Some(Marker::Await),
+            28 => Some(Marker::FinallyStart),
+            29 => Some(Marker::FinallyEnd),
             _ => None,
         }
     }
@@ -138,6 +144,8 @@ impl Marker {
             Marker::TryStart => "TRY_START",
             Marker::TryEnd => "TRY_END",
             Marker::CatchStart => "CATCH_START",
+            Marker::FinallyStart => "FINALLY_START",
+            Marker::FinallyEnd => "FINALLY_END",
             Marker::Go => "GO",
             Marker::Defer => "DEFER",
             Marker::Await => "AWAIT",
@@ -168,6 +176,8 @@ impl Marker {
             "try_start" => Some(Marker::TryStart),
             "try_end" => Some(Marker::TryEnd),
             "catch_start" => Some(Marker::CatchStart),
+            "finally_start" => Some(Marker::FinallyStart),
+            "finally_end" => Some(Marker::FinallyEnd),
             "go" => Some(Marker::Go),
             "defer" => Some(Marker::Defer),
             "await" => Some(Marker::Await),
@@ -211,6 +221,8 @@ pub const MARKER_CATCH_START: u64 = 24;
 pub const MARKER_GO: u64 = 25;
 pub const MARKER_DEFER: u64 = 26;
 pub const MARKER_AWAIT: u64 = 27;
+pub const MARKER_FINALLY_START: u64 = 28;
+pub const MARKER_FINALLY_END: u64 = 29;
 
 /// Helper để đọc chain sang danh sách marker — tiện cho code đọc.
 #[allow(dead_code)]
@@ -714,6 +726,10 @@ pub struct FlowCall {
     /// Tên các target fan-out khi dynamic dispatch (đã resolve id → name).
     #[serde(default)]
     pub candidate_names: Vec<String>,
+    /// Id các target fan-out — song song `candidate_names`, để engine fork được
+    /// trên từng candidate thay vì chỉ hiển thị tên.
+    #[serde(default)]
+    pub candidate_ids: Vec<SymbolId>,
 }
 
 /// Kết quả resolve symbol theo id/name — `ambiguous=true` khi name trùng nhiều
@@ -826,6 +842,7 @@ impl From<Marker> for TraceAction {
             Marker::Loop | Marker::LoopBack => Self::Loop,
             Marker::Break | Marker::Continue | Marker::StmtEnd => Self::Statement,
             Marker::TryStart | Marker::TryEnd | Marker::CatchStart => Self::Statement,
+            Marker::FinallyStart | Marker::FinallyEnd => Self::Statement,
             Marker::Go | Marker::Defer | Marker::Await => Self::Statement,
         }
     }

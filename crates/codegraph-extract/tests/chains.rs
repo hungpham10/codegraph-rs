@@ -132,9 +132,51 @@ def process(x):
             "[CALL_ENTER]",
             "ok",
             "[CALL_EXIT]",
+            "[FINALLY_START]",
             "[CALL_ENTER]",
             "cleanup",
             "[CALL_EXIT]",
+            "[FINALLY_END]",
+        ]
+    );
+}
+
+#[test]
+fn java_try_catch_multi_catch_and_finally() {
+    let c = walk(
+        "java",
+        r#"
+class Loader {
+    void run(String name) {
+        try {
+            open(name);
+        } catch (IOException | SQLException e) {
+            recover(e);
+        } finally {
+            close(name);
+        }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        c,
+        [
+            "[TRY_START]",
+            "[CALL_ENTER]",
+            "open",
+            "[CALL_EXIT]",
+            "[TRY_END]",
+            "[CATCH_START]",
+            "[CALL_ENTER]",
+            "recover",
+            "[CALL_EXIT]",
+            "[BRANCH_END]",
+            "[FINALLY_START]",
+            "[CALL_ENTER]",
+            "close",
+            "[CALL_EXIT]",
+            "[FINALLY_END]",
         ]
     );
 }

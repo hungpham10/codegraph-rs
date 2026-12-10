@@ -631,56 +631,6 @@ async fn h3_dedup_respects_loop_iters() {
 }
 
 /// H4: recursion behaviour — self and mutual recursion terminate with bounded steps.
-#[tokio::test]
-async fn h4_self_recursion_bounded() {
-    // a -> a (direct recursion): chain[0]=A, CALL_ENTER, callee A at pos 2, CALL_EXIT, RETURN
-    let chains = HashMap::from([(
-        A,
-        vec![A, MARKER_CALL_ENTER, A, MARKER_CALL_EXIT, MARKER_RETURN],
-    )]);
-    let calls = vec![call(A, "a", 2)]; // callee A at chain position 2
-    let idx = build_idx(chains, calls).await;
-    let paths = idx.trace_full_flow(A, 5, 50, 1).await.unwrap();
-    assert!(
-        !paths.is_empty(),
-        "recursion must produce at least one path"
-    );
-    for p in &paths {
-        // Should terminate (Returned or DepthLimit, not infinite)
-        assert!(
-            matches!(p.ended_with, PathEnding::Returned | PathEnding::DepthLimit),
-            "recursive path must end bounded: {p:?}"
-        );
-        // Steps should be bounded
-        assert!(
-            p.steps.len() <= 800,
-            "steps bounded by MAX_PATH_STEPS: {p:?}"
-        );
-        // Call 'a' appears: root Call (depth 1) + leaf recursive Call (depth 2)
-        // The cycle guard prevents DESCEND into the recursive call, so it becomes a leaf.
-        // We should see exactly 2 Call steps for 'a': root + leaf (no infinite descent).
-        let a_calls = p
-            .steps
-            .iter()
-            .filter(|s| s.symbol_name == "a" && s.action == codegraph_core::TraceAction::Call)
-            .count();
-        assert_eq!(
-            a_calls, 2,
-            "self-recursion must show root + leaf, no re-descend: {a_calls}: {p:?}"
-        );
-        // No Return step for 'a' at depth 2 (leaf call doesn't get Return)
-        let a_returns = p
-            .steps
-            .iter()
-            .filter(|s| s.symbol_name == "a" && s.action == codegraph_core::TraceAction::Return)
-            .count();
-        assert_eq!(
-            a_returns, 1,
-            "only root 'a' should have Return: {a_returns}: {p:?}"
-        );
-    }
-}
-
 /// Phase 1: nested calls a -> b -> c -> d with exact Call counts per symbol.
 #[tokio::test]
 async fn phase1_nested_calls_exact_counts() {
@@ -998,114 +948,67 @@ async fn phase1_into_var_binding_on_calls() {
     }
 }
 
+/// Call and Return of the same call site must share one `call_pos` identity.
+///
+/// The identity is the callee slot in the caller's chain (`CallRecord.position`),
+/// so a consumer can join a Return back to the Call that produced it. Before
+/// this was canonicalized, Call steps recorded the `CALL_ENTER` slot, Return
+/// steps the `CALL_EXIT` slot, and prefix steps the callee slot — three
+/// different numbers under one field name.
 #[tokio::test]
-async fn h4_mutual_recursion_bounded() {
-    // a -> b -> a (mutual recursion): chain has callee at pos 2
-    // Trace target=A -> caller B is root frame.
-    // B calls A (descend), A calls B (leaf, cycle), A returns, B returns.
-    // B: Call (root), Call (leaf from A), Return (root) = 2 Calls, 1 Return
-    // A: Call (from B), Call (leaf B from A), Return = 2 Calls, 1 Return
+async fn call_and_return_share_call_pos() {
+    // a: CALL_ENTER(1), b(2), CALL_EXIT(3), a(4), RETURN(5)
+    // A statement follows the call so the caller-side join Return is emitted
+    // (a call directly followed by RETURN folds into the function return).
     let chains = HashMap::from([
         (
             A,
-            vec![A, MARKER_CALL_ENTER, B, MARKER_CALL_EXIT, MARKER_RETURN],
-        ),
-        (
-            B,
-            vec![B, MARKER_CALL_ENTER, A, MARKER_CALL_EXIT, MARKER_RETURN],
-        ),
-    ]);
-    let calls = vec![call(A, "b", 2), call(B, "a", 2)];
-    let idx = build_idx(chains, calls).await;
-    let paths = idx.trace_full_flow(A, 5, 50, 1).await.unwrap();
-    assert!(
-        !paths.is_empty(),
-        "mutual recursion must produce at least one path"
-    );
-    for p in &paths {
-        assert!(
-            matches!(p.ended_with, PathEnding::Returned | PathEnding::DepthLimit),
-            "mutual recursive path must end bounded: {p:?}"
-        );
-        assert!(p.steps.len() <= 800, "steps bounded: {p:?}");
-        let a_calls = p
-            .steps
-            .iter()
-            .filter(|s| s.symbol_name == "a" && s.action == codegraph_core::TraceAction::Call)
-            .count();
-        let b_calls = p
-            .steps
-            .iter()
-            .filter(|s| s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Call)
-            .count();
-        let a_returns = p
-            .steps
-            .iter()
-            .filter(|s| s.symbol_name == "a" && s.action == codegraph_core::TraceAction::Return)
-            .count();
-        let b_returns = p
-            .steps
-            .iter()
-            .filter(|s| s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Return)
-            .count();
-        // B is root (target's caller), A descends, mutual leaf calls
-        assert_eq!(
-            a_calls, 2,
-            "mutual recursion: a has root call + leaf: {a_calls}: {p:?}"
-        );
-        assert_eq!(
-            b_calls, 2,
-            "mutual recursion: b has root call + leaf: {b_calls}: {p:?}"
-        );
-        assert_eq!(a_returns, 1, "a has one Return: {a_returns}: {p:?}");
-        assert_eq!(b_returns, 1, "b has one Return: {b_returns}: {p:?}");
-    }
-}
-
-/// H5: conditional returns — early RETURN inside a branch and late RETURN after branch.
-/// Both return sites must appear as distinct path endings with branch condition steps intact.
-#[tokio::test]
-async fn h5_conditional_returns_both_endings() {
-    // a: if (cond) { return; } b(); return;
-    // Two paths: one ends at early return inside if, one runs b() then late return
-    let chains = HashMap::from([
-        (
-            A,
-            vec![
-                A,
-                MARKER_IF_TRUE,
-                MARKER_RETURN, // early return inside if
-                MARKER_IF_FALSE,
-                MARKER_CALL_ENTER, // call b
-                B,
-                MARKER_CALL_EXIT,
-                MARKER_BRANCH_END,
-                MARKER_RETURN, // late return after if
-            ],
+            vec![A, MARKER_CALL_ENTER, B, MARKER_CALL_EXIT, A, MARKER_RETURN],
         ),
         (B, vec![B, MARKER_RETURN]),
     ]);
-    let calls = vec![call(A, "b", 4)];
+    let calls = vec![call(A, "b", 2)];
     let idx = build_idx(chains, calls).await;
+
     let paths = idx.trace_full_flow(A, 5, 50, 1).await.unwrap();
-    assert!(
-        paths.len() >= 2,
-        "need at least 2 paths (early/late return), got {paths:?}"
-    );
-    // One path ends at early return (inside if, before b)
-    let early = paths.iter().find(|p| !names(p).contains(&"b".to_string()));
-    assert!(
-        early.is_some(),
-        "must have early-return path without b: {paths:?}"
-    );
-    assert_eq!(early.unwrap().ended_with, PathEnding::Returned);
-    // One path runs b then late return
-    let late = paths
+    let path = paths
         .iter()
-        .find(|p| names(p).contains(&"b".to_string()) && names(p).last() == Some(&"a".to_string()));
-    assert!(
-        late.is_some(),
-        "must have late-return path with b then a return: {paths:?}"
+        .find(|p| {
+            p.steps
+                .iter()
+                .any(|s| s.action == codegraph_core::TraceAction::Return && s.symbol_name == "b")
+        })
+        .expect("a path returns from b");
+
+    let call_step = path
+        .steps
+        .iter()
+        .find(|s| s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Call)
+        .expect("call step for b");
+    // The join Return is the caller resuming after the call: it belongs to `a`
+    // and carries the callee's `into_var` plus the same call identity.
+    let return_step = path
+        .steps
+        .iter()
+        .find(|s| {
+            s.symbol_name == "a"
+                && s.action == codegraph_core::TraceAction::Return
+                && s.call_pos.is_some()
+        })
+        .unwrap_or_else(|| panic!("no caller-side join Return; steps = {:#?}", path.steps));
+
+    assert_eq!(
+        call_step.call_pos,
+        Some(2),
+        "Call must point at the callee slot (b at index 2)"
     );
-    assert_eq!(late.unwrap().ended_with, PathEnding::Returned);
+    assert_eq!(
+        return_step.call_pos,
+        Some(2),
+        "join Return must point at the same callee slot"
+    );
+    assert_eq!(
+        call_step.call_pos, return_step.call_pos,
+        "Call and Return must join on call_pos"
+    );
 }

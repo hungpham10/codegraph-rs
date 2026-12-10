@@ -19,9 +19,10 @@ use codegraph_core::FlowMarker;
 use codegraph_core::{
     Annotation, CallRecord, Result, ScopeLevel, Symbol, SymbolKind, MARKER_BRANCH_END,
     MARKER_BREAK, MARKER_CALL_ENTER, MARKER_CALL_EXIT, MARKER_CATCH_START, MARKER_CONTINUE,
-    MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_LOOP, MARKER_LOOP_BACK, MARKER_RETURN, MARKER_STMT_END,
-    MARKER_SWITCH_CASE, MARKER_SWITCH_CLOSE, MARKER_SWITCH_END, MARKER_SWITCH_START, MARKER_THROW,
-    MARKER_TRY_END, MARKER_TRY_START, SYMBOL_BASE,
+    MARKER_FINALLY_END, MARKER_FINALLY_START, MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_LOOP,
+    MARKER_LOOP_BACK, MARKER_RETURN, MARKER_STMT_END, MARKER_SWITCH_CASE, MARKER_SWITCH_CLOSE,
+    MARKER_SWITCH_END, MARKER_SWITCH_START, MARKER_THROW, MARKER_TRY_END, MARKER_TRY_START,
+    SYMBOL_BASE,
 };
 use codegraph_graph::{FileDeps, FnPtrAssign, ParseResult};
 use std::collections::HashMap;
@@ -1041,7 +1042,7 @@ fn walk_chain(
                 for ch in named_children(node) {
                     walk_chain(ctx, &ch, depth + 1, in_loop, None);
                 }
-                emit_flow_macro(ctx, hit);
+                emit_flow_macro(ctx, hit, node.start_position().row as u32 + 1);
                 return;
             }
         }
@@ -1052,7 +1053,7 @@ fn walk_chain(
         }
         chain_push(ctx, MARKER_CALL_EXIT);
         if let Some(hit) = &flow_hit.filter(|h| h.keep_call) {
-            emit_flow_throw(ctx, hit);
+            emit_flow_throw(ctx, hit, node.start_position().row as u32 + 1);
         }
         return;
     }
@@ -1071,7 +1072,7 @@ fn walk_chain(
         };
         // Nhãn trigger của nhánh if (`IF_TRUE: <cond>`); else dùng phủ định.
         if let Some(c) = &if_cond {
-            emit_branch_label(ctx, c);
+            emit_branch_label(ctx, c, node.start_position().row as u32 + 1);
         }
         // Calls TRONG condition (`if (a() && b(c()))`) được emit ngay sau IF_TRUE
         // — trước đây rớt khỏi chain (không tìm/search được).
@@ -1092,7 +1093,11 @@ fn walk_chain(
                 } else {
                     chain_push(ctx, MARKER_IF_FALSE);
                     if let Some(c) = &if_cond {
-                        emit_branch_label(ctx, &format!("!{c}"));
+                        emit_branch_label(
+                            ctx,
+                            &format!("!{c}"),
+                            node.start_position().row as u32 + 1,
+                        );
                     }
                     walk_alternative(ctx, &alt, depth, in_loop, negate_cond(if_cond));
                 }
@@ -1123,7 +1128,7 @@ fn walk_chain(
         let loop_cond = loop_cond_text.clone();
         // Nhãn trigger của loop ngay tại marker LOOP.
         if let Some(l) = &loop_cond_text {
-            emit_branch_label(ctx, l);
+            emit_branch_label(ctx, l, node.start_position().row as u32 + 1);
         }
         // do-while/repeat: condition chạy SAU body → emit sau.
         let is_do_while =
@@ -1163,7 +1168,7 @@ fn walk_chain(
         if let Some(cn) = discriminant_node {
             if let Some(dt) = text(&cn, ctx.src) {
                 if !dt.is_empty() {
-                    emit_branch_label(ctx, &dt);
+                    emit_branch_label(ctx, &dt, node.start_position().row as u32 + 1);
                 }
             }
         }
@@ -1171,7 +1176,7 @@ fn walk_chain(
             chain_push(ctx, MARKER_SWITCH_CASE);
             // Nhãn trigger của case (`Cmd::Init`, `1`, `_`, `'store'`).
             if let Some(l) = case_pattern_text(&case, ctx.src) {
-                emit_branch_label(ctx, &l);
+                emit_branch_label(ctx, &l, case.start_position().row as u32 + 1);
             }
             // String-literal case label → call-name ảo (search_by_call).
             emit_case_label(ctx, &case, in_loop, condition.clone());
@@ -1222,10 +1227,11 @@ fn walk_chain(
         chain_push(ctx, MARKER_THROW);
         // Nhãn exception type ngay tại THROW (`throw ValueError(...)` →
         // `throw ValueError`) — interpreter dùng để match catch handler.
+        let line = node.start_position().row as u32 + 1;
         if let Some(t) = exception_type_of(node, ctx.src) {
-            emit_branch_label(ctx, &format!("throw {t}"));
+            emit_branch_label(ctx, &format!("throw {t}"), line);
         } else {
-            emit_branch_label(ctx, "throw");
+            emit_branch_label(ctx, "throw", line);
         }
         for ch in named_children(node) {
             walk_chain(ctx, &ch, depth + 1, in_loop, condition.clone());
@@ -1234,10 +1240,12 @@ fn walk_chain(
     }
 
     // 7. Try — layout: [TRY_START, ...try body..., TRY_END, CATCH_START, <handler1>,
-    //    CATCH_START, <handler2>, ...]. Interpreter giữ runtime catch_stack (push tại
-    //    TRY_START, pop tại TRY_END) và khi bắt THROW nhảy tới CATCH_START khớp type
-    //    (nhãn `except <Type>`/`catch <Type>` gắn tại CATCH_START; handler không type
-    //    khớp mọi exception).
+    //    CATCH_START, <handler2>, ..., FINALLY_START, <finally>, FINALLY_END].
+    //    Interpreter giữ runtime catch_stack (push tại TRY_START, pop tại TRY_END)
+    //    và khi bắt THROW nhảy tới CATCH_START khớp type (nhãn
+    //    `except <Type>`/`catch <Type>` gắn tại CATCH_START; handler không type
+    //    khớp mọi exception). FINALLY_START/END đánh dấu vùng cleanup để engine
+    //    biết extend của finally body.
     if ctx.spec.markers.try_kinds.contains(&k) {
         chain_push(ctx, MARKER_TRY_START);
         if let Some(body) = node.child_by_field_name(ctx.spec.markers.body_field) {
@@ -1253,7 +1261,7 @@ fn walk_chain(
                 let label = except_label(&ch, ctx.src)
                     .map(|l| format!("catch {l}"))
                     .unwrap_or_else(|| "catch".to_string());
-                emit_branch_label(ctx, &label);
+                emit_branch_label(ctx, &label, ch.start_position().row as u32 + 1);
                 walk_clause(ctx, &ch, depth + 1, in_loop, condition.clone());
                 chain_push(ctx, MARKER_BRANCH_END);
             }
@@ -1265,7 +1273,9 @@ fn walk_chain(
         }
         for ch in named_children(node) {
             if ctx.spec.markers.finally_kinds.contains(&ch.kind()) {
+                chain_push(ctx, MARKER_FINALLY_START);
                 walk_clause(ctx, &ch, depth + 1, in_loop, condition.clone());
+                chain_push(ctx, MARKER_FINALLY_END);
             }
         }
         return;
@@ -1344,7 +1354,7 @@ fn walk_alternative(
             Some(cond_text)
         };
         if let Some(c) = &elif_cond {
-            emit_branch_label(ctx, c);
+            emit_branch_label(ctx, c, alt.start_position().row as u32 + 1);
         }
         if let Some(cn) = cond_node {
             walk_chain(ctx, &cn, depth + 1, in_loop, elif_cond.clone());
@@ -1566,6 +1576,9 @@ fn is_case_body_kind(kind: &str) -> bool {
 
 /// Nhãn handler của `except`/`catch` — `except ValueError:` → `ValueError`.
 /// Tìm node đầu tiên không phải body trong except_clause.
+///
+/// Multi-catch giữ nguyên toàn bộ union: Java `catch (IOException | SQLException e)`
+/// → `IOException|SQLException`, để engine subtype-match được từng type.
 fn except_label<'a>(node: &Node<'a>, src: &[u8]) -> Option<String> {
     named_children(node)
         .into_iter()
@@ -1574,8 +1587,17 @@ fn except_label<'a>(node: &Node<'a>, src: &[u8]) -> Option<String> {
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .map(|t| {
-            // Java `catch (IOException e)` → `IOException e` → `IOException`.
+            // Java `catch (IOException | SQLException e)` → types, bỏ binding `e`.
             let t = t.trim_start_matches('(').trim();
+            let types: Vec<&str> = t.split('|').map(str::trim).collect();
+            if types.len() > 1 {
+                return types
+                    .iter()
+                    .map(|part| part.split_whitespace().next().unwrap_or(part))
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("|");
+            }
             t.split_whitespace().next().unwrap_or(t).to_string()
         })
 }
@@ -1642,7 +1664,7 @@ fn macro_flow_hit(ctx: &ChainCtx, node: &Node, rule: &CallRule) -> Option<FlowHi
 /// đóng try body (`TRY_END` → interpreter skip handlers trong path bình
 /// thường) rồi mới mở handler. `PG_END_TRY` → `BRANCH_END` đóng handler, hoặc
 /// `TRY_END` đóng try không handler.
-fn emit_flow_macro(ctx: &mut ChainCtx, hit: &FlowHit) {
+fn emit_flow_macro(ctx: &mut ChainCtx, hit: &FlowHit, line: u32) {
     match hit.marker {
         FlowMarker::TryStart => {
             chain_push(ctx, MARKER_TRY_START);
@@ -1658,7 +1680,7 @@ fn emit_flow_macro(ctx: &mut ChainCtx, hit: &FlowHit) {
                     Some(l) => format!("catch {l}"),
                     None => "catch".to_string(),
                 };
-                emit_branch_label(ctx, &label);
+                emit_branch_label(ctx, &label, line);
                 ctx.flow_try.push(TryPhase::Handler);
             }
             _ => {
@@ -1683,12 +1705,12 @@ fn emit_flow_macro(ctx: &mut ChainCtx, hit: &FlowHit) {
         FlowMarker::Throw => {
             // Macro throw thuần (keep_call=false): chỉ marker + label.
             chain_push(ctx, MARKER_THROW);
-            emit_branch_label(ctx, &throw_label(hit));
+            emit_branch_label(ctx, &throw_label(hit), line);
         }
         FlowMarker::IfTrue => {
             chain_push(ctx, MARKER_IF_TRUE);
             if let Some(l) = &hit.label {
-                emit_branch_label(ctx, l);
+                emit_branch_label(ctx, l, line);
             }
         }
         FlowMarker::IfFalse => chain_push(ctx, MARKER_IF_FALSE),
@@ -1713,12 +1735,12 @@ fn throw_label(hit: &FlowHit) -> String {
 /// Emit `MARKER_THROW` + nhãn cho một call có rule flow (`keep_call = true`):
 /// throw-er (ereport, longjmp…) là call thật — truncate phần try body còn lại
 /// là việc của interpreter; CallRecord vẫn được ghi như call thường.
-fn emit_flow_throw(ctx: &mut ChainCtx, hit: &FlowHit) {
+fn emit_flow_throw(ctx: &mut ChainCtx, hit: &FlowHit, line: u32) {
     chain_push(ctx, MARKER_THROW);
-    emit_branch_label(ctx, &throw_label(hit));
+    emit_branch_label(ctx, &throw_label(hit), line);
 }
 
-fn emit_branch_label(ctx: &mut ChainCtx, label: &str) {
+fn emit_branch_label(ctx: &mut ChainCtx, label: &str, line: u32) {
     let name = label.trim();
     if name.is_empty() {
         return;
@@ -1729,7 +1751,7 @@ fn emit_branch_label(ctx: &mut ChainCtx, label: &str) {
         call_name: String::new(),
         position,
         arg_exprs: Vec::new(),
-        line: 0,
+        line,
         condition: Some(name.to_string()),
         is_loop_body: false,
         effect: codegraph_core::EffectType::None,

@@ -168,6 +168,14 @@ gốc — nên mọi query hưởng lợi chung từ marker infra mà không c�
 - Throw/swallow cross-function chỉ ghép chính xác theo các path mà trace đã
   có explore theo caller chain của GraphIndex (giới hạn chung của trace).
 
+### Forward explorer (interprocedural flow)
+
+`codegraph_trace_full_flow` đi ngược từ target qua callers. Hướng còn lại —
+cho một entry, đi xuôi qua call/return/branch/loop/exception — do
+`GraphIndex::explore_flow` / `explore_flow_paths` đảm nhận, cùng region model
+try/catch/finally, stack unwinding và `TransitionEvidence` cho provenance.
+Chi tiết + bảng semantics hỗ trợ: [docs/agent/flow-explorer.md](agent/flow-explorer.md).
+
 ### Vòng lặp khai báo (LLM-authored)
 
 1. Đọc source quanh macro để hiểu cấu trúc (PG_TRY / body / throw / PG_CATCH /
