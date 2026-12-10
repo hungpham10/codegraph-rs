@@ -10,7 +10,9 @@ use codegraph_core::{
     FunctionScope, MemberInfo, ResolveResult, Result, SearchFlowResult, Symbol, SymbolKind,
     SymbolMatch,
 };
-use codegraph_graph::{GraphIndex, SearchCursor, SharedGraphIndex};
+use codegraph_graph::{
+    ExecutionSlice, ExplorationBudget, GraphIndex, SearchCursor, SharedGraphIndex,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -564,6 +566,27 @@ impl GraphApi {
     /// Flow của symbol — chain render (marker + callee) + call edges.
     pub async fn flow(&self, id: u64) -> Result<FlowResult> {
         self.index().await.flow(id).await
+    }
+
+    /// Explore interprocedural execution flow forward from `entry`, returning the
+    /// richest slice with call/return chain, exception records, evidence, and
+    /// status.
+    pub async fn explore_flow(
+        &self,
+        entry: u64,
+        budget: Option<ExplorationBudget>,
+    ) -> Result<ExecutionSlice> {
+        self.index().await.explore_flow(entry, budget).await
+    }
+
+    /// Explore interprocedural execution flow forward from `entry`, returning
+    /// every distinct explored path ordered richest first.
+    pub async fn explore_flow_paths(
+        &self,
+        entry: u64,
+        budget: Option<ExplorationBudget>,
+    ) -> Result<Vec<ExecutionSlice>> {
+        self.index().await.explore_flow_paths(entry, budget).await
     }
 
     /// Trace full flow đến target với stacktrace từ các caller.

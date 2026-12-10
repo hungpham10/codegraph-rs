@@ -104,10 +104,10 @@ pub use crate::diff::{FileDiff, Hunk, ParsedDiff, parse_unified_diff};
 pub use crate::embeddings::warm_model_cache;
 pub use crate::embeddings::{EmbeddingConfig, set_embedding_config};
 pub use crate::flow::{
-    ExceptionRecord as FlowException, ExceptionType as FlowExceptionType,
-    ExecutionSlice as FlowSlice, ExplorationBudget as FlowBudget, FlowExplorer as FlowEngine,
-    PartialReason as FlowPartialReason, SliceStatus as FlowSliceStatus, SliceStep as FlowSliceStep,
-    SliceStepKind as FlowStepKind,
+    ExceptionRecord as FlowException, ExceptionType as FlowExceptionType, ExecutionSlice,
+    ExecutionSlice as FlowSlice, ExplorationBudget, ExplorationBudget as FlowBudget,
+    FlowExplorer as FlowEngine, PartialReason as FlowPartialReason, SliceStatus as FlowSliceStatus,
+    SliceStep as FlowSliceStep, SliceStepKind as FlowStepKind,
 };
 pub use crate::meminfo::{MemTracker, fmt_bytes, peak_rss_bytes, rss_bytes};
 pub use crate::memtrack::MemBreakdown;

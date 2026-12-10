@@ -4,6 +4,7 @@ use codegraph_api::{GraphApi, Pagination};
 use codegraph_context::{Candidate, ContextRequest, Format, RankOutcome, Rerank};
 use codegraph_core::{Error, Result, Symbol, SymbolKind, SymbolMatch};
 use codegraph_docs::tokenize::DocToken;
+use codegraph_graph::ExplorationBudget;
 use rmcp::model::Tool;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -78,7 +79,7 @@ fn tool_defs() -> Vec<ToolDef> {
     vec![
         tool(
             "codegraph_symbol",
-            "Look up a symbol by id or exact name. Duplicate names → ambiguous with the full match list; retry with symbol_id.",
+            "Get symbol definition: look up one function, method, class or variable by id or exact name (go to definition). Duplicate names return ambiguous with all matches; retry with the id.",
             json!({ "type": "object", "properties": {
                 "id": { "type": "integer" },
                 "name": { "type": "string" },
@@ -87,7 +88,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_callers",
-            "Find functions that (transitively) call the given symbol. Code-index queries support timeout_ms (default 20000; 0 disables) and resume: on timeout retry with the returned resume id and the same node/depth. Binary queries do not support timeout/resume.",
+            "Find callers: who calls this function, direct or transitive (upstream call hierarchy, incoming calls, find usages). Code-index queries support timeout_ms and resume (retry with the same node and depth); binary queries do not.",
             json!({ "type": "object", "properties": {
                 "resume": { "type": "string", "description": "Resume id returned by a timed-out code-index callers query." },
                 "timeout_ms": { "type": "integer", "minimum": 0, "default": 20000 },
@@ -99,7 +100,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_callees",
-            "Find functions called directly by the given symbol.",
+            "Find callees: what this function calls directly (downstream outgoing calls, invoked functions).",
             json!({ "type": "object", "properties": {
                 "node": { "type": "integer" },
                 "detail": { "type": "string", "enum": ["minimal", "medium", "verbose"], "description": "Symbol detail for this call (overrides session default): minimal = id/name/kind/file/line, medium = + signature, verbose = full Symbol." },
@@ -108,7 +109,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_impact",
-            "Impact radius: who transitively depends on this symbol.",
+            "Change impact analysis (blast radius): what breaks or is affected if I modify, rename or delete this symbol. Lists transitive dependents.",
             json!({ "type": "object", "properties": {
                 "node": { "type": "integer" },
                 "max_depth": { "type": "integer", "default": 3 },
@@ -118,7 +119,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_flow",
-            "Call chain of a symbol: markers (LOOP, IF_TRUE, …) + callee names + call sites with line/condition/effect.",
+            "Show the control flow inside one function: ordered calls with line, guard condition and effect, plus if/else branch and loop markers.",
             json!({ "type": "object", "properties": {
                 "node": { "type": "integer" },
                 "detail": { "type": "string", "enum": ["minimal", "medium", "verbose"], "description": "Detail for the embedded symbol (overrides session default): minimal = id/name/kind/file/line, medium = + signature, verbose = full Symbol." },
@@ -126,18 +127,40 @@ fn tool_defs() -> Vec<ToolDef> {
             }, "required": ["node"] }),
         ),
         tool(
+            "codegraph_explore_flow",
+            "Simulate interprocedural execution paths forward from an entry function across calls, returns, branches, loops and exceptions. Returns the single richest path with evidence and status.",
+            json!({ "type": "object", "properties": {
+                "entry_id": { "type": "integer", "description": "Symbol ID of the entry function" },
+                "max_states": { "type": "integer", "default": 20000, "description": "Maximum states to explore" },
+                "max_steps": { "type": "integer", "default": 50000, "description": "Maximum transitions to process" },
+                "max_depth": { "type": "integer", "default": 32, "description": "Maximum call stack depth" },
+                "max_loop_iter": { "type": "integer", "default": 2, "description": "Maximum iterations per loop" }
+            }, "required": ["entry_id"] }),
+        ),
+        tool(
+            "codegraph_explore_flow_paths",
+            "Enumerate all distinct execution paths forward from an entry function, richest first: every if/else arm and exception alternative (path coverage, edge cases).",
+            json!({ "type": "object", "properties": {
+                "entry_id": { "type": "integer", "description": "Symbol ID of the entry function" },
+                "max_states": { "type": "integer", "default": 20000, "description": "Maximum states to explore" },
+                "max_steps": { "type": "integer", "default": 50000, "description": "Maximum transitions to process" },
+                "max_depth": { "type": "integer", "default": 32, "description": "Maximum call stack depth" },
+                "max_loop_iter": { "type": "integer", "default": 2, "description": "Maximum iterations per loop" }
+            }, "required": ["entry_id"] }),
+        ),
+        tool(
             "codegraph_trace_full_flow",
-            "Trace full execution flow to target function with stacktrace from callers. Returns all possible paths from callers through to target with call/return/throw/branch information.",
+            "Backward trace: how execution reaches a target function. All paths from upstream callers to the target with stack trace, branch conditions, returns and throws (debug, root cause, reachability).",
             json!({ "type": "object", "properties": {
                 "target_id": { "type": "integer", "description": "Symbol ID of the target function" },
-                "max_depth": { "type": "integer", "default": 5, "description": "Số caller hops tối đa khi dò ngược caller→target (path dài hops+1). KHÔNG giới hạn loop nội bộ — dùng max_loop_iter cho loop." },
-            "max_loop_iter": { "type": "integer", "default": 1, "description": "Số lần tối đa trace loop body (mặc định 1: body chạy 1 lần rồi exit — chống phình output; tăng nếu cần trace nhiều iteration)." },
+                "max_depth": { "type": "integer", "default": 5, "description": "Maximum caller hops when tracing caller→target (path length hops+1). Does NOT cap loops inside a function — use max_loop_iter for loops." },
+                "max_loop_iter": { "type": "integer", "default": 1, "description": "Maximum times to trace a loop body (default 1: the body runs once, then exits — keeps output bounded; raise it to trace more iterations)." },
                 "max_paths": { "type": "integer", "default": 50, "description": "Maximum number of paths to return" }
             }, "required": ["target_id"] }),
         ),
         tool(
             "codegraph_mermaid",
-            "Render a Mermaid diagram (flowchart / graph) for a symbol — the visual variant of the diagram queries. `kind`: 'flow' (what the function does: control-flow with if/else branches, loops, switch, returns and each call annotated with callee, line, guard condition and effect), 'callers' (upstream, transitive), 'callees' (downstream, where it calls), or 'impact' (transitive callers). `depth` limits BFS hops for callers/callees/impact (default 1; ignored for flow). Requires the server to start with --mermaid; otherwise the tool returns an error.",
+            "Draw a Mermaid diagram (visualize flowchart or call graph) for a symbol. kind: flow (control flow), callers, callees or impact; depth applies to all but flow. Requires server flag --mermaid.",
             json!({ "type": "object", "properties": {
                 "node": { "type": "integer", "description": "Symbol id to render." },
                 "kind": { "type": "string", "enum": ["flow", "callers", "callees", "impact"], "default": "flow" },
@@ -146,7 +169,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_search_flow",
-            "Find functions whose call chain contains a pattern. Pattern = comma-separated tokens: numeric ids, marker names (LOOP, IF_TRUE, IF_FALSE, BRANCH_END, RETURN, LOOP_BACK, SWITCH_CASE, SWITCH_END, BREAK, CONTINUE, THROW) or symbol names. On large indexes pass timeout_ms (default 20000); if the call returns a timeout error containing \"resume\": \"<id>\", retry the SAME call with that resume id to continue.",
+            "Search functions by control-flow pattern, e.g. calls inside a loop (N+1 query) or throw handling. Pattern = comma-separated symbol ids, symbol names or markers: LOOP, IF_TRUE, IF_FALSE, BRANCH_END, RETURN, LOOP_BACK, SWITCH_CASE, SWITCH_END, BREAK, CONTINUE, THROW. Supports timeout_ms and resume.",
             json!({ "type": "object", "properties": {
                 "pattern": { "type": "string" },
                 "limit": { "type": "integer", "default": 20 },
@@ -157,7 +180,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_context",
-            "Composed context for a symbol or topic (search + callers + callees + optional source). \"rerank\": \"jev\" lets Jev pick the closest symbol from a token-expanded candidate pool and returns a probability per hit plus \"no_match\" when nothing fits (requires `[jev] enabled = true` + token env).",
+            "Gather context to understand a symbol, feature or topic in one call: search, callers, callees and optional source code. Natural starting point for explaining how something works. rerank=jev picks the closest symbol with probabilities, or no_match (opt-in config and token).",
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
                 "depth": { "type": "integer", "default": 1 },
@@ -168,7 +191,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_references",
-            "Functions that call a library call whose name contains the query (includes unresolved external calls). On large indexes pass timeout_ms (default 20000); if the call returns a timeout error containing \"resume\": \"<id>\", retry the SAME call with that resume id to continue.",
+            "Find usages of a library or external API call by name substring: which functions use it, including unresolved third-party calls. Supports timeout_ms and resume.",
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
                 "limit": { "type": "integer", "default": 10 },
@@ -179,23 +202,23 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphcode_files",
-            "List indexed files under a path prefix.",
+            "List indexed source files and directory structure under a path prefix.",
             json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         ),
         tool(
             "codegraph_status",
-            "Full statistics across all three datasets: code graph (symbols/chains/edges/files), document graph (docs/nodes) and binary graph (symbols/entrypoints/imports/exports/binaries). A section is null when that dataset is not present in the workspace.",
+            "Health overview: statistics for code, document and binary graphs, and which datasets exist (is the workspace indexed?).",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_graphcode_stats",
-            "Code graph statistics only: symbol / chain / edge / file counts for the main code index.",
+            "Count source code symbols, call chains, edges and files (codebase size metrics).",
             json!({ "type": "object", "properties": {} }),
         ),
         // ── Admin tools (init / deinit / index) — thao tác trên session slot ──
         tool(
             "codegraph_init",
-            "Bind this MCP session to a workspace root (idempotent): creates .codegraph/ with .gitignore, version, and config.toml. Pass path (absolute workspace root) to select the directory for this session. index defaults to false — binding is quick and non-blocking (it does NOT index); call codegraph_index {} afterwards (or pass index=true here) only when you need a fresh index to query. detail sets the default symbol detail for list-tool responses (default medium). Re-running with a different path re-points the session.",
+            "Initialize setup: bind this session to a workspace root (open project or repository), creating .codegraph/. Run first, before any query. Idempotent; a new path re-points the session. Quick by default (index=false).",
             json!({ "type": "object", "properties": {
                 "path": { "type": "string", "description": "Absolute path of the workspace root to bind this session to." },
                 "index": { "type": "boolean", "default": false },
@@ -205,32 +228,32 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_deinit",
-            "Release this MCP session: unbind the current workspace root (root becomes null). The .codegraph/ directory and index stay on disk — call codegraph_init with a path again to re-bind. Every query tool refuses to run while the session is unbound.",
+            "Close or unbind the current workspace session. Index files stay on disk. Queries are refused until initialized again.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_index",
-            "Full re-index of the workspace into .codegraph/db.sqlite. Requires the workspace to be initialized (run codegraph_init first).",
+            "Build or refresh the code index (full re-index, rebuild stale data after code changes). Requires an initialized workspace.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_config_effects",
-            "Read/write project effect rules in .codegraph/config.toml `[[effect_rules]]` — declare what a call/macro DOES (semantic classification) and/or what control-flow MARKER it acts as. ONE bảng duy nhất cho cả hai dimension: `effect` (sql_query, http_call, panic, …) và `marker` (try_start, throw, if_true, if_false, branch_end, loop, loop_back, break, continue, return, …). ≥1 trong hai phải khai báo. Rules share the matcher schema (prefix|contains|exact, first-match-wins in declaration order) and take effect from the NEXT codegraph_index (the re-index re-classifies call records); the current thread applies them immediately.\n\nTypical pairing (PostgreSQL-style exception engine):\n  {op:'add', matcher:'exact', text:'PG_TRY', marker:'try_start'}\n  {op:'add', matcher:'exact', text:'PG_CATCH', marker:'catch_start'}  → no label = match EVERY exception\n  {op:'add', matcher:'exact', text:'PG_END_TRY', marker:'try_end'}\n  {op:'add', matcher:'contains', text:'ereport', effect:'panic', marker:'throw'}  → throw keeps CallRecord + effect panic\n\nMacro if/else/endif tự chế:\n  {op:'add', matcher:'exact', text:'IF', marker:'if_true', label:'...'}\n  {op:'add', matcher:'exact', text:'ELSE', marker:'if_false'}\n  {op:'add', matcher:'exact', text:'ENDIF', marker:'branch_end'}\n\n`label` chỉ hợp lệ với marker = throw | catch_start | if_true (exception type / điều kiện hiển thị).\n`keep_call` (boolean, optional): mặc định true cho throw (giữ CallRecord), false cho các marker khác (macro không phải call thật, chỉ emit marker).\nCảnh báo matcher: ưu tiên exact/prefix — contains:'longjmp' cũng trúng 'siglongjmp'/'setjmp'.\nVerify sau re-index: codegraph_search_flow {pattern:'THROW,CATCH'} và codegraph_flow.\nop: 'list' returns current rules (index order = removal index); 'add' appends {matcher, text, effect?, marker?, label?, keep_call?}; 'remove' deletes by index.",
+            "Configure custom effect rules in .codegraph/config.toml [[effect_rules]]: classify what a call or macro does (effect: sql_query, http_call, panic) and/or which control-flow marker it acts as (try_start, catch_start, try_end, throw, if_true, if_false, branch_end, loop, break, return). op: list, add, remove (by index). add needs effect or marker; matcher exact|prefix|contains, first match wins; prefer exact or prefix. label only for throw, catch_start (omit = catch all), if_true. keep_call defaults true for throw, else false. Example: exact PG_TRY -> try_start. Applies to the current thread immediately, elsewhere after re-index.",
             json!({ "type": "object", "properties": {
                 "op": { "type": "string", "enum": ["list", "add", "remove"] },
                 "matcher": { "type": "string", "enum": ["contains", "prefix", "exact"] },
                 "text": { "type": "string" },
                 "effect": { "type": "string" },
                 "marker": { "type": "string", "enum": ["try_start", "try_end", "catch_start", "throw", "if_true", "if_false", "branch_end", "break", "continue", "loop", "loop_back", "return"] },
-                "label": { "type": "string", "description": "Exception type / nhánh hiển thị — chỉ với marker = throw | catch_start | if_true." },
-                "keep_call": { "type": "boolean", "description": "Giữ CallRecord (mặc định true cho throw, false cho marker khác)." },
+                "label": { "type": "string", "description": "Exception type / branch label — only for marker = throw | catch_start | if_true." },
+                "keep_call": { "type": "boolean", "description": "Keep the CallRecord (default true for throw, false for other markers)." },
                 "index": { "type": "integer" }
             }, "required": ["op"] }),
         ),
         // ── Shared symbol search (code + binary datasets gộp trong một call) ──
         tool(
             "codegraph_search_symbol",
-            "Search symbols by name across the code index AND the binary graph (see `source`) with optional kind filter, match mode, and pagination. match: 'contains' (substring anywhere, default), 'prefix' (name starts with), 'suffix' (name ENDS with — e.g. query=\"Service\" finds every *Service class), 'exact' (exact name, case-insensitive), 'semantic' (vector KNN over symbol embeddings — find symbols by similar/approximate names when you don't remember the exact spelling), 'hybrid' (merge 'contains' + 'semantic' via Reciprocal Rank Fusion; binary hits fall back to 'contains'). source: 'all' (default) searches both datasets — binary hits come back in the separate `binary` section; 'code' or 'binary' restricts to one dataset. Use 'total' with 'offset' to fetch further pages until offset >= total. On large indexes pass timeout_ms (default 20000); if the call returns a timeout error containing \"resume\": \"<id>\", retry the SAME call with that resume id to continue. When more results remain, the response includes a resume id you can pass to page further without re-scanning.",
+            "Search symbols by name: find a function, method, class, interface, enum, variable or file in the source code index and binary graph. match: contains (default), prefix, suffix, exact, semantic (fuzzy, approximate or forgotten spelling, vector embeddings), hybrid (contains + semantic). Filter by kind and source; paginate with offset/total or resume.",
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
                 "source": { "type": "string", "enum": ["all", "code", "binary"], "default": "all", "description": "Which dataset(s) to search: 'all' = code index + binary graph, 'code' = code index only, 'binary' = binary graph only." },
@@ -248,7 +271,7 @@ fn tool_defs() -> Vec<ToolDef> {
         // ── Class queries (codegraph_graphcode_class / codegraph_graphcode_list_types) ──
         tool(
             "codegraph_graphcode_class",
-            "Get class/interface/enum details with fields and methods as separate lists.",
+            "Inspect a class, interface or enum: its fields (properties, members) and methods.",
             json!({ "type": "object", "properties": {
                 "class_name": { "type": "string" },
                 "id": { "type": "integer" },
@@ -257,7 +280,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphcode_list_types",
-            "List all class/interface/enum symbols in the index (paginated). `kind` selects which: 'class', 'interface', or 'enum'. On large indexes pass timeout_ms (default 20000); if the call returns a timeout error containing \"resume\": \"<id>\", retry the SAME call with that resume id to continue.",
+            "List all classes, interfaces or enums in the codebase (type inventory, data models). Paginated; supports timeout_ms and resume.",
             json!({ "type": "object", "properties": {
                 "kind": { "type": "string", "enum": ["class", "interface", "enum"], "default": "class", "description": "Which type symbols to list: class, interface, or enum." },
                 "limit": { "type": "integer", "default": 20 },
@@ -270,7 +293,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphcode_function_scope",
-            "Get a function's parameters and local variables. Disambiguate duplicate function names with 'id' from codegraph_search_symbol (pass 'id' alone).",
+            "Get a function's parameters (arguments) and local variables. For duplicate names pass id alone.",
             json!({ "type": "object", "properties": {
                 "func_name": { "type": "string" },
                 "id": { "type": "integer" },
@@ -280,7 +303,7 @@ fn tool_defs() -> Vec<ToolDef> {
         // ── Annotation / call / dependency queries ──
         tool(
             "codegraph_graphcode_search_by_annotation",
-            "Search symbols by annotation (e.g. @RestController, @GetMapping, @Autowired, @Override). Case-insensitive substring match. Optional kind filter. On large indexes pass timeout_ms (default 20000); if the call returns a timeout error containing \"resume\": \"<id>\", retry the SAME call with that resume id to continue.",
+            "Find symbols by annotation or decorator, e.g. @RestController, @GetMapping (REST API endpoints, routes), @Autowired (dependency injection), @Override. Case-insensitive substring. Supports timeout_ms and resume.",
             json!({ "type": "object", "properties": {
                 "annotation": { "type": "string" },
                 "kind": { "type": "string", "enum": ["function", "method", "class", "interface", "enum", "variable", "constant", "parameter", "field", "module", "file"] },
@@ -294,12 +317,12 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphcode_dependencies",
-            "List dependencies (module prefixes) derived from indexed call names: internal (modules that resolve to in-repo symbols) vs external (e.g. fmt, requests, java.util). Sorted by call-site count.",
+            "List project dependencies: internal modules and external libraries, packages and imports derived from call names, sorted by call-site count.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_query_usage_report",
-            "MCP tool-usage telemetry: total calls/errors, answer_bytes (JSON returned to the LLM), and estimated source_bytes (bytes of source files the answers reference, i.e. code-reading avoided). Per-tool aggregates sorted by call count. Pass reset=true to clear accumulated stats.",
+            "MCP tool usage telemetry: call counts, errors, answer bytes and estimated source reading avoided (token savings). reset=true clears.",
             json!({ "type": "object", "properties": {
                 "limit": { "type": "integer", "default": 0 },
                 "reset": { "type": "boolean", "default": false }
@@ -308,7 +331,7 @@ fn tool_defs() -> Vec<ToolDef> {
         // ── Behavior sandbox (compile a flow to machine code + run with mocks) ──
         tool(
             "codegraph_graphcode_sandbox",
-            "Run a sandbox simulation of a function's flow: compile the entry function + its in-flow callees into machine code (Cranelift JIT) and run it with Rhai mocks. `mocks` maps a callee name to a Rhai body (auto-wrapped into `fn <name>(args) { … }` where `args` is the call's i64 array) or a full `fn <name>(args) { … }` script; inline mocks override `[sandbox].mock_dirs` files. Before compiling, every callee that will be mock-dispatched must have a mock (file or `mocks`); if any is unconfigured the call fails with `link failed: no mock configured for callee(s): …`. Returns the entry return value, the ordered mock invocations, control-flow decisions (if/loop/switch taken/skipped), and any callees that still ran without a mock (`missing_mocks`).",
+            "Run or test a function in a sandbox without real dependencies: JIT-compiles its flow and executes with Rhai mocks (stubs). Every mock-dispatched callee needs a mock (file or mocks), otherwise it fails with link failed. Returns return value, mock call order, branch decisions and missing_mocks.",
             json!({ "type": "object", "properties": {
                 "node": { "type": "integer", "description": "Entry function symbol id (from codegraph_search_symbol / codegraph_flow)." },
                 "name": { "type": "string", "description": "Entry function name (substring → first function match); used when node is omitted." },
@@ -321,14 +344,14 @@ fn tool_defs() -> Vec<ToolDef> {
         // ── Diff draft (unified diff → graph impact, read-only) ──
         tool(
             "codegraph_graphcode_diff",
-            "Analyze a unified diff (MR / patch file / `git diff` output) against the indexed graph and produce a DRAFT report of what would change in codegraph-graph: which symbols (functions/methods/classes) are touched (by line overlap), which flows contain call sites on changed lines, the control-flow marker window around each affected call (IF_TRUE/LOOP/BRANCH_END…), and which flows call the touched functions. The index itself is NOT mutated — this is a dry-run assessment you can review before applying the diff.",
+            "Review a unified diff, patch, git diff, pull request or merge request: which symbols and call sites are touched, surrounding control flow, and affected callers. Read-only dry run.",
             json!({ "type": "object", "properties": {
                 "diff": { "type": "string", "description": "Unified diff text: `git diff` output, a .patch file content, or the diff from an MR. Supports multi-file diffs, added/removed/renamed files, and `\\ No newline at end of file`." }
             }, "required": ["diff"] }),
         ),
         tool(
             "codegraph_graphcode_diff_simulate",
-            "Diff → behavior simulation (draft): take a unified diff, find the functions it touches, then run the sboxes sandbox on the entry flow BOTH on the current index (post-MR) and on a temporary index built from a git ref (`base_ref`, default HEAD = pre-MR), and compare the observed traces (ordered mock calls, condition decisions). The sandbox follows flow STRUCTURE: branch decisions follow `branch_policy` (if_true/if_false, it does not read the guard text), loops run up to `loop_cap`, and mock call order reflects the flow — numeric arithmetic on values is NOT modeled. Requires the workspace to be a git repo (pre-MR tree comes from `git archive`) and the entry flow to be sandbox-friendly (primitive args, library callees mocked via `mocks`). Read-only — the index is never mutated.",
+            "Compare runtime behavior before and after a given diff or patch (regression check for a PR/MR): runs the sandbox on base_ref (default HEAD) and the current index, then compares mock calls and branch decisions. Needs a git repo. Models flow structure only, not arithmetic or guard text. Read-only.",
             json!({ "type": "object", "properties": {
                 "diff": { "type": "string", "description": "Unified diff text (MR / patch / git diff)." },
                 "entry": { "type": "string", "description": "Optional entry function name (substring). Default: first function affected by the diff." },
@@ -341,7 +364,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphcode_origin_simulate",
-            "Ref vs working tree simulation (draft): run the sboxes sandbox on an entry flow at a git ref (default HEAD, e.g. `origin/main`) — a temporary index built from `git archive <ref>` — AND on the current index (working tree), then compare the observed traces (ordered mock calls, condition decisions). No diff needed: you pick any entry function and immediately see whether local uncommitted edits change its flow's behavior. The sandbox follows flow STRUCTURE: branch decisions follow `branch_policy` (if_true/if_false, guard text is not read), loops run up to `loop_cap`, mock call order reflects the flow — numeric arithmetic on values is NOT modeled. Entry is resolved by NAME in each index (symbol ids differ between ref and working tree). Requires a git repo. Read-only — the index is never mutated.",
+            "Check whether local uncommitted changes alter behavior: compare an entry function between a git ref or branch (default HEAD, e.g. origin/main) and the working tree in the sandbox. No diff needed. Entry is resolved by name. Models flow structure only, not arithmetic or guard text. Read-only.",
             json!({ "type": "object", "properties": {
                 "entry": { "type": "string", "description": "Entry function name (substring → first function match in each index)." },
                 "ref": { "type": "string", "description": "Git ref for the ORIGIN state (default HEAD). Example: origin/main." },
@@ -354,7 +377,7 @@ fn tool_defs() -> Vec<ToolDef> {
         // ── Document tools (codegraph_graphdoc_*) ──
         tool(
             "codegraph_graphdoc_ingest",
-            "Parse and ingest a document file (HCL/Terraform, YAML, JSON, TOML, nginx, Markdown). The file is read, parsed by the appropriate format parser, and added to the document graph.",
+            "Import one config or document file into the document graph: Terraform/HCL, YAML (Kubernetes), JSON, TOML, nginx, Markdown.",
             json!({ "type": "object", "properties": {
                 "path": { "type": "string", "description": "Path to the document file." },
                 "format": { "type": "string", "enum": ["hcl", "yaml", "json", "toml", "nginx", "markdown"], "description": "Override auto-detected format. If omitted, format is inferred from file extension (.tf/.hcl → hcl, .yaml/.yml → yaml, .json → json, .toml → toml, .conf/.nginx → nginx, .md/.markdown → markdown)." }
@@ -362,25 +385,25 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphdoc_search",
-            "Search document nodes by dotted key path (e.g. `spec.replicas` matches nodes under any `spec` → `replicas` chain across all ingested documents). Returns matching node IDs with path, key and value.",
+            "Search config documents by dotted key path (YAML/JSON/TOML field or setting name), e.g. spec.replicas. Returns node id, path, key, value.",
             json!({ "type": "object", "properties": {
                 "pattern": { "type": "string", "description": "Dotted key path, e.g. `spec.replicas`. Only the last segments need to match at increasing depth." },
                 "depth": { "type": "integer", "default": 1, "description": "Search depth (extra levels below the pattern where the chain may still match)." },
-                "rerank": { "type": "string", "enum": ["none", "jev"], "default": "none", "description": "\"jev\" = rerank matches with TypeSafe SystemOne (KeyRegistry routing) and attach `match_score.probability`; response becomes `{results, no_match, rerank}`. Opt-in (`[jev] enabled = true` + token env), fail-open. Set `[jev] doc_include_values = true` to include node values in the option text (better picks, more tokens)." },
+                "rerank": { "type": "string", "enum": ["none", "jev"], "default": "none", "description": "\"jev\" = rerank matches with TypeSafe SystemOne (KeyRegistry routing) and attach `match_score.probability`; response becomes `{results, no_match, rerank}`. Opt-in (`[jev] enabled = true` + token env), fail-open. Set `[jev] doc_include_values = true` to include node values in the option text (better picks, more tokens)." }
             }, "required": ["pattern"] }),
         ),
         tool(
             "codegraph_graphdoc_search_value",
-            "Search document nodes whose scalar value (string/number) contains the query substring, case-insensitive. Good for finding images, hosts, ports across Kubernetes manifests / Terraform files.",
+            "Search config documents by value substring, case-insensitive: find an image, host, port, URL or env setting in Kubernetes or Terraform files.",
             json!({ "type": "object", "properties": {
                 "query": { "type": "string", "description": "Value substring to search, e.g. `nginx`." },
                 "limit": { "type": "integer", "default": 20, "description": "Max results." },
-                "rerank": { "type": "string", "enum": ["none", "jev"], "default": "none", "description": "\"jev\" = rerank matches with TypeSafe SystemOne (KeyRegistry routing) and attach `match_score.probability`; response becomes `{results, no_match, rerank}`. Opt-in (`[jev] enabled = true` + token env), fail-open. Set `[jev] doc_include_values = true` to include node values in the option text (better picks, more tokens)." },
+                "rerank": { "type": "string", "enum": ["none", "jev"], "default": "none", "description": "\"jev\" = rerank matches with TypeSafe SystemOne (KeyRegistry routing) and attach `match_score.probability`; response becomes `{results, no_match, rerank}`. Opt-in (`[jev] enabled = true` + token env), fail-open. Set `[jev] doc_include_values = true` to include node values in the option text (better picks, more tokens)." }
             }, "required": ["query"] }),
         ),
         tool(
             "codegraph_graphdoc_hydrate",
-            "Hydrate a document node into a small payload suitable for LLM reasoning (path, kind, value, key, children).",
+            "Read a document node's content by node_id: path, kind, key, value and children subtree. Limit with max_depth.",
             json!({ "type": "object", "properties": {
                 "node_id": { "type": "integer", "description": "Node id to hydrate." },
                 "max_depth": { "type": "integer", "description": "Max child levels to include (omit = unlimited). Use a small value (1-3) to keep payloads small on large documents." }
@@ -388,17 +411,17 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphdoc_list",
-            "List all ingested documents with doc id, path, format, root node id and node count.",
+            "List ingested documents: doc id, path, format, root node and node count.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_graphdoc_stats",
-            "Show document graph statistics (number of documents and nodes).",
+            "Count ingested config documents and nodes.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_graphdoc_ingest_dir",
-            "Bulk ingest every document file (.yaml/.yml/.json/.toml/.tf/.hcl) under a directory, recursively. Use `limit` to cap the number of files on large repos.",
+            "Bulk import a folder of config files recursively (.yaml .yml .json .toml .tf .hcl), e.g. Kubernetes manifests or Terraform modules. limit caps file count.",
             json!({ "type": "object", "properties": {
                 "path": { "type": "string", "description": "Directory to walk recursively." },
                 "limit": { "type": "integer", "default": 500, "description": "Max files to ingest." }
@@ -406,14 +429,14 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphdoc_remove",
-            "Remove an ingested document (by doc id, see codegraph_graphdoc_list) and its nodes from the graph and indexes.",
+            "Delete an ingested document and its nodes by doc_id.",
             json!({ "type": "object", "properties": {
                 "doc_id": { "type": "integer", "description": "Doc id returned by codegraph_graphdoc_ingest / codegraph_graphdoc_list." }
             }, "required": ["doc_id"] }),
         ),
         tool(
             "codegraph_graphdoc_mine_patterns",
-            "Mine structural patterns across all ingested documents: counts kind chains (e.g. MAP → FIELD → NUMBER) ending at scalar leaves, assigns stable pattern ids (P#) and indexes them. Results are sorted by document frequency ascending — rare/characteristic patterns first, background noise (freq ≈ 1.0) last.",
+            "Mine (discover) recurring structural patterns and anomalies across config documents; assigns pattern ids, rare ones first.",
             json!({ "type": "object", "properties": {
                 "top_k": { "type": "integer", "default": 20, "description": "Max patterns to keep." },
                 "min_count": { "type": "integer", "default": 3, "description": "Min node occurrences for a pattern to be kept." },
@@ -422,24 +445,24 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphdoc_list_patterns",
-            "List the mined structural pattern registry (pattern id, kind tokens, node count, doc count, doc frequency) from the last mining run.",
+            "Show previously mined structural patterns with node count, document count and frequency.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_graphdoc_search_struct",
-            "Search document nodes by structural kind chain, e.g. `MAP, FIELD, NUMBER`. Results are ranked by IDF — nodes whose surrounding structure is rare across documents rank first; background structures rank last.",
+            "Search config documents by structural shape (kind chain), e.g. MAP, FIELD, NUMBER. Rare structures rank first (IDF).",
             json!({ "type": "object", "properties": {
                 "pattern": { "type": "string", "description": "Comma-separated kind labels: MAP, ARRAY, FIELD, INDEX, STRING, NUMBER, BOOL, NULL, ROOT." },
                 "depth": { "type": "integer", "default": 1, "description": "Search depth." },
                 "limit": { "type": "integer", "default": 20, "description": "Max results." },
-                "rerank": { "type": "string", "enum": ["none", "jev"], "default": "none", "description": "\"jev\" = rerank matches with TypeSafe SystemOne (KeyRegistry routing) and attach `match_score.probability`; response becomes `{results, no_match, rerank}`. Opt-in (`[jev] enabled = true` + token env), fail-open. Set `[jev] doc_include_values = true` to include node values in the option text (better picks, more tokens)." },
+                "rerank": { "type": "string", "enum": ["none", "jev"], "default": "none", "description": "\"jev\" = rerank matches with TypeSafe SystemOne (KeyRegistry routing) and attach `match_score.probability`; response becomes `{results, no_match, rerank}`. Opt-in (`[jev] enabled = true` + token env), fail-open. Set `[jev] doc_include_values = true` to include node values in the option text (better picks, more tokens)." }
             }, "required": ["pattern"] }),
         ),
         // ── Binary tools (dataset riêng .codegraph/binary.sqlite — lazy SQL).
         // Search binary đã gộp vào codegraph_search_symbol (`source: "binary"`). ──
         tool(
             "codegraph_graphbin_list",
-            "List binary symbols from the separate binary graph (entrypoints/exports/imports/functions/strings). Fast SQL-indexed listing with pagination — the starting point for binary analysis (entrypoints replace grep as the anchor).",
+            "List binary symbols for reverse engineering compiled files (executable, ELF/PE, .so, DLL): entrypoints, exports, imports, JNI functions. Starting point for binary analysis.",
             json!({ "type": "object", "properties": {
                 "flag": { "type": "string", "enum": ["entrypoint", "export", "import", "jni"], "description": "Filter by flag. Omit to list all symbols." },
                 "kind": { "type": "string", "description": "Filter by symbol kind (Function, Method, Class, Module, Enum, Constant)." },
@@ -452,7 +475,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphbin_addr",
-            "Look up binary symbols at an address (O(1) point query) and list known entrypoints of a binary. Use to anchor binary analysis at entry addresses.",
+            "Look up a binary symbol at a virtual memory address (disassembly, crash address), or list entrypoints when addr is omitted.",
             json!({ "type": "object", "properties": {
                 "addr": { "type": "integer", "description": "Virtual address to look up (omit to list entrypoints)." },
                 "path": { "type": "string", "description": "Binary path for entrypoint listing." },
@@ -462,7 +485,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_graphbin_stats",
-            "Show binary graph statistics (symbols, entrypoints, imports, exports, binaries).",
+            "Count binary graph symbols, entrypoints, imports, exports and binaries.",
             json!({ "type": "object", "properties": {} }),
         ),
     ]
@@ -636,6 +659,60 @@ pub async fn dispatch_with_api(
                     "chain_desc": flow.chain_desc,
                     "calls": flow.calls,
                 }),
+            )
+        }
+        "codegraph_explore_flow" => {
+            let entry_id = arg_u64(&args, "entry_id")?;
+            let max_states = args
+                .get("max_states")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20000) as usize;
+            let max_steps = args
+                .get("max_steps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50000) as usize;
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+            let max_loop_iter = args
+                .get("max_loop_iter")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize;
+            let budget = ExplorationBudget {
+                max_states,
+                max_steps,
+                max_depth,
+                max_loop_iter,
+            };
+            let slice = api.explore_flow(entry_id, Some(budget)).await?;
+            emit_value(
+                root.as_str(),
+                serde_json::to_value(&slice).unwrap_or(Value::Null),
+            )
+        }
+        "codegraph_explore_flow_paths" => {
+            let entry_id = arg_u64(&args, "entry_id")?;
+            let max_states = args
+                .get("max_states")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20000) as usize;
+            let max_steps = args
+                .get("max_steps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50000) as usize;
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+            let max_loop_iter = args
+                .get("max_loop_iter")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize;
+            let budget = ExplorationBudget {
+                max_states,
+                max_steps,
+                max_depth,
+                max_loop_iter,
+            };
+            let paths = api.explore_flow_paths(entry_id, Some(budget)).await?;
+            emit_value(
+                root.as_str(),
+                serde_json::to_value(&paths).unwrap_or(Value::Null),
             )
         }
         "codegraph_trace_full_flow" => {

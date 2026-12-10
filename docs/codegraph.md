@@ -29,6 +29,9 @@ file-reading subtask — codegraph IS the index.
 | what does this call directly? | `codegraph_callees` |
 | change-impact radius | `codegraph_impact` |
 | call chain (markers + callees + sites) | `codegraph_flow` |
+| forward exploration, richest path | `codegraph_explore_flow` |
+| forward exploration, all paths (branches + exceptions) | `codegraph_explore_flow_paths` |
+| backward trace: how does execution reach X? | `codegraph_trace_full_flow` |
 | diagram (Mermaid) of flow/callers/callees/impact | `codegraph_mermaid` (needs `--mermaid`) |
 | functions whose chain matches a pattern | `codegraph_search_flow` |
 | composed context for a symbol/topic | `codegraph_context` |
