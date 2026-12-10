@@ -1,6 +1,6 @@
 //! Core types for the interprocedural flow explorer.
 
-use codegraph_core::{EffectType, SymbolId};
+use codegraph_core::{EffectType, ResolutionKind, SymbolId};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashMap;
@@ -141,7 +141,11 @@ pub struct CallMeta {
     pub into_var: Option<String>,
     pub effect: EffectType,
     pub args: Vec<String>,
+    /// Dynamic-dispatch implementers. The chain slot stays `0` for these call
+    /// sites, so the chain alone cannot name the callee.
     pub candidates: Vec<SymbolId>,
+    /// How (or whether) the call site resolved.
+    pub resolved_via: ResolutionKind,
 }
 
 /// Per-function flow data, shared across all states.
@@ -268,6 +272,9 @@ pub enum PartialReason {
     DepthLimit,
     UnresolvedType,
     IndeterminateHandler,
+    /// A dynamic-dispatch call site with no concrete target and no candidates:
+    /// the implementers are unknown, so the slice cannot claim completeness.
+    UnresolvedDispatch,
 }
 
 /// Completeness of a slice.

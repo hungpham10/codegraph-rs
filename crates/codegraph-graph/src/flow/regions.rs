@@ -134,6 +134,7 @@ pub fn build_flow_data(flow: &codegraph_core::FlowResult) -> FlowData {
                     effect: c.effect,
                     args: c.args.clone(),
                     candidates: c.candidate_ids.clone(),
+                    resolved_via: c.resolved_via,
                 },
             )
         })

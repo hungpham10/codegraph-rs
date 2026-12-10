@@ -4,7 +4,7 @@ use super::cache::FlowCache;
 use super::markers::{find_if_false, matching_branch_end, matching_loop_back, switch_layout};
 use super::resolve::{HandlerResolver, TypeHierarchy};
 use super::types::{
-    CallSiteRef, CompletionFrame, ExceptionRecord, ExceptionRelation, ExceptionType,
+    CallMeta, CallSiteRef, CompletionFrame, ExceptionRecord, ExceptionRelation, ExceptionType,
     ExecutionSlice, ExplorationBudget, ExplorationStats, FlowData, HandlerResolution, Origin,
     PartialReason, PendingCompletion, Provenance, RegionId, ResumeTarget, ReturnBinding,
     SliceStatus, SliceStep, SliceStepKind, Transformation, TransitionEvidence, ValueId,
@@ -16,7 +16,7 @@ use codegraph_core::{
     MARKER_CATCH_START, MARKER_CONTINUE, MARKER_FINALLY_END, MARKER_FINALLY_START, MARKER_IF_FALSE,
     MARKER_IF_TRUE, MARKER_LOOP, MARKER_LOOP_BACK, MARKER_RETURN, MARKER_SWITCH_CASE,
     MARKER_SWITCH_CLOSE, MARKER_SWITCH_START, MARKER_THROW, MARKER_TRY_END, MARKER_TRY_START,
-    SymbolId,
+    ResolutionKind, SymbolId,
 };
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -373,7 +373,7 @@ impl<'g> FlowExplorer<'g> {
         let elem = frame.data.chain[pos];
 
         match elem {
-            MARKER_CALL_ENTER => self.on_call(state, pos).await?,
+            MARKER_CALL_ENTER => self.on_call(state, work, pos).await?,
             MARKER_CALL_EXIT => self.on_call_exit(state, pos),
             MARKER_RETURN => self.on_return(state, work, pos),
             MARKER_THROW => self.on_throw(state, work, pos),
@@ -400,12 +400,93 @@ impl<'g> FlowExplorer<'g> {
 
     // ── calls ──
 
-    async fn on_call(&mut self, state: &mut FlowState, pos: usize) -> Result<(), Error> {
-        let frame = state.top().expect("frame");
-        let callee = frame.data.chain.get(pos + 1).copied().unwrap_or(0);
-        let caller = frame.func;
-        let data = frame.data.clone();
-        let meta = data.calls.get(&(pos + 1));
+    /// Dispatch a call site.
+    ///
+    /// Ingestion leaves the chain slot at `0` for hierarchy fan-out and stores
+    /// the implementers in the call record's `candidates`. Descending on `0`
+    /// would skip every implementation and still report `Complete`, so:
+    ///
+    /// - a resolved slot descends directly (unchanged path);
+    /// - a `0` slot with candidates forks one state per implementer;
+    /// - an unresolved *dynamic* site marks the slice partial.
+    async fn on_call(
+        &mut self,
+        state: &mut FlowState,
+        work: &mut VecDeque<FlowState>,
+        pos: usize,
+    ) -> Result<(), Error> {
+        let (callee, data) = {
+            let frame = state.top().expect("frame");
+            (
+                frame.data.chain.get(pos + 1).copied().unwrap_or(0),
+                frame.data.clone(),
+            )
+        };
+        let meta = data.calls.get(&(pos + 1)).cloned();
+
+        if callee != 0 {
+            return self.record_call(state, pos, callee, meta.as_ref()).await;
+        }
+
+        let Some(meta) = meta else {
+            return self.record_call(state, pos, 0, None).await;
+        };
+        if !meta.candidates.is_empty() {
+            return self.fork_call(state, work, pos, &meta).await;
+        }
+        if matches!(
+            meta.resolved_via,
+            ResolutionKind::HierarchyFanOut | ResolutionKind::UnresolvedDynamic
+        ) {
+            state
+                .partial
+                .get_or_insert(PartialReason::UnresolvedDispatch);
+        }
+        self.record_call(state, pos, 0, Some(&meta)).await
+    }
+
+    /// One state per implementer of a hierarchy fan-out call site.
+    async fn fork_call(
+        &mut self,
+        state: &mut FlowState,
+        work: &mut VecDeque<FlowState>,
+        pos: usize,
+        meta: &CallMeta,
+    ) -> Result<(), Error> {
+        let mut candidates = meta.candidates.clone();
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut forks: Vec<FlowState> = Vec::with_capacity(candidates.len());
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            let mut fork = state.clone();
+            // Each implementer is a distinct decision. Without the index the
+            // arms converge back at the caller and dedup would drop all but
+            // one, losing its callee's steps.
+            fork.branch_path.extend([pos, idx]);
+            self.record_call(&mut fork, pos, candidate, Some(meta))
+                .await?;
+            forks.push(fork);
+        }
+
+        if let Some(first) = forks.drain(..1).next() {
+            *state = first;
+        }
+        work.extend(forks);
+        Ok(())
+    }
+
+    /// Record the Call transition for `callee` and descend into it when its
+    /// chain is available.
+    async fn record_call(
+        &mut self,
+        state: &mut FlowState,
+        pos: usize,
+        callee: SymbolId,
+        meta: Option<&CallMeta>,
+    ) -> Result<(), Error> {
+        let caller = state.top().expect("frame").func;
+        let data = state.top().expect("frame").data.clone();
         let into_var = meta.and_then(|m| m.into_var.clone());
         let line = meta.map(|m| m.line).unwrap_or(0);
         let call_site = CallSiteRef {
@@ -418,8 +499,12 @@ impl<'g> FlowExplorer<'g> {
 
         let descendant = self.descend_target(state, callee).await?;
         let depth = state.depth() + 1;
-        let symbol = self.graph.symbols.get(&callee);
-        let file = symbol.map(|s| s.file.clone()).unwrap_or_default();
+        let file = self
+            .graph
+            .symbols
+            .get(&callee)
+            .map(|s| s.file.clone())
+            .unwrap_or_default();
 
         state.steps.push(SliceStep {
             kind: SliceStepKind::Call,

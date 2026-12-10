@@ -3,7 +3,7 @@
 use codegraph_core::{
     CallRecord, EffectType, MARKER_BRANCH_END, MARKER_CALL_ENTER, MARKER_CALL_EXIT,
     MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_LOOP, MARKER_LOOP_BACK, MARKER_RETURN, SYMBOL_BASE,
-    ScopeLevel, Symbol, SymbolKind,
+    ScopeLevel, Symbol, SymbolId, SymbolKind,
 };
 use codegraph_graph::{
     FlowBudget as ExplorationBudget, FlowPartialReason as PartialReason,
@@ -355,4 +355,103 @@ async fn loop_iterations_are_capped() {
         .filter(|s| s.symbol == B && s.kind == SliceStepKind::Call)
         .count();
     assert!(b_calls <= 3, "loop body must be capped: {b_calls}");
+}
+
+/// A hierarchy fan-out call site leaves the chain slot at `0` and stores the
+/// implementers in the call record's `candidates`. The explorer must fork over
+/// them instead of treating the call as a leaf named by a placeholder.
+#[tokio::test]
+async fn hierarchy_fan_out_forks_over_candidates() {
+    let impl_a = B;
+    let impl_b = C;
+    // entry: CALL_ENTER, 0 (fan-out placeholder), CALL_EXIT, RETURN
+    let chains = HashMap::from([
+        (
+            A,
+            vec![A, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+        ),
+        (impl_a, vec![impl_a, MARKER_RETURN]),
+        (impl_b, vec![impl_b, MARKER_RETURN]),
+    ]);
+    let mut call = call(A, "render", 2, 9);
+    call.candidates = vec![impl_a, impl_b];
+    call.resolved_via = codegraph_core::ResolutionKind::HierarchyFanOut;
+
+    let idx = build(
+        vec![
+            sym("entry", A),
+            sym("render_a", impl_a),
+            sym("render_b", impl_b),
+        ],
+        chains,
+        vec![call],
+    )
+    .await;
+
+    let paths = idx.explore_flow_paths(A, None).await.unwrap();
+    let names: Vec<&str> = paths.iter().flat_map(symbols_of).collect();
+    assert!(
+        names.contains(&"render_a"),
+        "first implementer must be explored: {names:?}"
+    );
+    assert!(
+        names.contains(&"render_b"),
+        "second implementer must be explored: {names:?}"
+    );
+
+    // Each arm descends into its own callee, so the call is not a leaf.
+    for path in &paths {
+        let calls: Vec<SymbolId> = path
+            .steps
+            .iter()
+            .filter(|s| s.kind == SliceStepKind::Call)
+            .map(|s| s.symbol)
+            .collect();
+        assert!(
+            calls.contains(&impl_a) || calls.contains(&impl_b),
+            "a fan-out arm must name an implementer: {calls:?}"
+        );
+    }
+}
+
+/// `HierarchyFanOut` / `UnresolvedDynamic` with no candidates means the
+/// implementers are unknown. The slice must say so instead of claiming Complete.
+#[tokio::test]
+async fn unresolved_dynamic_dispatch_is_partial() {
+    let chains = HashMap::from([(
+        A,
+        vec![A, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+    )]);
+    let mut call = call(A, "render", 2, 9);
+    call.resolved_via = codegraph_core::ResolutionKind::UnresolvedDynamic;
+
+    let idx = build(vec![sym("entry", A)], chains, vec![call]).await;
+
+    let slice = idx.explore_flow(A, None).await.unwrap();
+    assert_eq!(
+        slice.status,
+        SliceStatus::Partial {
+            reason: PartialReason::UnresolvedDispatch
+        },
+        "unresolved dynamic dispatch must not be reported complete"
+    );
+}
+
+/// A plain unresolved library call (no dispatch metadata) stays a leaf and does
+/// not downgrade the slice, otherwise nearly every real slice would be partial.
+#[tokio::test]
+async fn plain_unresolved_library_call_stays_complete() {
+    let chains = HashMap::from([(
+        A,
+        vec![A, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+    )]);
+    let idx = build(
+        vec![sym("entry", A)],
+        chains,
+        vec![call(A, "println", 2, 9)],
+    )
+    .await;
+
+    let slice = idx.explore_flow(A, None).await.unwrap();
+    assert_eq!(slice.status, SliceStatus::Complete);
 }
