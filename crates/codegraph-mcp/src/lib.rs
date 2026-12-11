@@ -304,7 +304,11 @@ impl CodegraphServer {
                         .get("format")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    tools::dispatch_doc_ingest(doc_graph, path, format)
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    tools::dispatch_doc_ingest(doc_graph, path, format, limit)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))
                         .map(|text| ToolOutput::Text {
@@ -378,8 +382,11 @@ impl CodegraphServer {
                             None,
                         )
                     })?;
-                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
-                    tools::dispatch_doc_ingest_dir(doc_graph, path, limit)
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    tools::dispatch_doc_ingest(doc_graph, path, None, limit)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))
                         .map(|text| ToolOutput::Text {
@@ -402,7 +409,36 @@ impl CodegraphServer {
                             source_bytes: 0,
                         })
                 }
+                "codegraph_graphdoc_patterns" => {
+                    let refresh = args
+                        .get("refresh")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                    let min_count =
+                        args.get("min_count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                    let max_depth =
+                        args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    if refresh {
+                        tools::dispatch_doc_mine_patterns(doc_graph, top_k, min_count, max_depth)
+                            .await
+                            .map_err(|e| McpError::internal_error(e.to_string(), None))
+                            .map(|text| ToolOutput::Text {
+                                text,
+                                source_bytes: 0,
+                            })
+                    } else {
+                        tools::dispatch_doc_list_patterns(doc_graph)
+                            .await
+                            .map_err(|e| McpError::internal_error(e.to_string(), None))
+                            .map(|text| ToolOutput::Text {
+                                text,
+                                source_bytes: 0,
+                            })
+                    }
+                }
                 "codegraph_graphdoc_mine_patterns" => {
+                    // Alias: call canonical with refresh=true
                     let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                     let min_count =
                         args.get("min_count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
@@ -485,7 +521,7 @@ impl CodegraphServer {
                 let graph = graph.read().await;
                 graph.stats().await.ok().map(|s| {
                     json!({
-                        "docs": s.docs,
+                        "documents": s.docs,
                         "nodes": s.nodes,
                     })
                 })
@@ -504,6 +540,7 @@ impl CodegraphServer {
                     "chains": code.chains,
                     "edges": code.edges,
                     "files": code.files,
+                    "next_id": code.next_id,
                 },
                 "doc": doc,
                 "binary": binary,
@@ -625,17 +662,19 @@ impl ServerHandler for CodegraphServer {
 
         match self.run_tool(name, args).await {
             Ok(ToolOutput::Text { text, source_bytes }) => {
+                let canon = tools::canonical_name(name);
                 self.usage
                     .lock()
                     .unwrap()
-                    .record(name, text.len() as u64, source_bytes, false);
+                    .record(canon, text.len() as u64, source_bytes, false);
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
             }
             Ok(ToolOutput::Error(msg)) => {
+                let canon = tools::canonical_name(name);
                 self.usage
                     .lock()
                     .unwrap()
-                    .record(name, msg.len() as u64, 0, true);
+                    .record(canon, msg.len() as u64, 0, true);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into())
             }
             Err(e) => Err(e),

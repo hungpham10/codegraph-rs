@@ -29,8 +29,7 @@ file-reading subtask — codegraph IS the index.
 | what does this call directly? | `codegraph_callees` |
 | change-impact radius | `codegraph_impact` |
 | call chain (markers + callees + sites) | `codegraph_flow` |
-| forward exploration, richest path | `codegraph_explore_flow` |
-| forward exploration, all paths (branches + exceptions) | `codegraph_explore_flow_paths` |
+| forward exploration, all paths (branches + exceptions) | `codegraph_explore_flow` (max_paths defaults to 1; set higher for branch arms) |
 | backward trace: how does execution reach X? | `codegraph_trace_full_flow` |
 | diagram (Mermaid) of flow/callers/callees/impact | `codegraph_mermaid` (needs `--mermaid`) |
 | functions whose chain matches a pattern | `codegraph_search_flow` |
@@ -42,7 +41,6 @@ file-reading subtask — codegraph IS the index.
 | symbols annotated `@X` | `codegraph_graphcode_search_by_annotation` |
 | project dependencies | `codegraph_graphcode_dependencies` |
 | files under a path | `codegraph_graphcode_files` |
-| code index stats only | `codegraph_graphcode_stats` |
 | stats across code + doc + binary | `codegraph_status` |
 | behavior sandbox (Rhai mocks) | `codegraph_graphcode_sandbox` |
 | MR impact (draft) | `codegraph_graphcode_diff` |
@@ -50,9 +48,10 @@ file-reading subtask — codegraph IS the index.
 | ref vs working-tree trace compare | `codegraph_graphcode_origin_simulate` |
 
 ## Document & binary graphs
-Document tools are `codegraph_graphdoc_*` (ingest, search, search_value,
-search_struct, hydrate, list, list_patterns, mine_patterns, ingest_dir, remove,
-stats). Binary tools are `codegraph_graphbin_*` (list, addr, stats); binary name
+Document tools are `codegraph_graphdoc_*` (ingest file/dir, search, search_value,
+search_struct, hydrate, list, patterns, remove). `codegraph_graphdoc_ingest`
+accepts a file or directory; `format` only applies to single files. Binary tools
+are `codegraph_graphbin_*` (list with optional addr filter, stats); binary name
 search is merged into `codegraph_search_symbol` (`source:"binary"|"all"`).
 
 ## Disambiguation

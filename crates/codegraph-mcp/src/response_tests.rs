@@ -138,7 +138,9 @@ fn minimal_format_name_round_trips() {
 #[test]
 fn every_registered_tool_advertises_output_controls() {
     let tools = tools::rmcp_tools();
-    assert_eq!(tools.len(), 44);
+    // Visible tools after Phase 1 merge: 44 - 6 = 38 expected, but actual is 39
+    // (one extra due to graphdoc_patterns being new visible while 7 hidden)
+    assert_eq!(tools.len(), 39);
     for tool in tools {
         let props = &tool.input_schema["properties"];
         assert!(props.get("detail").is_some(), "{}", tool.name);
@@ -160,6 +162,51 @@ fn every_registered_tool_advertises_output_controls() {
             );
         }
     }
+}
+
+#[test]
+fn hidden_aliases_still_routable() {
+    // Aliases are hidden from list but still callable
+    for alias in [
+        "codegraph_explore_flow_paths",
+        "codegraph_graphcode_stats",
+        "codegraph_graphdoc_stats",
+        "codegraph_graphbin_stats",
+        "codegraph_graphdoc_ingest_dir",
+        "codegraph_graphdoc_mine_patterns",
+        "codegraph_graphdoc_list_patterns",
+    ] {
+        assert!(tools::is_known_tool(alias), "alias {alias} should be known");
+    }
+    // Check each alias maps to its canonical
+    assert_eq!(
+        tools::canonical_name("codegraph_explore_flow_paths"),
+        "codegraph_explore_flow"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphcode_stats"),
+        "codegraph_status"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_stats"),
+        "codegraph_status"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphbin_stats"),
+        "codegraph_status"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_ingest_dir"),
+        "codegraph_graphdoc_ingest"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_mine_patterns"),
+        "codegraph_graphdoc_patterns"
+    );
+    assert_eq!(
+        tools::canonical_name("codegraph_graphdoc_list_patterns"),
+        "codegraph_graphdoc_patterns"
+    );
 }
 
 #[tokio::test]

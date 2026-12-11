@@ -16,7 +16,7 @@ Agents that consult the semantic graph instead of grepping the filesystem make *
 
 - **Fewer tool calls** — agents navigate call chains (`codegraph_flow`), not grep
 - **Local & fast** — full re-index 139 files in ~190 ms, nothing leaves your machine
-- **Works everywhere** — 17 languages, 6 storage backends, 44 MCP tools, one binary
+- **Works everywhere** — 17 languages, 6 storage backends, ~38 MCP tools, one binary
 - **Semantic, not syntactic** — symbols have global IDs; edges derived from call chains with markers (`LOOP`, `IF_TRUE`, `RETURN`, …)
 - **Binary analysis** — builds call graphs directly from ELF/PE/Mach-O binaries via [radare2](docs/binary-analysis.md), no source needed
 
@@ -97,7 +97,7 @@ Document files can be ingested into a **document graph** and queried via:
 
 ## 🎯 Key Features
 
-- **24 MCP tools** — `search_symbol`, `flow`, `callers`, `callees`, `impact`, `search_flow`, `context`, `references`, `diff`, `sandbox`, `mermaid`, and more
+- **~38 MCP tools** — `search_symbol`, `flow`, `callers`, `callees`, `impact`, `search_flow`, `context`, `references`, `diff`, `sandbox`, `mermaid`, `explore_flow`, `status`, `graphdoc_ingest`, `graphdoc_search`, `graphdoc_patterns`, `graphbin_list`, and more
 - **14 languages** — TypeScript · TSX · JavaScript · Python · Go · Rust · Java · C · C++ · C# · Ruby · PHP · Scala · Swift · Lua
 - **6 storage backends** — SQLite (default), LMDB, Redis, Postgres, MySQL, Memory
 - **Semantic search** — opt-in fastembed (BGE-small) for hybrid KNN + keyword search

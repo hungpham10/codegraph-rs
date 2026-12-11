@@ -33,7 +33,7 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 | Bundled context (callers + callees + optional source) | `codegraph_context` |
 | Where a library call is used | `codegraph_references` |
 | List functions/params/locals of a function | `codegraph_graphcode_function_scope` |
-| Class members, all types, files, stats | `codegraph_graphcode_class` / `codegraph_graphcode_list_types` / `codegraph_graphcode_files` / `codegraph_graphcode_stats` |
+| Class members, all types, files, stats | `codegraph_graphcode_class` / `codegraph_graphcode_list_types` / `codegraph_graphcode_files` / `codegraph_status` |
 | Find by annotation (@Override, @GetMapping…) | `codegraph_graphcode_search_by_annotation` |
 
 There is no generic `codegraph_search` or `codegraph_flows` tool — symbol search is `codegraph_search_symbol` and flow-pattern search is `codegraph_search_flow`.
