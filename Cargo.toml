@@ -12,10 +12,11 @@ members = [
     "crates/codegraph-bench",
     "crates/codegraph-installer",
     "crates/codegraph-binary",
-    "crates/codegraph",
     "crates/codegraph-docs",
     "crates/codegraph-source",
+    "crates/codegraph-proof",
     "crates/codegraph-web",
+    "crates/codegraph",
     "crates/codesmell",
 ]
 

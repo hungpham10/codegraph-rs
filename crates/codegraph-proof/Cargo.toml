@@ -1,0 +1,32 @@
+[package]
+name = "codegraph-proof"
+version = { workspace = true }
+edition = "2021"
+rust-version = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+description = "Proof checking layer for CodeGraph flow graphs — graph-property checker and symbolic verifier"
+
+[dependencies]
+codegraph-core = { path = "../codegraph-core" }
+codegraph-graph = { path = "../codegraph-graph", features = ["sqlite"] }
+
+# Serialization
+serde = { workspace = true, features = ["derive"] }
+
+# Optional Z3 SMT solver backend
+[dependencies.z3]
+version = "0.25"
+optional = true
+
+# Test dependencies
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3"
+pretty_assertions = "1"
+
+# Feature flags
+[features]
+default = ["sqlite"]
+sqlite = ["codegraph-graph/sqlite"]
+solver-z3 = ["z3", "codegraph-graph/sqlite"]

@@ -206,8 +206,12 @@ fn bench_linear(c: &mut Criterion) {
         let idx = index(&rt, symbols, chains, calls);
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             b.iter(|| {
-                let slice =
-                    rt.block_on(async { idx.explore_flow(SYMBOL_BASE, None).await.unwrap() });
+                let slice = rt.block_on(async {
+                    idx.explore_flow(SYMBOL_BASE, None, Some(1))
+                        .await
+                        .unwrap()
+                        .remove(0)
+                });
                 black_box(slice)
             });
         });
@@ -224,7 +228,7 @@ fn bench_branchy(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(branches), &branches, |b, _| {
             b.iter(|| {
                 let paths =
-                    rt.block_on(async { idx.explore_flow_paths(SYMBOL_BASE, None).await.unwrap() });
+                    rt.block_on(async { idx.explore_flow(SYMBOL_BASE, None, None).await.unwrap() });
                 black_box(paths)
             });
         });
@@ -240,7 +244,7 @@ fn bench_exception(c: &mut Criterion) {
     group.bench_function("throw_catch_finally", |b| {
         b.iter(|| {
             let paths =
-                rt.block_on(async { idx.explore_flow_paths(SYMBOL_BASE, None).await.unwrap() });
+                rt.block_on(async { idx.explore_flow(SYMBOL_BASE, None, None).await.unwrap() });
             black_box(paths)
         });
     });
@@ -252,7 +256,7 @@ fn report_budgets(_c: &mut Criterion) {
     let rt = runtime();
     let (symbols, chains, calls) = branchy(6);
     let idx = index(&rt, symbols, chains, calls);
-    let slices = rt.block_on(async { idx.explore_flow_paths(SYMBOL_BASE, None).await.unwrap() });
+    let slices = rt.block_on(async { idx.explore_flow(SYMBOL_BASE, None, None).await.unwrap() });
     let stats = slices.first().map(|s| s.stats).unwrap_or_default();
     eprintln!(
         "flow_explore stats: paths={} states={} deduped={} steps={} peak_frames={}",
@@ -265,7 +269,12 @@ fn report_budgets(_c: &mut Criterion) {
 
     let (symbols, chains, calls) = linear_chain(16);
     let idx = index(&rt, symbols, chains, calls);
-    let slice = rt.block_on(async { idx.explore_flow(SYMBOL_BASE, None).await.unwrap() });
+    let slice = rt.block_on(async {
+        idx.explore_flow(SYMBOL_BASE, None, Some(1))
+            .await
+            .unwrap()
+            .remove(0)
+    });
     eprintln!(
         "flow_explore linear16: steps={} peak_frames={} calls={}",
         slice.stats.steps_total,

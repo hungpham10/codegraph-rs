@@ -23,7 +23,7 @@ Pattern = comma-separated tokens: numeric symbol ids, marker names, or symbol na
 
 Use `codegraph_references {query: "dangerous_lib_call"}` to find every call site of a library function (includes unresolved external calls), then walk each site with `codegraph_flow` to check the guards above it.
 
-For a dangerous **target** function, enumerate every path that can reach it with `codegraph_trace_full_flow {target_id}` — it returns all caller→target paths with call/return/throw/branch info. Defaults: `max_depth: 5` (caller hops), `max_paths: 50`, `max_loop_iter: 1` (loop body runs once — raise only if you must audit repeated iterations). Unvalidated-input review = for each returned path, check where the guard (if any) sits relative to the entry.
+For a dangerous **target** function, enumerate every path that can reach it with `codegraph_explore_flow {target_id}` — it returns all caller→target paths with call/return/throw/branch info. Defaults: `max_depth: 5` (caller hops), `max_paths: 50`, `max_loop_iter: 1` (loop body runs once — raise only if you must audit repeated iterations). For a structured verdict, pass the same guard/target ids to `codegraph_proof` with a `GuardedReachability` or `NoUnauthorizedReach` claim. Unvalidated-input review = for each returned path, check where the guard (if any) sits relative to the entry.
 
 ## 2. Simulate with `codegraph_graphcode_sandbox`
 

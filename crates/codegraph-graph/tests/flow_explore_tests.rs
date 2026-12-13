@@ -122,7 +122,7 @@ async fn explores_nested_calls_forward() {
     )
     .await;
 
-    let slice = idx.explore_flow(A, None).await.unwrap();
+    let slice = idx.explore_flow(A, None, Some(1)).await.unwrap().remove(0);
 
     assert_eq!(slice.status, SliceStatus::Complete);
     let names = symbols_of(&slice);
@@ -170,7 +170,7 @@ async fn two_call_sites_keep_identity() {
     let calls = vec![call(A, "b", 2, 11), call(A, "b", 5, 12)];
     let idx = build(vec![sym("a", A), sym("b", B)], chains, calls).await;
 
-    let slice = idx.explore_flow(A, None).await.unwrap();
+    let slice = idx.explore_flow(A, None, Some(1)).await.unwrap().remove(0);
     let b_calls: Vec<_> = slice
         .steps
         .iter()
@@ -193,7 +193,7 @@ async fn value_dependencies_are_recorded() {
     c.arg_exprs = vec!["payload".to_string()];
     let idx = build(vec![sym("a", A), sym("b", B)], chains, vec![c]).await;
 
-    let slice = idx.explore_flow(A, None).await.unwrap();
+    let slice = idx.explore_flow(A, None, Some(1)).await.unwrap().remove(0);
     let evidence = slice
         .evidence
         .iter()
@@ -214,7 +214,7 @@ async fn recursion_terminates_and_stays_complete() {
     )]);
     let idx = build(vec![sym("a", A)], chains, vec![call(A, "a", 2, 3)]).await;
 
-    let slice = idx.explore_flow(A, None).await.unwrap();
+    let slice = idx.explore_flow(A, None, Some(1)).await.unwrap().remove(0);
     assert!(matches!(
         slice.status,
         SliceStatus::Complete | SliceStatus::Partial { .. }
@@ -258,7 +258,7 @@ async fn branches_fork_and_both_arms_run() {
     ];
     let idx = build(vec![sym("a", A), sym("b", B), sym("d", D)], chains, calls).await;
 
-    let paths = idx.explore_flow_paths(A, None).await.unwrap();
+    let paths = idx.explore_flow(A, None, None).await.unwrap();
     assert!(paths.len() >= 2, "both arms must be explored: {paths:?}");
     let all_names: Vec<&str> = paths.iter().flat_map(symbols_of).collect();
     assert!(all_names.contains(&"b"), "true arm: {all_names:?}");
@@ -285,7 +285,11 @@ async fn budget_exhaustion_marks_partial() {
         max_depth: 4,
         max_loop_iter: 1,
     };
-    let slice = idx.explore_flow(A, Some(tight)).await.unwrap();
+    let slice = idx
+        .explore_flow(A, Some(tight), Some(1))
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(
         slice.status,
         SliceStatus::Partial {
@@ -317,7 +321,11 @@ async fn depth_limit_marks_partial() {
         max_depth: 1,
         max_loop_iter: 1,
     };
-    let slice = idx.explore_flow(A, Some(shallow)).await.unwrap();
+    let slice = idx
+        .explore_flow(A, Some(shallow), Some(1))
+        .await
+        .unwrap()
+        .remove(0);
     assert!(
         matches!(slice.status, SliceStatus::Partial { .. }),
         "status: {:?}",
@@ -348,7 +356,11 @@ async fn loop_iterations_are_capped() {
         max_depth: 8,
         max_loop_iter: 2,
     };
-    let slice = idx.explore_flow(A, Some(budget)).await.unwrap();
+    let slice = idx
+        .explore_flow(A, Some(budget), Some(1))
+        .await
+        .unwrap()
+        .remove(0);
     let b_calls = slice
         .steps
         .iter()
@@ -388,7 +400,7 @@ async fn hierarchy_fan_out_forks_over_candidates() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(A, None).await.unwrap();
+    let paths = idx.explore_flow(A, None, None).await.unwrap();
     let names: Vec<&str> = paths.iter().flat_map(symbols_of).collect();
     assert!(
         names.contains(&"render_a"),
@@ -427,7 +439,7 @@ async fn unresolved_dynamic_dispatch_is_partial() {
 
     let idx = build(vec![sym("entry", A)], chains, vec![call]).await;
 
-    let slice = idx.explore_flow(A, None).await.unwrap();
+    let slice = idx.explore_flow(A, None, Some(1)).await.unwrap().remove(0);
     assert_eq!(
         slice.status,
         SliceStatus::Partial {
@@ -452,6 +464,97 @@ async fn plain_unresolved_library_call_stays_complete() {
     )
     .await;
 
-    let slice = idx.explore_flow(A, None).await.unwrap();
+    let slice = idx.explore_flow(A, None, Some(1)).await.unwrap().remove(0);
     assert_eq!(slice.status, SliceStatus::Complete);
+}
+
+/// Truncating the path list must be visible: the kept slices are not the whole
+/// exploration, so they carry `PathCap` rather than claiming completeness.
+#[tokio::test]
+async fn path_cap_is_reported_when_truncating() {
+    let chains = HashMap::from([
+        (
+            A,
+            vec![
+                A,
+                MARKER_IF_TRUE,
+                MARKER_CALL_ENTER,
+                B,
+                MARKER_CALL_EXIT,
+                MARKER_IF_FALSE,
+                MARKER_CALL_ENTER,
+                D,
+                MARKER_CALL_EXIT,
+                MARKER_BRANCH_END,
+                MARKER_RETURN,
+            ],
+        ),
+        (B, vec![B, MARKER_RETURN]),
+        (D, vec![D, MARKER_RETURN]),
+    ]);
+    let calls = vec![
+        call(A, "b", 3, 5),
+        call(A, "d", 7, 7),
+        label(A, 1, "guard", 4),
+    ];
+    let idx = build(vec![sym("a", A), sym("b", B), sym("d", D)], chains, calls).await;
+
+    let capped = idx.explore_flow(A, None, Some(1)).await.unwrap();
+    assert_eq!(capped.len(), 1);
+    let kept = &capped[0];
+    assert!(
+        !kept.completeness.complete,
+        "dropped paths must not look complete"
+    );
+    assert_eq!(kept.completeness.limits.max_paths, 1);
+    assert!(
+        kept.completeness.reasons.contains(&PartialReason::PathCap),
+        "reasons: {:?}",
+        kept.completeness.reasons
+    );
+
+    let all = idx.explore_flow(A, None, None).await.unwrap();
+    assert!(all.len() >= 2, "both arms: {}", all.len());
+    for slice in &all {
+        assert!(slice.completeness.complete, "no cap means complete");
+        assert!(!slice.completeness.reasons.contains(&PartialReason::PathCap));
+    }
+}
+
+/// Exhausted budget marks the slice partial and echoes the configured limits.
+#[tokio::test]
+async fn budget_partial_echoes_limits() {
+    let chains = HashMap::from([(
+        A,
+        vec![A, MARKER_CALL_ENTER, B, MARKER_CALL_EXIT, MARKER_RETURN],
+    )]);
+    let idx = build(
+        vec![sym("a", A), sym("b", B)],
+        chains,
+        vec![call(A, "b", 2, 2)],
+    )
+    .await;
+
+    let tight = ExplorationBudget {
+        max_states: 1,
+        max_steps: 1,
+        max_depth: 4,
+        max_loop_iter: 1,
+    };
+    let slice = idx
+        .explore_flow(A, Some(tight), Some(1))
+        .await
+        .unwrap()
+        .remove(0);
+
+    assert_eq!(
+        slice.status,
+        SliceStatus::Partial {
+            reason: PartialReason::Budget
+        }
+    );
+    assert!(!slice.completeness.complete);
+    assert_eq!(slice.completeness.limits.max_states, 1);
+    assert_eq!(slice.completeness.limits.max_steps, 1);
+    assert!(slice.completeness.reasons.contains(&PartialReason::Budget));
 }

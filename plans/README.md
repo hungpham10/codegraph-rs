@@ -1,0 +1,101 @@
+# Proof System Implementation Plans
+
+This directory contains detailed implementation documents for each phase of the CodeGraph proof system. The phases are sequential; each depends on the gate of the previous phase passing.
+
+## Phase Dependency Graph
+
+```
+00 — Semantics & Soundness Gate (DONE)
+   |
+   v
+01 — Proof Kernel (PARTIAL — IR normalization only)
+   |
+   v
+02 — Flow API Integration
+   |
+   v
+03 — MCP Tool: codegraph_proof
+   |
+   v
+03A — LLM Environment Models
+   |
+   v
+04 — Spec IR & Bounded Symbolic Semantics
+   |
+   v
+05 — Branches, Joins, Loops, Contracts
+   |
+   v
+06 — Z3 Constraint Layer
+   |
+   v
+07 — Counterexample Replay & UX
+   |
+   v
+08 — Advanced Semantics & Optimization
+   |
+   v
+09 — Review-Lifecycle Skills (depends on 03)
+```
+
+## Status Table
+
+| Phase | Document | Status | Primary Crate / Files |
+|-------|----------|--------|----------------------|
+| 00 | `00-semantics-spec.md` | ✅ Done | (design doc only) |
+| 01 | `01-proof-kernel.md` | ✅ Done | `crates/codegraph-proof/src/lib.rs`, `kernel/claims.rs`, `ir.rs` |
+| 02 | `02-flow-api-integration.md` | 🟡 Partial (forward done; backward handled in 03) | `crates/codegraph-graph/src/flow/`, `crates/codegraph-api/src/lib.rs` |
+| 03 | `03-mcp-tool.md` | ✅ Done | `crates/codegraph-graph/src/flow/`, `crates/codegraph-mcp/src/tools.rs` |
+| 3A | `03a-environment-models.md` | ❌ Not started | `crates/codegraph-proof/src/lib.rs` |
+| 04 | `04-spec-ir-symbolic.md` | ❌ Not started | `crates/codegraph-proof/src/spec.rs`, `symbolic.rs`, `vc.rs` |
+| 05 | `05-branches-loops-contracts.md` | ❌ Not started | `crates/codegraph-proof/src/kernel/claims.rs` |
+| 06 | `06-z3-constraint-layer.md` | ❌ Not started | `crates/codegraph-proof/src/solver/` |
+| 07 | `07-counterexample-replay.md` | ❌ Not started | `crates/codegraph-proof/src/replay.rs`, `crates/codegraph-sboxes/` |
+| 08 | `08-advanced-semantics.md` | ❌ Not started | (backlog) |
+| 09 | `09-review-skills.md` | ❌ Not started | `skills/` (5 files) |
+
+## Gate Checklist (per phase)
+
+Every phase must pass these gates before the next begins:
+
+1. **fmt** — `cargo fmt --all`
+2. **clippy** — `cargo clippy --workspace --all-targets -- -D warnings`
+3. **workspace tests** — `cargo test --workspace` (147 pass; 4 Redis failures expected without server)
+4. **focused tests** — `cargo test -p codegraph-proof` and `cargo test -p codegraph-graph --test trace_flow_tests`
+5. **algorithm review** — before Phase 4, Phase 6, Phase 8
+6. **MCP contract review** — before Phase 3
+
+## Key Repository Paths (verified)
+
+| Concept | Path |
+|---------|------|
+| Proof crate | `crates/codegraph-proof/` |
+| Proof kernel | `crates/codegraph-proof/src/kernel/claims.rs` |
+| Public API | `crates/codegraph-proof/src/lib.rs` |
+| Graph flow types | `crates/codegraph-graph/src/flow/types.rs` |
+| Flow explorer | `crates/codegraph-graph/src/flow/engine.rs` |
+| Full-flow trace | `crates/codegraph-graph/src/lib.rs` → `trace_full_flow` |
+| API surface | `crates/codegraph-api/src/lib.rs` |
+| MCP tools | `crates/codegraph-mcp/src/tools.rs`, `lib.rs` |
+| Core types | `crates/codegraph-core/src/semgraph.rs` |
+| Skills | `skills/` (5 files) |
+
+## Shared Conventions
+
+- **Marker IDs** (1-29) and serialized types are a stable contract — never renumber.
+- **Three-valued result**: every proof outcome is `proved` | `refuted` | `unknown` with an explicit reason.
+- **Incompleteness is first-class**: path caps, loop caps, state/step/depth caps, caller-depth caps, cross-function throw limits, unresolved symbols, missing contracts, abstracted recursion, unsupported markers, stale indexes, and lack of predicates are all explicit reasons.
+- **No runtime arithmetic claims**: the graph proves structural properties only until Phase 4+.
+- **Default binary stays static**: the `solver-z3` feature is opt-in; default build has no native dependency.
+- **MCP tool count**: 38 visible tools, including `codegraph_explore_flow` and `codegraph_proof`.
+- **Skills**: five files in `skills/` (48-80 lines each); keep size budget, link to `docs/codegraph.md`.
+
+## How to Use These Docs
+
+- Each document follows the same 10-section schema.
+- Sections 1-3 establish goal and context; 4-6 are the implementation spec; 7-10 are verification and risk.
+- The "Current state" section in each doc is the source of truth for what exists *before* that phase begins.
+- If assumptions change during implementation, add an "Amendments" section rather than rewriting.
+
+---
+*Generated from the approved plan at `.grok/sessions/.../plan.md` on 2026-12-12.*

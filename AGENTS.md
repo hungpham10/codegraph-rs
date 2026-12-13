@@ -12,7 +12,8 @@ Trước khi grep/read để hiểu code, gọi MCP:
 | Symbol ở đâu / signature | `codegraph_search_symbol`, `codegraph_symbol` |
 | Ai gọi / gọi ai | `codegraph_callers`, `codegraph_callees` |
 | Sửa X ảnh hưởng gì | `codegraph_impact` |
-| Luồng điều khiển / trace | `codegraph_flow`, `codegraph_trace_full_flow` |
+| Luồng điều khiển / trace | `codegraph_flow`, `codegraph_explore_flow` (`entry_id` forward, `target_id` backward) |
+| Kiểm chứng claim trên graph | `codegraph_proof` |
 | Tìm theo marker | `codegraph_search_flow` |
 | Context gói gọn | `codegraph_context` |
 | Review diff | `codegraph_graphcode_diff` |

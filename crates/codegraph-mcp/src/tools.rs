@@ -28,12 +28,14 @@ mod callers_tests;
 #[path = "rerank_tests.rs"]
 mod rerank_tests;
 
+#[cfg(test)]
+#[path = "proof_tests.rs"]
+mod proof_tests;
+
 struct ToolDef {
     name: &'static str,
     desc: &'static str,
     schema: Value,
-    hidden: bool,
-    canonical: &'static str,
 }
 
 fn tool(name: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
@@ -60,51 +62,7 @@ fn tool(name: &'static str, desc: &'static str, mut schema: Value) -> ToolDef {
     if name != "codegraph_init" {
         format.as_object_mut().unwrap().remove("default");
     }
-    ToolDef {
-        name,
-        desc,
-        schema,
-        hidden: false,
-        canonical: name,
-    }
-}
-
-fn hidden_tool(
-    name: &'static str,
-    canonical: &'static str,
-    desc: &'static str,
-    mut schema: Value,
-) -> ToolDef {
-    let props = schema["properties"]
-        .as_object_mut()
-        .expect("tool properties");
-    props.entry("detail").or_insert_with(|| {
-        json!({
-            "type": "string", "enum": ["minimal", "medium", "verbose"],
-            "description": "Symbol detail; overrides the session default in either output format."
-        })
-    });
-    let format_key = if name == "codegraph_graphdoc_ingest" {
-        "output_format"
-    } else {
-        "format"
-    };
-    let format = props.entry(format_key).or_insert_with(|| {
-        json!({
-            "type": "string", "enum": ["minimal", "medium"]
-        })
-    });
-    format["description"] = json!("Response format; overrides session default. minimal = compact JSON with detail-aware symbol arrays and repeated records as {columns,rows}; medium = keyed JSON. See server instructions for array layouts.");
-    if name != "codegraph_init" {
-        format.as_object_mut().unwrap().remove("default");
-    }
-    ToolDef {
-        name,
-        desc,
-        schema,
-        hidden: true,
-        canonical,
-    }
+    ToolDef { name, desc, schema }
 }
 
 /// `tools/list` payload — chuyển mọi định nghĩa ở trên qua `rmcp::model::Tool`.
@@ -112,14 +70,12 @@ fn hidden_tool(
 pub fn rmcp_tools() -> Vec<Tool> {
     tool_defs()
         .into_iter()
-        .filter(|d| !d.hidden)
         .map(|d| Tool::new(d.name, d.desc, Arc::new(rmcp::model::object(d.schema))))
         .collect()
 }
 
 /// Tool name có tồn tại trong danh sách không — phân biệt protocol error
 /// (unknown tool → `method_not_found`) với tool error (client-visible).
-/// Kiểm tra cả tool hidden (alias) để routing vẫn hoạt động.
 pub fn is_known_tool(name: &str) -> bool {
     tool_defs().iter().any(|d| d.name == name)
 }
@@ -131,7 +87,7 @@ pub fn canonical_name(name: &str) -> &'static str {
     // Simple linear search is fine (44 tools, called per invocation).
     for d in tool_defs() {
         if d.name == name {
-            return d.canonical;
+            return d.name;
         }
     }
     // Should not happen if called after is_known_tool check.
@@ -192,37 +148,39 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_explore_flow",
-            "Simulate interprocedural execution paths forward from an entry function across calls, returns, branches, loops and exceptions. Returns an array of paths ordered richest first. max_paths=1 returns the single richest path (backward-compatible shape for callers expecting one path); set higher to get multiple branch arms and exception alternatives.",
+            "Trace interprocedural execution flow with one path model. Forward: pass entry_id to explore what that function can reach across calls, returns, branches, loops and exceptions. Backward: pass target_id to trace how execution reaches it from its callers. Exactly one of entry_id/target_id. Returns an array of paths, richest first; every path carries completeness (limits + caps hit), so a capped result is never presented as complete.",
             json!({ "type": "object", "properties": {
-                "entry_id": { "type": "integer", "description": "Symbol ID of the entry function" },
+                "entry_id": { "type": "integer", "description": "Forward exploration: symbol ID of the entry function" },
+                "target_id": { "type": "integer", "description": "Backward trace: symbol ID of the target function" },
                 "max_states": { "type": "integer", "default": 20000, "description": "Maximum states to explore" },
                 "max_steps": { "type": "integer", "default": 50000, "description": "Maximum transitions to process" },
-                "max_depth": { "type": "integer", "default": 32, "description": "Maximum call stack depth" },
+                "max_depth": { "type": "integer", "default": 32, "description": "Maximum call stack depth (forward); caller hops for backward" },
                 "max_loop_iter": { "type": "integer", "default": 2, "description": "Maximum iterations per loop" },
                 "max_paths": { "type": "integer", "default": 1, "minimum": 1, "description": "Maximum number of distinct paths to return, richest first" }
-            }, "required": ["entry_id"] }),
-        ),
-        hidden_tool(
-            "codegraph_explore_flow_paths",
-            "codegraph_explore_flow",
-            "Enumerate all distinct execution paths forward from an entry function, richest first: every if/else arm and exception alternative (path coverage, edge cases). Alias for codegraph_explore_flow with max_paths=unlimited.",
-            json!({ "type": "object", "properties": {
-                "entry_id": { "type": "integer", "description": "Symbol ID of the entry function" },
-                "max_states": { "type": "integer", "default": 20000, "description": "Maximum states to explore" },
-                "max_steps": { "type": "integer", "default": 50000, "description": "Maximum transitions to process" },
-                "max_depth": { "type": "integer", "default": 32, "description": "Maximum call stack depth" },
-                "max_loop_iter": { "type": "integer", "default": 2, "description": "Maximum iterations per loop" }
-            }, "required": ["entry_id"] }),
+            } }),
         ),
         tool(
-            "codegraph_trace_full_flow",
-            "Backward trace: how execution reaches a target function. All paths from upstream callers to the target with stack trace, branch conditions, returns and throws (debug, root cause, reachability).",
+            "codegraph_proof",
+            "Check a graph-property claim against the indexed flow graph. Returns proved/refuted/unknown with evidence, counterexample and a completeness report. Claims use {kind, data}: GuardedReachability{entry_id,target_id,guard_ids}, NoUnauthorizedReach{entry_id,sensitive_ids,authorized_guard_ids}, Reachable{entry_id,target_id}, Unreachable{entry_id,target_id}, CallOrder{entry_id,target_id,required_order}.",
             json!({ "type": "object", "properties": {
-                "target_id": { "type": "integer", "description": "Symbol ID of the target function" },
-                "max_depth": { "type": "integer", "default": 5, "description": "Maximum caller hops when tracing caller→target (path length hops+1). Does NOT cap loops inside a function — use max_loop_iter for loops." },
-                "max_loop_iter": { "type": "integer", "default": 1, "description": "Maximum times to trace a loop body (default 1: the body runs once, then exits — keeps output bounded; raise it to trace more iterations)." },
-                "max_paths": { "type": "integer", "default": 50, "description": "Maximum number of paths to return" }
-            }, "required": ["target_id"] }),
+                "claim": {
+                    "type": "object",
+                    "oneOf": [
+                        { "type": "object", "properties": { "kind": { "const": "GuardedReachability" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" }, "guard_ids": { "type": "array", "items": { "type": "integer" } } }, "required": ["entry_id", "target_id", "guard_ids"] } }, "required": ["kind", "data"] },
+                        { "type": "object", "properties": { "kind": { "const": "NoUnauthorizedReach" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "sensitive_ids": { "type": "array", "items": { "type": "integer" } }, "authorized_guard_ids": { "type": "array", "items": { "type": "integer" } } }, "required": ["entry_id", "sensitive_ids", "authorized_guard_ids"] } }, "required": ["kind", "data"] },
+                        { "type": "object", "properties": { "kind": { "const": "Reachable" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" } }, "required": ["entry_id", "target_id"] } }, "required": ["kind", "data"] },
+                        { "type": "object", "properties": { "kind": { "const": "Unreachable" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" } }, "required": ["entry_id", "target_id"] } }, "required": ["kind", "data"] },
+                        { "type": "object", "properties": { "kind": { "const": "CallOrder" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" }, "required_order": { "type": "array", "items": { "type": "integer" } } }, "required": ["entry_id", "target_id", "required_order"] } }, "required": ["kind", "data"] }
+                    ]
+                },
+                "budget": { "type": "object", "properties": {
+                    "max_states": { "type": "integer" },
+                    "max_steps": { "type": "integer" },
+                    "max_depth": { "type": "integer" },
+                    "max_loop_iter": { "type": "integer" }
+                }},
+                "file": { "type": "string", "description": "File label used in evidence paths" }
+            }, "required": ["claim"] }),
         ),
         tool(
             "codegraph_mermaid",
@@ -274,12 +232,6 @@ fn tool_defs() -> Vec<ToolDef> {
         tool(
             "codegraph_status",
             "Health overview: statistics for code, document and binary graphs, and which datasets exist (is the workspace indexed?). Includes code: {symbols, chains, edges, files, next_id}, doc: {documents, nodes}, binary: full BinStats.",
-            json!({ "type": "object", "properties": {} }),
-        ),
-        hidden_tool(
-            "codegraph_graphcode_stats",
-            "codegraph_status",
-            "Count source code symbols, call chains, edges and files (codebase size metrics). Alias for codegraph_status.",
             json!({ "type": "object", "properties": {} }),
         ),
         // ── Admin tools (init / deinit / index) — thao tác trên session slot ──
@@ -451,15 +403,6 @@ fn tool_defs() -> Vec<ToolDef> {
                 "limit": { "type": "integer", "default": 500, "description": "Max files to ingest when path is a directory. Ignored for a single file." }
             }, "required": ["path"] }),
         ),
-        hidden_tool(
-            "codegraph_graphdoc_ingest_dir",
-            "codegraph_graphdoc_ingest",
-            "Bulk import a folder of config files recursively (.yaml .yml .json .toml .tf .hcl .conf .nginx .md .markdown), e.g. Kubernetes manifests or Terraform modules. limit caps file count. Alias for codegraph_graphdoc_ingest with a directory path.",
-            json!({ "type": "object", "properties": {
-                "path": { "type": "string", "description": "Directory to walk recursively." },
-                "limit": { "type": "integer", "default": 500, "description": "Max files to ingest." }
-            }, "required": ["path"] }),
-        ),
         tool(
             "codegraph_graphdoc_search",
             "Search config documents by dotted key path (YAML/JSON/TOML field or setting name), e.g. spec.replicas. Returns node id, path, key, value.",
@@ -491,20 +434,6 @@ fn tool_defs() -> Vec<ToolDef> {
             "List ingested documents: doc id, path, format, root node and node count.",
             json!({ "type": "object", "properties": {} }),
         ),
-        hidden_tool(
-            "codegraph_graphdoc_stats",
-            "codegraph_status",
-            "Count ingested config documents and nodes. Alias for codegraph_status.",
-            json!({ "type": "object", "properties": {} }),
-        ),
-        tool(
-            "codegraph_graphdoc_ingest_dir",
-            "Bulk import a folder of config files recursively (.yaml .yml .json .toml .tf .hcl), e.g. Kubernetes manifests or Terraform modules. limit caps file count.",
-            json!({ "type": "object", "properties": {
-                "path": { "type": "string", "description": "Directory to walk recursively." },
-                "limit": { "type": "integer", "default": 500, "description": "Max files to ingest." }
-            }, "required": ["path"] }),
-        ),
         tool(
             "codegraph_graphdoc_remove",
             "Delete an ingested document and its nodes by doc_id.",
@@ -521,22 +450,6 @@ fn tool_defs() -> Vec<ToolDef> {
                 "min_count": { "type": "integer", "default": 3, "description": "Min node occurrences for a pattern to be kept (used when refresh=true)." },
                 "max_depth": { "type": "integer", "default": 4, "description": "Max kind-chain window length ending at the leaf (used when refresh=true)." }
             } }),
-        ),
-        hidden_tool(
-            "codegraph_graphdoc_mine_patterns",
-            "codegraph_graphdoc_patterns",
-            "Mine (discover) recurring structural patterns and anomalies across config documents; assigns pattern ids, rare ones first. Alias for codegraph_graphdoc_patterns with refresh=true.",
-            json!({ "type": "object", "properties": {
-                "top_k": { "type": "integer", "default": 20, "description": "Max patterns to keep." },
-                "min_count": { "type": "integer", "default": 3, "description": "Min node occurrences for a pattern to be kept." },
-                "max_depth": { "type": "integer", "default": 4, "description": "Max kind-chain window length ending at the leaf." }
-            } }),
-        ),
-        hidden_tool(
-            "codegraph_graphdoc_list_patterns",
-            "codegraph_graphdoc_patterns",
-            "Show previously mined structural patterns with node count, document count and frequency. Alias for codegraph_graphdoc_patterns with refresh=false.",
-            json!({ "type": "object", "properties": {} }),
         ),
         tool(
             "codegraph_graphdoc_search_struct",
@@ -572,12 +485,6 @@ fn tool_defs() -> Vec<ToolDef> {
                 "limit": { "type": "integer", "default": 20 },
                 "format": { "type": "string", "enum": ["minimal", "medium"], "default": "minimal", "description": "Output format: minimal = rows as fixed-order positional arrays [id, name, kind, addr, end_addr, path, flag, lib, signature] (default), medium = objects with default-valued fields omitted." }
             } }),
-        ),
-        hidden_tool(
-            "codegraph_graphbin_stats",
-            "codegraph_status",
-            "Count binary graph symbols, entrypoints, imports, exports and binaries. Alias for codegraph_status.",
-            json!({ "type": "object", "properties": {} }),
         ),
     ]
 }
@@ -753,7 +660,22 @@ pub async fn dispatch_with_api(
             )
         }
         "codegraph_explore_flow" => {
-            let entry_id = arg_u64(&args, "entry_id")?;
+            let entry_id = args.get("entry_id").and_then(|v| v.as_u64());
+            let target_id = args.get("target_id").and_then(|v| v.as_u64());
+            let backward = match (entry_id, target_id) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::Invalid(
+                        "codegraph_explore_flow takes either entry_id (forward) or target_id (backward), not both".into(),
+                    ));
+                }
+                (None, None) => {
+                    return Err(Error::Invalid(
+                        "codegraph_explore_flow requires entry_id (forward) or target_id (backward)".into(),
+                    ));
+                }
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+            };
             let max_states = args
                 .get("max_states")
                 .and_then(|v| v.as_u64())
@@ -762,72 +684,48 @@ pub async fn dispatch_with_api(
                 .get("max_steps")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(50000) as usize;
-            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
-            let max_loop_iter = args
-                .get("max_loop_iter")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(2) as usize;
-            let max_paths = args.get("max_paths").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let budget = ExplorationBudget {
                 max_states,
                 max_steps,
-                max_depth,
-                max_loop_iter,
+                max_depth: args
+                    .get("max_depth")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(if backward { 5 } else { 32 }) as usize,
+                max_loop_iter: args
+                    .get("max_loop_iter")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(if backward { 1 } else { 2 })
+                    as usize,
             };
-            let paths = api.explore_flow_paths(entry_id, Some(budget)).await?;
-            let limited: Vec<_> = paths.into_iter().take(max_paths).collect();
+            let max_paths = args
+                .get("max_paths")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if backward { 50 } else { 1 }) as usize;
+            let paths = if backward {
+                api.explore_flow_to(target_id.expect("target id"), Some(budget), Some(max_paths))
+                    .await?
+            } else {
+                api.explore_flow(entry_id.expect("entry id"), Some(budget), Some(max_paths))
+                    .await?
+            };
             emit_value(
                 root.as_str(),
-                serde_json::to_value(&limited).unwrap_or(Value::Null),
+                json!({
+                    "direction": if backward { "backward" } else { "forward" },
+                    "paths": serde_json::to_value(&paths).unwrap_or(Value::Null),
+                }),
             )
         }
-        "codegraph_explore_flow_paths" => {
-            // Alias: call canonical with max_paths=unlimited
-            let entry_id = arg_u64(&args, "entry_id")?;
-            let max_states = args
-                .get("max_states")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20000) as usize;
-            let max_steps = args
-                .get("max_steps")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(50000) as usize;
-            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
-            let max_loop_iter = args
-                .get("max_loop_iter")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(2) as usize;
-            let budget = ExplorationBudget {
-                max_states,
-                max_steps,
-                max_depth,
-                max_loop_iter,
-            };
-            let paths = api.explore_flow_paths(entry_id, Some(budget)).await?;
+        "codegraph_proof" => {
+            let input: codegraph_proof::ProofInput = serde_json::from_value(args.clone())
+                .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
+            let flow = api.flow(input.claim.entry_id()).await?;
+            let output = codegraph_proof::ProofChecker::new()
+                .check_with_flow(&input, &flow)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
             emit_value(
                 root.as_str(),
-                serde_json::to_value(&paths).unwrap_or(Value::Null),
-            )
-        }
-        "codegraph_trace_full_flow" => {
-            let target_id = arg_u64(&args, "target_id")?;
-            let max_depth = args
-                .get("max_depth")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5)
-                .max(1) as usize; // caller hops — path caller→target dài hops+1
-            let max_paths = args.get("max_paths").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            let max_loop_iter = args
-                .get("max_loop_iter")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .max(1) as usize;
-            let paths = api
-                .trace_full_flow(target_id, max_depth, max_paths, max_loop_iter)
-                .await?;
-            emit_value(
-                root.as_str(),
-                serde_json::to_value(&paths).unwrap_or(Value::Null),
+                serde_json::to_value(&output).unwrap_or(Value::Null),
             )
         }
         "codegraph_search_flow" => {
@@ -926,20 +824,6 @@ pub async fn dispatch_with_api(
                     .collect()
             };
             emit(root.as_str(), &files)
-        }
-        "codegraph_graphcode_stats" => {
-            // Alias for codegraph_status: return same code stats format for backward compat
-            let stats = api.stats_cached().await;
-            emit_value(
-                root.as_str(),
-                json!({
-                    "files": stats.files,
-                    "symbols": stats.symbols,
-                    "chains": stats.chains,
-                    "calls": stats.edges,
-                    "next_id": stats.next_id,
-                }),
-            )
         }
         "codegraph_search_symbol" => {
             let q = arg_str(&args, "query")?;
@@ -1784,7 +1668,10 @@ const ZERO_SENTINEL_KEYS: [&str; 3] = ["scope_id", "type_ref", "end_line"];
 fn is_default_value(key: &str, v: &Value) -> bool {
     match v {
         Value::Null => true,
-        Value::Bool(b) => !*b,
+        // `complete: false` is the signal that exploration was capped, so this
+        // key stays in the payload in both states. Proof completeness uses
+        // `fully_explored` / `budget_exhausted` for the same reason.
+        Value::Bool(b) => !*b && !matches!(key, "complete" | "fully_explored" | "budget_exhausted"),
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(m) => m.is_empty(),
@@ -2382,18 +2269,6 @@ pub async fn dispatch_doc_remove(
     emit_value("", json!({"removed": doc_id}))
 }
 
-pub async fn dispatch_doc_stats(doc_graph: Arc<crate::SharedDocGraph>) -> Result<String> {
-    let stats = doc_graph
-        .graph()
-        .await
-        .read()
-        .await
-        .stats()
-        .await
-        .map_err(|e| Error::Other(e.to_string()))?;
-    emit_value("", json!({"documents": stats.docs, "nodes": stats.nodes}))
-}
-
 // ── Binary tool dispatch ──
 // Dataset riêng `.codegraph/binary.sqlite` — query lazy trên SQL index, không
 // đụng GraphIndex (code search). Sync rusqlite: open O(1) + query có LIMIT.
@@ -2486,16 +2361,6 @@ pub async fn dispatch_binary(
                     .collect();
                 emit_value(root.as_str(), Value::Array(list))
             }
-        }
-        "codegraph_graphbin_stats" => {
-            let stats = graph
-                .stats()
-                .await
-                .map_err(|e| Error::Other(e.to_string()))?;
-            emit_value(
-                root.as_str(),
-                serde_json::to_value(&stats).unwrap_or(Value::Null),
-            )
         }
         _ => Err(Error::Invalid(format!("unknown binary tool: {name}"))),
     }

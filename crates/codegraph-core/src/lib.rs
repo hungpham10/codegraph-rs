@@ -5,12 +5,17 @@
 
 mod error;
 pub mod jev;
-pub mod prof;
+mod prof;
 mod route;
 mod semgraph;
 
+pub use prof::{enabled, stage, stage_done};
+
 pub use error::{Error, Result};
-pub use jev::{jev_config, set_jev_config, JevConfig, NONE_OPTION};
+pub use jev::{
+    jev_config, set_jev_config, JevConfig, DEFAULT_API_KEY_ENV, DEFAULT_ENDPOINT, DEFAULT_MODEL,
+    NONE_OPTION,
+};
 pub use route::StorageRoute;
 pub use semgraph::{
     is_marker, marker_id, marker_name, Annotation, BranchLabel, CallRecord, CallSite,

@@ -97,8 +97,7 @@ PG_END_TRY()      → đóng khối try
 ```
 
 Các node này không rơi vào `spec.markers.try_kinds/except_kinds` của ngôn ngữ,
-nên chain không có marker `TRY_START/CATCH_START/THROW` → interpreter của
-`codegraph_trace_full_flow` dừng xử lý throw↔catch, các luồng unwind/catch
+nên chain không có marker `TRY_START/CATCH_START/THROW` → flow explorer dừng xử lý throw↔catch, các luồng unwind/catch
 không được ghép.
 
 **Giải pháp: `[[effect_rules]]`** — một bảng config thuần duy nhất từ khai báo
@@ -154,7 +153,7 @@ gốc — nên mọi query hưởng lợi chung từ marker infra mà không c�
   TRY/THROW/CATCH.
 - `codegraph_search_flow` với pattern `THROW,CATCH` tìm ra mọi hàm dùng idiom
   này.
-- `codegraph_trace_full_flow` — interpreter có sẵn runtime `catch_stack`: khi
+- Flow explorer — runtime `catch_stack`: khi
   gặp `THROW` trong try body nó pop catch_stack, nhảy tới handler khớp
   exception type (handler không label → match mọi exception); frame không
   catch được thì unwind qua caller frames — chính xác semantics exception
@@ -168,12 +167,19 @@ gốc — nên mọi query hưởng lợi chung từ marker infra mà không c�
 - Throw/swallow cross-function chỉ ghép chính xác theo các path mà trace đã
   có explore theo caller chain của GraphIndex (giới hạn chung của trace).
 
-### Forward explorer (interprocedural flow)
+### Flow explorer (interprocedural, two directions)
 
-`codegraph_trace_full_flow` đi ngược từ target qua callers. Hướng còn lại —
-cho một entry, đi xuôi qua call/return/branch/loop/exception — do
-`GraphIndex::explore_flow` / `explore_flow_paths` đảm nhận, cùng region model
-try/catch/finally, stack unwinding và `TransitionEvidence` cho provenance.
+Một explorer duy nhất (`GraphIndex::explore_flow`) đi xuôi qua
+call/return/branch/loop/exception, cùng region model try/catch/finally, stack
+unwinding và `TransitionEvidence` cho provenance. `codegraph_explore_flow` mở
+hai hướng trên cùng engine:
+
+- `entry_id` — forward, trả mọi path từ entry.
+- `target_id` — backward: resolve callers (`max_depth`), chạy explorer từ từng
+  caller, giữ các slice chạm target. `GraphIndex::trace_full_flow` chỉ còn là
+  projection sang `FullFlowPath` cho GraphQL/API cũ.
+
+Mỗi slice mang `FlowCompleteness` (limits, `complete`, `reasons`).
 Chi tiết + bảng semantics hỗ trợ: [docs/agent/flow-explorer.md](agent/flow-explorer.md).
 
 ### Vòng lặp khai báo (LLM-authored)
@@ -186,7 +192,7 @@ Chi tiết + bảng semantics hỗ trợ: [docs/agent/flow-explorer.md](agent/fl
    positive lên `siglongjmp`/`setjmp`; dùng `prefix`/`exact`).
 3. `codegraph_index` — rule hiệu lực từ lần index này.
 4. Verify: `codegraph_search_flow {pattern:"THROW,CATCH"}` +
-   `codegraph_flow {node:<id>}`; nếu cần `codegraph_trace_full_flow` xem path
-   có nhảy vào handler và/hoặc unwind đúng.
+   `codegraph_flow {node:<id>}`; nếu cần `codegraph_explore_flow {target_id}`
+   xem path có nhảy vào handler và/hoặc unwind đúng.
 5. Tinh chỉnh matcher/label; `remove` theo index từ `list` (index order = thứ
    tự match, rule trước thắng).

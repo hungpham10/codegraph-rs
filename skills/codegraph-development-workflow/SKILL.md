@@ -28,7 +28,7 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 | Who calls this / what does it call | `codegraph_callers` / `codegraph_callees` |
 | What breaks if I change X | `codegraph_impact` |
 | Control flow of one function (branches, loops, effects) | `codegraph_flow` |
-| Full execution trace to a target: all caller→target paths with call/return/throw/branch info | `codegraph_trace_full_flow` |
+| Full execution trace to a target: all caller→target paths with call/return/throw/branch info | `codegraph_explore_flow {target_id}` |
 | Which functions match a flow pattern (LOOP, THROW, CALL_ENTER…) | `codegraph_search_flow` |
 | Bundled context (callers + callees + optional source) | `codegraph_context` |
 | Where a library call is used | `codegraph_references` |

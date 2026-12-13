@@ -9,25 +9,8 @@ use std::sync::Arc;
 /// Identifies a try/catch/finally statement inside one function.
 pub type RegionId = u32;
 
-/// Hard caps for one exploration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExplorationBudget {
-    pub max_states: usize,
-    pub max_steps: usize,
-    pub max_depth: usize,
-    pub max_loop_iter: usize,
-}
-
-impl Default for ExplorationBudget {
-    fn default() -> Self {
-        ExplorationBudget {
-            max_states: 20_000,
-            max_steps: 50_000,
-            max_depth: 32,
-            max_loop_iter: 2,
-        }
-    }
-}
+/// Re-export the canonical exploration budget from the budget module.
+pub use crate::flow::budget::ExplorationBudget;
 
 /// Statistics of one exploration run.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -268,13 +251,33 @@ pub struct ReturnBinding {
 /// Why exploration stopped early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartialReason {
-    Budget,
-    DepthLimit,
-    UnresolvedType,
-    IndeterminateHandler,
-    /// A dynamic-dispatch call site with no concrete target and no candidates:
-    /// the implementers are unknown, so the slice cannot claim completeness.
-    UnresolvedDispatch,
+    Budget,               // existing: max_states or max_steps hit
+    DepthLimit,           // existing: max_depth hit
+    LoopCap,              // NEW: max_loop_iter hit inside a function
+    CallerDepth,          // NEW: max_depth hit in trace_full_flow caller chain
+    PathCap,              // NEW: max_paths hit
+    UnresolvedType,       // existing
+    IndeterminateHandler, // existing
+    UnresolvedDispatch,   // existing
+}
+
+/// Echo of limits and which caps were hit during exploration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FlowLimits {
+    pub max_states: usize,
+    pub max_steps: usize,
+    pub max_depth: usize,
+    pub max_loop_iter: usize,
+    pub max_paths: usize,
+    pub hit: Vec<PartialReason>,
+}
+
+/// Overall exploration completeness (limits used + caps hit).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FlowCompleteness {
+    pub limits: FlowLimits,
+    pub complete: bool,
+    pub reasons: Vec<PartialReason>,
 }
 
 /// Completeness of a slice.
@@ -295,6 +298,7 @@ pub struct ExecutionSlice {
     pub returns: Vec<ReturnBinding>,
     pub exceptions: Vec<ExceptionRecord>,
     pub stats: ExplorationStats,
+    pub completeness: FlowCompleteness,
 }
 
 impl ExecutionSlice {
@@ -308,6 +312,7 @@ impl ExecutionSlice {
             returns: Vec::new(),
             exceptions: Vec::new(),
             stats: ExplorationStats::default(),
+            completeness: FlowCompleteness::default(),
         }
     }
 }

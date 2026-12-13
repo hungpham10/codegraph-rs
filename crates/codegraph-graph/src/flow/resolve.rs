@@ -102,7 +102,25 @@ impl HandlerResolver {
         open_regions: &[RegionId],
         data: &FlowData,
     ) -> HandlerResolution {
+        // An untyped throw still matches a typed clause? No, but a catch-all
+        // (bare `catch` / label without a type, common for macro-generated
+        // handlers like PG_CATCH) matches every type, so scan for it first.
         let Some(thrown) = thrown else {
+            for &region_id in open_regions.iter().rev() {
+                let Some(region) = data.region(region_id) else {
+                    continue;
+                };
+                for (clause_index, catch) in region.catches.iter().enumerate() {
+                    if catch.types.is_empty() {
+                        return HandlerResolution::Matched(HandlerMatch {
+                            region: region_id,
+                            handler_pos: catch.start,
+                            clause_index,
+                            caught: "*".to_string(),
+                        });
+                    }
+                }
+            }
             return HandlerResolution::Indeterminate {
                 reason: ResolutionReason::UnknownThrownType,
             };
