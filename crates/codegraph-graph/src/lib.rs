@@ -3807,7 +3807,11 @@ fn slice_to_full_flow_path(slice: crate::flow::ExecutionSlice) -> FullFlowPath {
         })
         .collect();
 
-    FullFlowPath { steps, ended_with }
+    FullFlowPath {
+        steps,
+        ended_with,
+        completeness: Some(slice.completeness),
+    }
 }
 
 // ==================== Tests ====================

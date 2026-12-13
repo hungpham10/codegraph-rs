@@ -248,37 +248,9 @@ pub struct ReturnBinding {
     pub call_site: CallSiteRef,
 }
 
-/// Why exploration stopped early.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PartialReason {
-    Budget,               // existing: max_states or max_steps hit
-    DepthLimit,           // existing: max_depth hit
-    LoopCap,              // NEW: max_loop_iter hit inside a function
-    CallerDepth,          // NEW: max_depth hit in trace_full_flow caller chain
-    PathCap,              // NEW: max_paths hit
-    UnresolvedType,       // existing
-    IndeterminateHandler, // existing
-    UnresolvedDispatch,   // existing
-}
-
-/// Echo of limits and which caps were hit during exploration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct FlowLimits {
-    pub max_states: usize,
-    pub max_steps: usize,
-    pub max_depth: usize,
-    pub max_loop_iter: usize,
-    pub max_paths: usize,
-    pub hit: Vec<PartialReason>,
-}
-
-/// Overall exploration completeness (limits used + caps hit).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct FlowCompleteness {
-    pub limits: FlowLimits,
-    pub complete: bool,
-    pub reasons: Vec<PartialReason>,
-}
+/// Why exploration stopped early, plus the limits used and caps hit.
+/// Defined in `codegraph-core` so `FullFlowPath` can carry the same metadata.
+pub use codegraph_core::{FlowCompleteness, FlowLimits, PartialReason};
 
 /// Completeness of a slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

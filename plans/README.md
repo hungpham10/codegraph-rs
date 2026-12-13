@@ -44,7 +44,7 @@ This directory contains detailed implementation documents for each phase of the 
 |-------|----------|--------|----------------------|
 | 00 | `00-semantics-spec.md` | ✅ Done | (design doc only) |
 | 01 | `01-proof-kernel.md` | ✅ Done | `crates/codegraph-proof/src/lib.rs`, `kernel/claims.rs`, `ir.rs` |
-| 02 | `02-flow-api-integration.md` | 🟡 Partial (forward done; backward handled in 03) | `crates/codegraph-graph/src/flow/`, `crates/codegraph-api/src/lib.rs` |
+| 02 | `02-flow-api-integration.md` | ✅ Done | `crates/codegraph-graph/src/flow/`, `crates/codegraph-api/src/lib.rs` |
 | 03 | `03-mcp-tool.md` | ✅ Done | `crates/codegraph-graph/src/flow/`, `crates/codegraph-mcp/src/tools.rs` |
 | 3A | `03a-environment-models.md` | ✅ Done | `crates/codegraph-proof/src/lib.rs`, `kernel/claims.rs`, `crates/codegraph-mcp/src/tools.rs` |
 | 04 | `04-spec-ir-symbolic.md` | ❌ Not started | `crates/codegraph-proof/src/spec.rs`, `symbolic.rs`, `vc.rs` |

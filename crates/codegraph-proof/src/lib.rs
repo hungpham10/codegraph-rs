@@ -259,6 +259,14 @@ pub struct EnvironmentModel {
     pub source: AssumptionSource,
 }
 
+/// Environment-model diagnostics for one proof check.
+#[derive(Debug, Clone, Default)]
+pub struct ModelReport {
+    pub assumptions: Vec<Assumption>,
+    /// Models that matched no call site or did not affect this verdict.
+    pub unused: Vec<String>,
+}
+
 /// Output of the checker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofOutput {
@@ -300,7 +308,7 @@ impl ProofChecker {
         let budget = input.budget.unwrap_or_default();
         let file = input.file.clone().unwrap_or_default();
 
-        let (outcome, assumptions) = kernel::claims::check_claim(
+        let (outcome, models) = kernel::claims::check_claim(
             &ir,
             &input.claim,
             budget,
@@ -319,17 +327,6 @@ impl ProofChecker {
             path,
         });
 
-        let unused_models = input
-            .environment_models
-            .iter()
-            .filter(|m| {
-                !ir.call_sites
-                    .iter()
-                    .any(|site| ir::is_unresolved_call_site(site) && site.callee_name == m.callee)
-            })
-            .map(|m| m.callee.clone())
-            .collect();
-
         Ok(ProofOutput {
             status,
             claim: input.claim.clone(),
@@ -342,8 +339,8 @@ impl ProofChecker {
                 states_examined: outcome.states_examined,
             },
             counterexample,
-            assumptions,
-            unused_models,
+            assumptions: models.assumptions,
+            unused_models: models.unused,
         })
     }
 }
@@ -598,6 +595,73 @@ mod tests {
         .with_environment_models(vec![model("  ", AssumptionSource::LlmInferredModel)]);
 
         assert!(ProofChecker::new().check_with_flow(&input, &flow).is_err());
+    }
+
+    #[test]
+    fn irrelevant_model_keeps_proved() {
+        // Target on the then-arm; the modeled external call lives on the else-arm.
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_IF_TRUE,
+                200,
+                codegraph_core::MARKER_IF_FALSE,
+                0,
+                codegraph_core::MARKER_BRANCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200)), (4, "external_fn", None)],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![model(
+            "external_fn",
+            AssumptionSource::LlmInferredModel,
+        )]);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        assert_eq!(out.status, ProofStatus::Proved);
+        assert!(out.assumptions.is_empty());
+        assert_eq!(out.unused_models, vec!["external_fn".to_string()]);
+    }
+
+    #[test]
+    fn counterexample_independent_of_model_stays_refuted() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_IF_TRUE,
+                200,
+                codegraph_core::MARKER_IF_FALSE,
+                0,
+                codegraph_core::MARKER_BRANCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200)), (4, "external_fn", None)],
+        );
+        let input = ProofInput::new(Claim::Unreachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![model(
+            "external_fn",
+            AssumptionSource::LlmInferredModel,
+        )]);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let counterexample = out.counterexample.expect("counterexample path");
+        assert_eq!(
+            out.status,
+            ProofStatus::Refuted,
+            "a modeled call on the opposite arm must not conceal a witness"
+        );
+        assert_eq!(out.assumptions.len(), 1);
+        assert!(counterexample
+            .path
+            .iter()
+            .all(|step| step.symbol_name != "external_fn"));
     }
 
     #[test]

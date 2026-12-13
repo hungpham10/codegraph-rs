@@ -222,13 +222,34 @@ fn classify_marker(elem: u64) -> Option<CFGNodeKind> {
 }
 
 /// Position of the `BRANCH_END` that closes the branch opened at `pos`.
+///
+/// The extractor emits `IF_TRUE … IF_FALSE … BRANCH_END` for if/else and
+/// `IF_TRUE … BRANCH_END` when there is no else. `IF_FALSE` is the else
+/// separator of the enclosing `IF_TRUE`, not a new nested branch.
 fn matching_branch_end(chain: &[u64], pos: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, &elem) in chain.iter().enumerate().skip(pos + 1) {
         match elem {
-            MARKER_IF_TRUE | MARKER_IF_FALSE => depth += 1,
+            MARKER_IF_TRUE => depth += 1,
+            MARKER_IF_FALSE if depth == 0 => {}
+            MARKER_IF_FALSE => depth += 1,
             MARKER_BRANCH_END if depth == 0 => return Some(i),
             MARKER_BRANCH_END => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Else separator of the `IF_TRUE` at `pos`: the depth-0 `IF_FALSE` before its
+/// matching `BRANCH_END`.
+fn if_else_separator(chain: &[u64], pos: usize, end: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &elem) in chain.iter().enumerate().take(end).skip(pos + 1) {
+        match elem {
+            MARKER_IF_TRUE => depth += 1,
+            MARKER_IF_FALSE if depth == 0 => return Some(i),
+            MARKER_IF_FALSE => depth += 1,
             _ => {}
         }
     }
@@ -257,12 +278,21 @@ pub fn validate_chain(chain: &[u64]) -> Result<(), MalformedChain> {
 
     for (pos, &elem) in chain.iter().enumerate() {
         match elem {
-            MARKER_IF_TRUE | MARKER_IF_FALSE => branches.push(pos),
+            MARKER_IF_TRUE => branches.push(pos),
+            MARKER_IF_FALSE => {
+                // Else separator: must belong to an open `IF_TRUE`.
+                if branches.is_empty() {
+                    return Err(MalformedChain {
+                        position: pos,
+                        message: "IF_FALSE without open IF_TRUE".into(),
+                    });
+                }
+            }
             MARKER_BRANCH_END => {
                 if branches.pop().is_none() {
                     return Err(MalformedChain {
                         position: pos,
-                        message: "BRANCH_END without open IF_TRUE/IF_FALSE".into(),
+                        message: "BRANCH_END without open IF_TRUE".into(),
                     });
                 }
             }
@@ -340,34 +370,79 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
     // Synthetic entry node placed last so node indices stay aligned with chain positions.
     let entry_index = nodes.len();
 
+    // Canonical `IF_TRUE … IF_FALSE … BRANCH_END` layout: record the else
+    // separator and end so branch edges can join correctly.
+    let mut else_end: HashMap<usize, usize> = HashMap::new();
+    for (pos, &elem) in flow.chain.iter().enumerate() {
+        if elem == MARKER_IF_TRUE {
+            if let Some(end) = matching_branch_end(&flow.chain, pos) {
+                if let Some(sep) = if_else_separator(&flow.chain, pos, end) {
+                    else_end.insert(sep, end);
+                }
+            }
+        }
+    }
+
     let mut edges = Vec::new();
     for pos in 0..flow.chain.len() {
         let from = pos_to_node[&pos];
         let kind = nodes[from].kind;
-        let next = pos_to_node.get(&(pos + 1)).copied();
+        // The then-arm joins at BRANCH_END; it must not fall through into the
+        // else separator.
+        let next = match else_end.get(&(pos + 1)) {
+            Some(&end_pos) => pos_to_node.get(&end_pos).copied(),
+            None => pos_to_node.get(&(pos + 1)).copied(),
+        };
 
         let mut link = |to: usize, kind: CFGEdgeKind| edges.push(CFGEdge { from, to, kind });
 
         match kind {
             CFGNodeKind::BranchIfTrue => {
-                if let Some(to) = next {
-                    link(to, CFGEdgeKind::BranchTrue);
-                }
-                // Without an IF_FALSE marker the false arm jumps straight to BRANCH_END.
-                if let Some(end) = matching_branch_end(&flow.chain, pos) {
-                    let has_else = flow.chain[pos + 1..end].contains(&MARKER_IF_FALSE);
-                    if !has_else {
-                        if let Some(to) = pos_to_node.get(&end).copied() {
-                            link(to, CFGEdgeKind::BranchFalse);
+                let end = matching_branch_end(&flow.chain, pos);
+                let sep = end.and_then(|e| if_else_separator(&flow.chain, pos, e));
+
+                match (end, sep) {
+                    (Some(end_pos), Some(sep_pos)) => {
+                        // Empty then-arm flows straight to the join.
+                        let true_target = if sep_pos == pos + 1 {
+                            pos_to_node[&end_pos]
+                        } else {
+                            next.unwrap_or(pos_to_node[&end_pos])
+                        };
+                        link(true_target, CFGEdgeKind::BranchTrue);
+                        link(pos_to_node[&sep_pos], CFGEdgeKind::BranchFalse);
+                    }
+                    (Some(end_pos), None) => {
+                        if let Some(to) = next {
+                            link(to, CFGEdgeKind::BranchTrue);
+                        }
+                        link(pos_to_node[&end_pos], CFGEdgeKind::BranchFalse);
+                    }
+                    (None, _) => {
+                        if let Some(to) = next {
+                            link(to, CFGEdgeKind::BranchTrue);
                         }
                     }
                 }
             }
             CFGNodeKind::BranchIfFalse => {
-                if let Some(end) =
-                    matching_branch_end(&flow.chain, pos).and_then(|p| pos_to_node.get(&p).copied())
-                {
-                    link(end, CFGEdgeKind::BranchFalse);
+                match else_end.get(&pos) {
+                    // Else arm: enter the body, or join when the else is empty.
+                    Some(&end_pos) => {
+                        let target = if pos + 1 == end_pos {
+                            pos_to_node[&end_pos]
+                        } else {
+                            pos_to_node[&(pos + 1)]
+                        };
+                        link(target, CFGEdgeKind::BranchFalse);
+                    }
+                    None => {
+                        if let Some(end) = matching_branch_end(&flow.chain, pos)
+                            .and_then(|p| pos_to_node.get(&p).copied())
+                        {
+                            link(end, CFGEdgeKind::BranchFalse);
+                        }
+                    }
                 }
             }
             CFGNodeKind::LoopHeader => {
@@ -505,6 +580,10 @@ mod tests {
     };
 
     fn flow(chain: Vec<u64>) -> FlowResult {
+        flow_with_call_sites(chain, vec![(2, "g", Some(200))])
+    }
+
+    fn flow_with_call_sites(chain: Vec<u64>, calls: Vec<(usize, &str, Option<u64>)>) -> FlowResult {
         FlowResult {
             symbol: Symbol {
                 id: 100,
@@ -526,21 +605,24 @@ mod tests {
             },
             chain,
             chain_desc: vec![],
-            calls: vec![FlowCall {
-                position: 2,
-                to_name: "g".into(),
-                to_id: Some(200),
-                line: 3,
-                condition: None,
-                into_var: None,
-                effect: EffectType::None,
-                effect_desc: None,
-                args: vec![],
-                is_new_var: false,
-                resolved_via: ResolutionKind::Exact,
-                candidate_names: vec![],
-                candidate_ids: vec![],
-            }],
+            calls: calls
+                .into_iter()
+                .map(|(position, name, to_id)| FlowCall {
+                    position,
+                    to_name: name.into(),
+                    to_id,
+                    line: position as u32 + 1,
+                    condition: None,
+                    into_var: None,
+                    effect: EffectType::None,
+                    effect_desc: None,
+                    args: vec![],
+                    is_new_var: false,
+                    resolved_via: ResolutionKind::Exact,
+                    candidate_names: vec![],
+                    candidate_ids: vec![],
+                })
+                .collect(),
             branch_labels: vec![CoreBranchLabel {
                 position: 1,
                 label: "x > 0".into(),
@@ -615,6 +697,68 @@ mod tests {
     fn rejects_stray_branch_end() {
         let chain = vec![100, MARKER_BRANCH_END];
         assert_eq!(validate_chain(&chain).unwrap_err().position, 1);
+    }
+
+    #[test]
+    fn accepts_canonical_if_else_and_rejects_stray_if_false() {
+        let chain = vec![
+            100,
+            MARKER_IF_TRUE,
+            0,
+            MARKER_IF_FALSE,
+            0,
+            MARKER_BRANCH_END,
+            MARKER_RETURN,
+        ];
+        assert!(validate_chain(&chain).is_ok());
+        assert_eq!(
+            validate_chain(&[100, MARKER_IF_FALSE, MARKER_BRANCH_END])
+                .unwrap_err()
+                .position,
+            1
+        );
+    }
+
+    #[test]
+    fn if_else_edges_reach_both_arms_and_join() {
+        // [entry, IF_TRUE, then-call, IF_FALSE, else-call, BRANCH_END, follow, RETURN]
+        let ir = normalize_flow_result(&flow_with_call_sites(
+            vec![
+                100,
+                MARKER_IF_TRUE,
+                200,
+                MARKER_IF_FALSE,
+                300,
+                MARKER_BRANCH_END,
+                400,
+                MARKER_RETURN,
+            ],
+            vec![
+                (2, "then_fn", Some(200)),
+                (4, "else_fn", Some(300)),
+                (6, "after", Some(400)),
+            ],
+        ));
+
+        let if_node = ir.node_at(1).unwrap();
+        let then_node = ir.node_at(2).unwrap();
+        let else_sep = ir.node_at(3).unwrap();
+        let else_node = ir.node_at(4).unwrap();
+        let end = ir.node_at(5).unwrap();
+
+        let from_if: Vec<usize> = ir.outgoing(if_node).iter().map(|e| e.to).collect();
+        assert!(from_if.contains(&then_node));
+        assert!(from_if.contains(&else_sep));
+        assert_eq!(
+            ir.outgoing(then_node)[0].to,
+            end,
+            "then arm joins at BRANCH_END"
+        );
+        assert_eq!(
+            ir.outgoing(else_sep)[0].to,
+            else_node,
+            "else separator enters the else body"
+        );
     }
 
     #[test]

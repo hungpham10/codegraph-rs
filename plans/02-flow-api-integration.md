@@ -154,19 +154,17 @@ At `trace_full_flow`, distinguish caller-depth truncation from loop truncation.
 
 ---
 
-**Status**: Partially implemented (2026-12-13).
+**Status**: Completed (2026-12-13).
 
 Landed:
 - `flow/budget.rs` is the single `ExplorationBudget`; `flow/types.rs` re-exports it.
 - `PartialReason` gained `LoopCap`, `CallerDepth`, `PathCap`.
-- `FlowLimits` and `FlowCompleteness` added; `ExecutionSlice.completeness` populated by the explorer.
+- `FlowLimits` and `FlowCompleteness` were moved to `codegraph-core` so both `ExecutionSlice` and `FullFlowPath` can carry the same metadata; `codegraph-graph::flow` re-exports them.
+- `ExecutionSlice.completeness` is populated by the explorer; truncation records `PathCap`, budget exhaustion records `Budget`, and `complete` stays visible in MCP minimal/medium payloads.
 - `explore_flow` and `explore_flow_paths` merged into `explore_flow(entry, budget, max_paths: Option<usize>) -> Vec<ExecutionSlice>`; `codegraph-api` and both MCP tools updated; graph tests and the flow bench updated.
-- Truncation records `PathCap`; budget exhaustion records `Budget`; `complete` stays visible in MCP minimal/medium payloads.
+- Phase 3 completed the backward half: `explore_flow_to` returns `ExecutionSlice` with `FlowCompleteness`, records `CallerDepth` and `LoopCap`, and `trace_full_flow` is a projection of the shared explorer.
+- `FullFlowPath` now carries `completeness: Option<FlowCompleteness>` (serde default). `trace_full_flow` fills it from the projected slice, so per-cap metadata is no longer lost on the legacy path shape.
 
-Done in Phase 3:
-- Backward completeness lands with the shared explorer: `explore_flow_to` returns `ExecutionSlice` with `FlowCompleteness`; `trace_full_flow` is only a `FullFlowPath` projection.
-- Caller-depth (`CallerDepth`) and loop-cap (`LoopCap`) are recorded by the shared explorer.
-- The merged MCP signature is `codegraph_explore_flow {entry_id | target_id}`.
-
-Remaining:
-- None in this phase. Later phases may add semantic (predicate) completeness.
+Scope notes:
+- `FullFlowPath.ended_with` remains the coarse legacy summary (`Returned`/`Threw`/`DepthLimit`/`PathLimit`); `completeness` is the authoritative source for which caps were hit.
+- Semantic (predicate) completeness is intentionally out of scope and belongs to later phases.

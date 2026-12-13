@@ -432,6 +432,30 @@ async fn no_double_return_after_leaf_call() {
 }
 
 #[tokio::test]
+async fn trace_paths_carry_completeness_metadata() {
+    // Every projected path reports the caps used; a truncated result is never
+    // silently complete.
+    let chains = HashMap::from([(
+        A,
+        vec![A, MARKER_LOOP, B, MARKER_LOOP_BACK, A, MARKER_RETURN],
+    )]);
+    let calls = vec![call(A, "b", 2)];
+    let idx = build_idx(chains, calls).await;
+    let paths = idx.trace_full_flow(A, 5, 1, 1).await.unwrap();
+
+    let completeness = paths[0]
+        .completeness
+        .as_ref()
+        .expect("trace projection carries completeness");
+    assert_eq!(completeness.limits.max_loop_iter, 1);
+    assert_eq!(completeness.limits.max_paths, 1);
+    assert!(
+        !completeness.complete || completeness.reasons.is_empty(),
+        "completeness flag and reasons agree: {completeness:?}"
+    );
+}
+
+#[tokio::test]
 async fn max_depth_one_still_returns_direct_caller_path() {
     // max_depth=1 (caller hops): path caller→target dài 2 vẫn phải được trace.
     let chains = HashMap::from([

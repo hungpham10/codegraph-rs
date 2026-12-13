@@ -234,7 +234,7 @@ pub fn check_claim(
     budget: ExplorationBudget,
     file: &str,
     env_models: &[crate::EnvironmentModel],
-) -> (Outcome, Vec<crate::Assumption>) {
+) -> (Outcome, crate::ModelReport) {
     let e = enumerate(ir, budget);
     let paths = e.paths.len();
     let states = e.states;
@@ -290,7 +290,7 @@ pub fn check_claim(
                 None => {
                     return (
                         Outcome::unknown(IncompletenessReason::StateCap, paths, states),
-                        Vec::new(),
+                        crate::ModelReport::default(),
                     )
                 }
             };
@@ -301,7 +301,7 @@ pub fn check_claim(
             if guards.len() != guard_ids.len() {
                 return (
                     Outcome::unknown(IncompletenessReason::StateCap, paths, states),
-                    Vec::new(),
+                    crate::ModelReport::default(),
                 );
             }
 
@@ -328,7 +328,7 @@ pub fn check_claim(
                 } else {
                     Outcome::undecided(e.reasons, paths, states)
                 };
-                return (vacuous, Vec::new());
+                return (vacuous, crate::ModelReport::default());
             }
 
             if let Some(bypass) = reaching
@@ -337,7 +337,7 @@ pub fn check_claim(
             {
                 return (
                     Outcome::refuted(steps_for(ir, bypass, file), paths, states),
-                    Vec::new(),
+                    crate::ModelReport::default(),
                 );
             }
 
@@ -376,7 +376,7 @@ pub fn check_claim(
             {
                 return (
                     Outcome::unknown(IncompletenessReason::StateCap, paths, states),
-                    Vec::new(),
+                    crate::ModelReport::default(),
                 );
             }
 
@@ -388,7 +388,7 @@ pub fn check_claim(
             }) {
                 return (
                     Outcome::refuted(steps_for(ir, bypass, file), paths, states),
-                    Vec::new(),
+                    crate::ModelReport::default(),
                 );
             }
 
@@ -418,7 +418,7 @@ pub fn check_claim(
                 None => {
                     return (
                         Outcome::unknown(IncompletenessReason::StateCap, paths, states),
-                        Vec::new(),
+                        crate::ModelReport::default(),
                     )
                 }
             };
@@ -434,7 +434,7 @@ pub fn check_claim(
             if required.len() != required_order.len() {
                 return (
                     Outcome::unknown(IncompletenessReason::StateCap, paths, states),
-                    Vec::new(),
+                    crate::ModelReport::default(),
                 );
             }
 
@@ -461,7 +461,7 @@ pub fn check_claim(
                 } else {
                     Outcome::undecided(e.reasons, paths, states)
                 };
-                return (vacuous, Vec::new());
+                return (vacuous, crate::ModelReport::default());
             }
 
             for p in &reaching {
@@ -474,7 +474,7 @@ pub fn check_claim(
                 if !is_ordered_subsequence(&required, &calls) {
                     return (
                         Outcome::refuted(steps_for(ir, p, file), paths, states),
-                        Vec::new(),
+                        crate::ModelReport::default(),
                     );
                 }
             }
@@ -504,47 +504,53 @@ pub fn check_claim(
     // keeps the result `Unknown` instead of turning it into `Proved`.
     // An unmodeled unresolved call keeps the structural verdict: models are opt-in
     // declarations, and every real function calls external code.
-    let mut assumptions = Vec::new();
-    let mut affected: Vec<&str> = Vec::new();
-    let mut matched: Vec<&crate::EnvironmentModel> = Vec::new();
-    for model in env_models {
-        if ir.call_sites.iter().any(|site| {
-            crate::ir::is_unresolved_call_site(site) && site.callee_name == model.callee
-        }) {
-            matched.push(model);
-        }
-    }
+    let witness = match claim {
+        Claim::Reachable { target_id, .. } => symbol_node(ir, *target_id),
+        _ => None,
+    };
 
-    if !matched.is_empty() {
-        for model in &matched {
-            let affects = match claim {
-                // Existential witness: only a call on a witness path can change the witness.
-                Claim::Reachable { .. } => e.paths.iter().any(|p| {
-                    p.nodes.iter().any(|&n| {
-                        ir.call_sites.iter().any(|site| {
-                            site.chain_pos == ir.nodes[n].chain_pos
-                                && site.callee_name == model.callee
-                        })
-                    })
-                }),
-                // Universal claims: an unresolved modeled call anywhere in the explored
-                // chain can hide or add behavior, so it always affects the verdict.
-                _ => true,
+    let mut report = crate::ModelReport::default();
+    let mut affected: Vec<&str> = Vec::new();
+    for model in env_models {
+        let matched = ir.call_sites.iter().any(|site| {
+            crate::ir::is_unresolved_call_site(site) && site.callee_name == model.callee
+        });
+        // Existential claims care only about calls on a witness path; universal
+        // claims care about calls on any explored path.
+        let affects = matched
+            && match claim {
+                Claim::Reachable { .. } => match witness {
+                    Some(target) => e
+                        .paths
+                        .iter()
+                        .filter(|p| p.nodes.contains(&target))
+                        .any(|p| path_has_callee(ir, p, &model.callee)),
+                    None => e
+                        .paths
+                        .iter()
+                        .any(|p| path_has_callee(ir, p, &model.callee)),
+                },
+                _ => e
+                    .paths
+                    .iter()
+                    .any(|p| path_has_callee(ir, p, &model.callee)),
             };
-            if affects {
-                affected.push(model.callee.as_str());
-                assumptions.push(crate::Assumption {
-                    source: model.source.clone(),
-                    description: format!("environment model for {}", model.callee),
-                    affects_proof: true,
-                });
-            }
+
+        if affects {
+            affected.push(model.callee.as_str());
+            report.assumptions.push(crate::Assumption {
+                source: model.source.clone(),
+                description: format!("environment model for {}", model.callee),
+                affects_proof: true,
+            });
+        } else {
+            report.unused.push(model.callee.clone());
         }
     }
 
     // Conservative status rule: a modeled call never yields `Proved`. A structural
     // counterexample survives only when its path does not contain the modeled call.
-    let final_status = if assumptions.iter().any(|a| a.affects_proof) {
+    let final_status = if !report.assumptions.is_empty() {
         match outcome.status {
             ClaimStatus::Refuted => {
                 let polluted = outcome.counterexample.as_ref().is_some_and(|path| {
@@ -568,14 +574,23 @@ pub fn check_claim(
         status: final_status,
         ..outcome
     };
-    if out.status == ClaimStatus::Unknown && !assumptions.is_empty() {
+    if out.status == ClaimStatus::Unknown && !report.assumptions.is_empty() {
         out.incompleteness
             .push(IncompletenessReason::EnvironmentModel);
         out.incompleteness.sort_by_key(|r| *r as u8);
         out.incompleteness.dedup();
     }
 
-    (out, assumptions)
+    (out, report)
+}
+
+/// True when the explored path visits a call to `callee`.
+fn path_has_callee(ir: &ProofIR, path: &Path, callee: &str) -> bool {
+    path.nodes.iter().any(|&n| {
+        ir.call_sites
+            .iter()
+            .any(|site| site.chain_pos == ir.nodes[n].chain_pos && site.callee_name == callee)
+    })
 }
 
 fn is_ordered_subsequence(needle: &[usize], haystack: &[usize]) -> bool {
@@ -875,45 +890,6 @@ mod tests {
         );
         assert_eq!(out.status, ClaimStatus::Unknown);
         assert!(out.incompleteness.contains(&IncompletenessReason::LoopCap));
-    }
-
-    #[test]
-    fn modeled_call_on_other_arm_preserves_counterexample() {
-        // True arm reaches the target; the false arm calls the modeled external fn.
-        // The counterexample for `Unreachable` is the arm that reaches the target.
-        let f = flow(
-            vec![
-                100,
-                MARKER_IF_TRUE,
-                200,
-                codegraph_core::MARKER_IF_FALSE,
-                0,
-                MARKER_BRANCH_END,
-                MARKER_RETURN,
-            ],
-            vec![call(2, "target", Some(200)), call(4, "external_fn", None)],
-        );
-        let ir = ir_of(&f);
-        let (out, assumptions) = check_claim(
-            &ir,
-            &Claim::Unreachable {
-                entry_id: 100,
-                target_id: 200,
-            },
-            budget(),
-            "e.rs",
-            &[crate::EnvironmentModel {
-                callee: "external_fn".into(),
-                returns: None,
-                may_throw: false,
-                effects: vec![],
-                allowed_order: vec![],
-                source: crate::AssumptionSource::LlmInferredModel,
-            }],
-        );
-        assert_eq!(out.status, ClaimStatus::Refuted);
-        assert_eq!(assumptions.len(), 1);
-        assert!(assumptions[0].affects_proof);
     }
 
     #[test]

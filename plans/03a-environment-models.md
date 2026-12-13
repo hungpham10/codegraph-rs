@@ -130,7 +130,7 @@ Duplicate callee entries in the array are rejected with an error.
 | File | Change |
 |------|--------|
 | `crates/codegraph-proof/src/lib.rs` | Add `AssumptionSource`, `Assumption`, `EnvironmentModel`; extend `ProofInput`, `ProofOutput` |
-| `crates/codegraph-proof/src/ir.rs` | Add `is_unresolved_call_site(ir, &CallSite)` helper |
+| `crates/codegraph-proof/src/ir.rs` | Add `is_unresolved_call_site(&CallSite)` helper |
 | `crates/codegraph-proof/src/kernel/claims.rs` | Match models to unresolved call sites; record assumptions; apply conservative status rule |
 | `crates/codegraph-mcp/src/tools.rs` | Add `environment_models` to tool schema; force `LlmInferredModel` in dispatch |
 
@@ -138,18 +138,19 @@ Duplicate callee entries in the array are rejected with an error.
 
 When checking a claim:
 1. Build the `ProofIR` and evaluate the graph claim as in Phase 1–3.
-2. Match each `EnvironmentModel.callee` against unresolved call sites (`to_id == None` or `to_id == 0`). A model with no matching site is reported in `ProofOutput.unused_models` and never changes the verdict.
+2. Match each `EnvironmentModel.callee` against unresolved call sites (`to_id == None` or `to_id == 0`).
 3. Decide whether a matched model participates in the verdict:
-   - `Reachable` is existential: the modeled call counts only when it lies on a witness path.
-   - Universal claims (`Unreachable`, `GuardedReachability`, `NoUnauthorizedReach`, `CallOrder`) treat any modeled unresolved call in the explored chain as participating.
+   - `Reachable` is existential: the modeled call counts only when it lies on a witness path that contains the target.
+   - Universal claims (`Unreachable`, `GuardedReachability`, `NoUnauthorizedReach`, `CallOrder`) treat a modeled call as participating when it lies on any explored path.
 4. Record an `Assumption` with `source = model.source` and `affects_proof = true` for each participating model.
 5. At result assembly:
    - Any participating assumption turns `Proved` into `Unknown` and adds `environment_model` to the completeness reasons.
    - `Refuted` survives only when the counterexample path does not contain the modeled call; otherwise it becomes `Unknown`.
    - `Unknown` stays `Unknown`.
-6. Unmodeled unresolved calls keep the structural verdict. Models are opt-in declarations; treating every external call as missing-contract would make nearly every real claim `Unknown`.
+6. Models that match no call site, or that match a call site outside the claim's relevant paths, are reported in `ProofOutput.unused_models` and never change the verdict.
+7. Unmodeled unresolved calls keep the structural verdict. Models are opt-in declarations; treating every external call as missing-contract would make nearly every real claim `Unknown`.
 
-`AssumptionSource` does not change the rule in Phase 3A: `GraphFact` and `UserContract` models also yield `Unknown`, because the kernel cannot yet reason about their contents. Later phases may let trusted sources discharge a claim.
+`AssumptionSource` does not change the rule in Phase 3A: `GraphFact` and `UserContract` models also yield `Unknown`, because the kernel cannot yet reason about their contents. The model fields (`returns`, `may_throw`, `effects`, `allowed_order`) are stored for provenance only and do not affect flow semantics yet. Later phases may let trusted sources discharge a claim.
 
 ## 7. Test Plan
 
@@ -157,16 +158,17 @@ When checking a claim:
 
 - `inferred_model_downgrades_proved`: an `LlmInferredModel` on a path that would prove a claim → `Unknown` with the assumption listed and `environment_model` in completeness.
 - `graph_fact_model_is_still_unknown`: `GraphFact` source yields `Unknown` too in Phase 3A.
+- `irrelevant_model_keeps_proved`: modeled call on the arm that does not reach the target → verdict unchanged, model reported in `unused_models`.
 - `unmatched_model_is_reported_unused`: model for a callee absent from the call graph → `unused_models`, verdict unchanged.
 - `duplicate_models_rejected`: two models with the same `callee` → `Err`.
 - `empty_callee_rejected`: blank callee → `Err`.
-- `modeled_call_on_other_arm_preserves_counterexample`: structural counterexample that does not contain the modeled call stays `Refuted` (kernel-level test; branch chains in unit tests bypass `validate_chain`).
+- `counterexample_independent_of_model_stays_refuted`: canonical if/else chain; a modeled call on the opposite arm does not conceal the witness, so the claim stays `Refuted` (exercised through `ProofChecker`, so `validate_chain` runs).
 - `assumption_provenance_survives_serialization`: `llmInferredModel` round-trips.
 - `proof_output_decodes_without_new_fields`: outputs serialized before Phase 3A still decode via serde defaults.
 
 ### Integration Tests (`cargo test -p codegraph-mcp`)
 
-- `proof_models_are_untrusted_and_downgrade_to_unknown`: MCP model downgrades the verdict, caller-declared `source` is overwritten with `llmInferredModel`, and removing the model restores the structural verdict.
+- `proof_models_are_untrusted_and_downgrade_to_unknown`: a resolved target plus an unresolved external call on the same path; the MCP model downgrades the verdict, caller-declared `source` is overwritten with `llmInferredModel`, and removing the model restores `Proved`.
 - `proof_rejects_duplicate_models`: duplicate callees surface as a tool error.
 - `proof_schema_documents_environment_models`: `environment_models` is advertised in the tool schema with `callee` required.
 
@@ -182,7 +184,7 @@ When checking a claim:
 
 - **Over-reliance on LLM models**: The rule that inferred models never yield bare `proved` is a guardrail; document it prominently.
 - **Schema evolution**: Model fields start as opaque strings; plan for structured predicates in Phase 4.
-- **Completeness granularity**: "Relevant to verdict" is a judgment call; start conservative (any unresolved call reachable from entry and able to reach target/sensitive nodes).
+- **Completeness granularity**: "Relevant to verdict" uses witness paths for `Reachable` and any explored path for universal claims. This is deliberately conservative: a participating model can only widen `Unknown`, never license `Proved`.
 
 ## 10. Estimated Size
 
@@ -197,4 +199,4 @@ When checking a claim:
 
 ---
 
-**Status**: Done. Depends on Phase 3 gate.
+**Status**: Done (2026-12-13). Depends on Phase 3 gate. Review findings on relevance, unused-model diagnostics, and the counterexample fixture are addressed.

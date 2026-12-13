@@ -888,6 +888,51 @@ pub struct FlowStep {
     pub into_var: Option<String>,
 }
 
+/// Why exploration stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "graphql", derive(async_graphql::Enum))]
+#[cfg_attr(feature = "graphql", graphql(rename_items = "SCREAMING_SNAKE_CASE"))]
+pub enum PartialReason {
+    /// `max_states` or `max_steps` hit.
+    Budget,
+    /// `max_depth` hit.
+    DepthLimit,
+    /// `max_loop_iter` hit inside a function.
+    LoopCap,
+    /// `max_depth` hit in the backward caller chain.
+    CallerDepth,
+    /// `max_paths` hit.
+    PathCap,
+    /// An unresolved type made the slice partial.
+    UnresolvedType,
+    /// An exception handler match was indeterminate.
+    IndeterminateHandler,
+    /// Dynamic dispatch left implementers unknown.
+    UnresolvedDispatch,
+}
+
+/// Echo of limits and which caps were hit during exploration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "graphql", derive(async_graphql::SimpleObject))]
+pub struct FlowLimits {
+    pub max_states: usize,
+    pub max_steps: usize,
+    pub max_depth: usize,
+    pub max_loop_iter: usize,
+    pub max_paths: usize,
+    pub hit: Vec<PartialReason>,
+}
+
+/// Overall exploration completeness (limits used + caps hit).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "graphql", derive(async_graphql::SimpleObject))]
+pub struct FlowCompleteness {
+    pub limits: FlowLimits,
+    pub complete: bool,
+    pub reasons: Vec<PartialReason>,
+}
+
 /// Một full-flow path hoàn chỉnh từ hàm start đến hàm target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "graphql", derive(async_graphql::SimpleObject))]
@@ -897,6 +942,10 @@ pub struct FullFlowPath {
     pub steps: Vec<FlowStep>,
     /// Path kết thúc như thế nào.
     pub ended_with: PathEnding,
+    /// Caps used and hit while exploring this path. `None` for paths built by
+    /// callers that predate completeness tracking.
+    #[serde(default)]
+    pub completeness: Option<FlowCompleteness>,
 }
 
 // ==================== Search / class queries ====================

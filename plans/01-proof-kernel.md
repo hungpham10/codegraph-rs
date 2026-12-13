@@ -232,4 +232,6 @@ pub async fn check_proof(input: ProofInput) -> Result<ProofOutput> {
 
 ---
 
-**Status**: Partial — IR normalization (`normalize_flow_result`, `classify_marker`, branch/loop matching) is implemented in `engine.rs`. The claim-checking kernel, exploration loop, and public `check_proof` are not started.
+**Status**: Done (Phase 1 kernel and IR normalization landed in `crates/codegraph-proof`).
+
+**Amendment (2026-12-13)**: `validate_chain` and branch normalization now treat the extractor's canonical `IF_TRUE … IF_FALSE … BRANCH_END` shape as one if/else. `IF_FALSE` is the else separator rather than a nested branch, the then-arm joins at `BRANCH_END`, and the else separator enters the else body. Before this fix, canonical if/else chains were rejected as malformed and their else bodies were unreachable.

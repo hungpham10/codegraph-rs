@@ -166,18 +166,8 @@ async fn proof_models_are_untrusted_and_downgrade_to_unknown() {
             bytes: 0,
             lines: 1,
             symbols: vec![symbol(A, "entry"), symbol(B, "target")],
-            chains: HashMap::from([(
-                A,
-                vec![
-                    A,
-                    codegraph_core::MARKER_CALL_ENTER,
-                    0,
-                    codegraph_core::MARKER_CALL_EXIT,
-                    A,
-                    codegraph_core::MARKER_RETURN,
-                ],
-            )]),
-            calls: vec![call_record(A, "outside", 2)],
+            chains: HashMap::from([(A, vec![A, 0, B, codegraph_core::MARKER_RETURN])]),
+            calls: vec![call_record(A, "outside", 1), call_record(A, "target", 2)],
             fn_ptr_assigns: Vec::new(),
             file_deps: None,
         }],
@@ -188,8 +178,9 @@ async fn proof_models_are_untrusted_and_downgrade_to_unknown() {
     drop(idx);
     let api = GraphApi::new_with_index(Arc::new(SharedGraphIndex::open(Some(dsn)).await.unwrap()));
 
-    // The unresolved call is the only call site, so its id is 0.
-    let claim = json!({ "kind": "Reachable", "data": { "entry_id": A, "target_id": 0 } });
+    // A resolved target reachable from the entry, with an unresolved external call
+    // on the same path.
+    let claim = json!({ "kind": "Reachable", "data": { "entry_id": A, "target_id": B } });
 
     // Caller-declared provenance is ignored: MCP models are always LLM-inferred.
     let out = proof_with(
