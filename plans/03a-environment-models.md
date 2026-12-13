@@ -4,81 +4,105 @@
 
 Allow the calling LLM (or user) to provide abstract environment models for external/unresolved calls as **visible, provenance-bearing assumptions**. These models never silently turn an `unknown` graph fact into an unconditional `proved` result.
 
-**Deliverable**: Extended proof input/output that accepts and reports `EnvironmentModel` assumptions with explicit provenance (`GraphFact`, `UserContract`, `LlmInferredModel`). Any claim whose truth depends on an `LlmInferredModel` is reported with that assumption and cannot return a bare `proved`.
+**Deliverable**: Extended proof input/output that accepts and reports `EnvironmentModel` assumptions with explicit provenance (`GraphFact`, `UserContract`, `LlmInferredModel`). Any claim whose truth depends on an `LlmInferredModel` returns `Unknown` with the assumption listed; it cannot return a bare `Proved`. A structural counterexample that is provably independent of the modeled call may remain `Refuted`.
 
 ## 2. Prerequisites
 
 - Phase 3 gate passed (`codegraph_proof` tool works).
-- `Assumption` / `AssumptionSource` already defined in `crates/codegraph-proof/src/lib.rs`.
+- Proof IR records call sites and their resolution state (`ProofIR.call_sites`, `ir::is_unresolved`).
 
-## 3. Current State in the Repository
+## 3. Current State in the Repository (as of Phase 3 implementation)
 
 | Type | Location | Notes |
 |------|----------|-------|
-| `AssumptionSource` | `crates/codegraph-proof/src/lib.rs` | `GraphFact`, `UserContract`, `LlmInferredModel`, `StructuralApproximation`, `MissingSemantics` |
-| `Assumption` | `crates/codegraph-proof/src/lib.rs` | `source`, `description`, `affects_proof` |
-| `ProofInput` | `crates/codegraph-proof/src/lib.rs` | Has `prior_evidence`; can add `environment_models` |
-| `ProofOutput` | `crates/codegraph-proof/src/lib.rs` | Has `assumptions: Vec<Assumption>` |
+| `ProofInput` | `crates/codegraph-proof/src/lib.rs` | `claim`, optional `budget`, optional `file` |
+| `ProofOutput` | `crates/codegraph-proof/src/lib.rs` | `status`, `evidence`, `completeness`, `counterexample` |
+| `ProofIR.call_sites` | `crates/codegraph-proof/src/ir.rs` | `chain_pos`, `callee_id`, `callee_name`, `line` |
+| `FlowCall` | `crates/codegraph-core/src/semgraph.rs` | `to_id`, `to_name`, `resolved_via`, `effect`, `effect_desc` |
+| `ir::is_unresolved` | `crates/codegraph-proof/src/ir.rs` | `to_id.is_none() || to_id == Some(0)` |
+
+`Assumption`, `AssumptionSource`, `EnvironmentModel` do not yet exist — they are added in this phase.
 
 ## 4. Work Breakdown
 
-### 4.1 Define `EnvironmentModel`
+### 4.1 Define `AssumptionSource` and `Assumption`
+
+```rust
+// crates/codegraph-proof/src/lib.rs
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AssumptionSource {
+    GraphFact,          // Observed from the graph (e.g., reachability, call edge exists)
+    UserContract,       // Explicitly provided by a human/developer
+    LlmInferredModel,   // Inferred by an LLM — explicitly untrusted
+    StructuralApproximation, // Derived from structural over/under-approximation
+    MissingSemantics,   // Placeholder for semantics not yet implemented (arithmetic, memory, ...)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Assumption {
+    pub source: AssumptionSource,
+    pub description: String,
+    pub affects_proof: bool,
+}
+```
+
+### 4.2 Define `EnvironmentModel` (opaque in Phase 3A)
+
+Phase 3A does **not** interpret model predicates — it records them and reports assumptions. All fields are opaque strings to preserve provenance and enable future phases to parse them.
 
 ```rust
 // crates/codegraph-proof/src/lib.rs
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentModel {
-    pub callee: String,
-    pub returns: Option<Predicate>,      // e.g., "result > 0"
+    pub callee: String,                    // Function name to match
+    pub returns: Option<String>,           // Opaque predicate, e.g., "result > 0"
     pub may_throw: bool,
-    pub effects: Vec<EffectKind>,        // sql_query, http_call, etc.
-    pub allowed_order: Vec<String>,      // e.g., "must be called after init"
-    pub source: AssumptionSource,        // GraphFact | UserContract | LlmInferredModel
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Predicate {
-    Bool(String),        // e.g., "result > 0"
-    Eq { lhs: String, rhs: String },
-    // ... extendable
+    pub effects: Vec<String>,              // Opaque effect kinds, e.g., "sql_query"
+    pub allowed_order: Vec<String>,        // Opaque ordering constraints
+    pub source: AssumptionSource,          // Provided by the library caller; MCP forces LlmInferredModel
 }
 ```
 
-### 4.2 Extend Proof Input/Output
+No `Predicate` enum is introduced in this phase.
+
+### 4.3 Extend Proof Input/Output (backward-compatible)
 
 ```rust
-// ProofInput
+// ProofInput — add with serde(default)
 pub environment_models: Vec<EnvironmentModel>,
 
-// ProofOutput.assumptions already exists; ensure it includes:
-// - source: LlmInferredModel
-// - description: the model summary
-// - affects_proof: true
+// ProofOutput — add with serde(default)
+pub assumptions: Vec<Assumption>,
+pub unused_models: Vec<String>,  // callee names of models that did not match any call
 ```
 
-### 4.3 Kernel Rule
+### 4.4 Kernel Rule
 
-In `kernel/claims.rs`, when evaluating a path that depends on an unresolved call:
+In `kernel/claims.rs`, at the point where an unresolved call affects a claim's outcome:
 
 ```rust
-fn resolve_call_with_model(ir: &ProofIR, node: NodeId, env_models: &[EnvironmentModel]) -> CallResolution {
-    if let Some(model) = env_models.iter().find(|m| m.callee == ir.call_sites[...].callee_name) {
-        // Apply model: constrain return value, effects, throw behavior
-        // Record assumption
-        assumptions.push(Assumption {
-            source: model.source.clone(),
-            description: format!("Environment model for {}: {}", callee, model.summary()),
-            affects_proof: true,
-        });
-        return CallResolution::Assumed(model);
+fn apply_environment_models(ir: &ProofIR, claim: &Claim, models: &[EnvironmentModel], assumptions: &mut Vec<Assumption>) -> bool {
+    // Returns true if any modeled call is relevant to the claim's outcome
+    for site in &ir.call_sites {
+        if !ir::is_unresolved_call_site(ir, site) { continue; }
+        if let Some(model) = models.iter().find(|m| m.callee == site.callee_name) {
+            // Relevant unresolved call with a model → record assumption
+            assumptions.push(Assumption {
+                source: model.source.clone(),
+                description: format!("Environment model for {}", site.callee_name),
+                affects_proof: true,
+            });
+            return true;
+        }
     }
-    // No model → UnresolvedCall with reason
+    false
 }
 ```
 
-**Critical rule**: If `source == LlmInferredModel` and the claim would otherwise be `Proved`, downgrade to `Proved` with the assumption listed, or `Unknown` with the assumption as a reason. Never emit a bare `Proved` that depends on an inferred model.
+**Status rule**: If `apply_environment_models` returns `true` (a modeled call is on a path that determines the claim's verdict), the final status is `Unknown` and the assumption is included. If the kernel would return `Refuted` and the counterexample path is independent of any modeled call (no modeled call on that path), `Refuted` is preserved. A `Proved` verdict is never returned when a modeled call affects the claim.
 
-### 4.4 MCP Tool Schema Extension
+### 4.5 MCP Tool Schema Extension
 
 ```json
 "environment_models": {
@@ -97,68 +121,80 @@ fn resolve_call_with_model(ir: &ProofIR, node: NodeId, env_models: &[Environment
 }
 ```
 
-The `source` is set by the tool (always `LlmInferredModel` for LLM-provided models).
+The `source` field is **not** accepted from MCP input; the dispatch layer sets it to `LlmInferredModel`. The Rust library API may accept an explicit source for trusted programmatic contracts/facts.
+
+Duplicate callee entries in the array are rejected with an error.
 
 ## 5. Data Structures and API Changes
 
 | File | Change |
 |------|--------|
-| `crates/codegraph-proof/src/lib.rs` | Add `EnvironmentModel`, `Predicate`; extend `ProofInput` |
-| `crates/codegraph-proof/src/kernel/claims.rs` | Use models during call resolution; record assumptions |
-| `crates/codegraph-mcp/src/tools.rs` | Add `environment_models` to tool schema |
+| `crates/codegraph-proof/src/lib.rs` | Add `AssumptionSource`, `Assumption`, `EnvironmentModel`; extend `ProofInput`, `ProofOutput` |
+| `crates/codegraph-proof/src/ir.rs` | Add `is_unresolved_call_site(ir, &CallSite)` helper |
+| `crates/codegraph-proof/src/kernel/claims.rs` | Match models to unresolved call sites; record assumptions; apply conservative status rule |
+| `crates/codegraph-mcp/src/tools.rs` | Add `environment_models` to tool schema; force `LlmInferredModel` in dispatch |
 
 ## 6. Algorithm Detail
 
-When the explorer reaches a call node with `to_id == None` or `to_id == 0`:
-1. Look up a user-provided `EnvironmentModel` for that callee.
-2. If found:
-   - Constrain the path's return value / throw / effects per the model.
-   - Record an `Assumption` with `source = model.source` and `affects_proof = true`.
-3. If not found:
-   - Record `UnresolvedCall` in `CompletenessReport`.
-   - Result becomes `Unknown` with reason `MissingContract`.
+When checking a claim:
+1. Build the `ProofIR` and evaluate the graph claim as in Phase 1–3.
+2. Match each `EnvironmentModel.callee` against unresolved call sites (`to_id == None` or `to_id == 0`). A model with no matching site is reported in `ProofOutput.unused_models` and never changes the verdict.
+3. Decide whether a matched model participates in the verdict:
+   - `Reachable` is existential: the modeled call counts only when it lies on a witness path.
+   - Universal claims (`Unreachable`, `GuardedReachability`, `NoUnauthorizedReach`, `CallOrder`) treat any modeled unresolved call in the explored chain as participating.
+4. Record an `Assumption` with `source = model.source` and `affects_proof = true` for each participating model.
+5. At result assembly:
+   - Any participating assumption turns `Proved` into `Unknown` and adds `environment_model` to the completeness reasons.
+   - `Refuted` survives only when the counterexample path does not contain the modeled call; otherwise it becomes `Unknown`.
+   - `Unknown` stays `Unknown`.
+6. Unmodeled unresolved calls keep the structural verdict. Models are opt-in declarations; treating every external call as missing-contract would make nearly every real claim `Unknown`.
 
-At result assembly:
-- If any `Assumption` has `source == LlmInferredModel` and `affects_proof == true`:
-  - If status would be `Proved`: keep `Proved` but include the assumption in output (caller sees it).
-  - If status would be `Refuted`: keep `Refuted` (counterexample is independent of the model).
-  - Never suppress the assumption.
+`AssumptionSource` does not change the rule in Phase 3A: `GraphFact` and `UserContract` models also yield `Unknown`, because the kernel cannot yet reason about their contents. Later phases may let trusted sources discharge a claim.
 
 ## 7. Test Plan
 
-### Unit Tests
+### Unit Tests (`cargo test -p codegraph-proof`)
 
-- `test_inferred_model_downgrades_proved`: Provide an `LlmInferredModel` that makes a claim hold. Result is `Proved` but assumptions list the model.
-- `test_changing_model_changes_result`: Swap the model → status or assumptions change.
-- `test_no_model_means_unknown`: Unresolved call without model → `Unknown` with `MissingContract`.
-- `test_graph_fact_unaffected`: A `GraphFact` assumption does not downgrade `Proved`.
+- `inferred_model_downgrades_proved`: an `LlmInferredModel` on a path that would prove a claim → `Unknown` with the assumption listed and `environment_model` in completeness.
+- `graph_fact_model_is_still_unknown`: `GraphFact` source yields `Unknown` too in Phase 3A.
+- `unmatched_model_is_reported_unused`: model for a callee absent from the call graph → `unused_models`, verdict unchanged.
+- `duplicate_models_rejected`: two models with the same `callee` → `Err`.
+- `empty_callee_rejected`: blank callee → `Err`.
+- `modeled_call_on_other_arm_preserves_counterexample`: structural counterexample that does not contain the modeled call stays `Refuted` (kernel-level test; branch chains in unit tests bypass `validate_chain`).
+- `assumption_provenance_survives_serialization`: `llmInferredModel` round-trips.
+- `proof_output_decodes_without_new_fields`: outputs serialized before Phase 3A still decode via serde defaults.
 
-### Integration
+### Integration Tests (`cargo test -p codegraph-mcp`)
 
-- `cargo test -p codegraph-proof` — new tests pass.
-- `cargo test -p codegraph-mcp` — MCP tool accepts `environment_models`.
+- `proof_models_are_untrusted_and_downgrade_to_unknown`: MCP model downgrades the verdict, caller-declared `source` is overwritten with `llmInferredModel`, and removing the model restores the structural verdict.
+- `proof_rejects_duplicate_models`: duplicate callees surface as a tool error.
+- `proof_schema_documents_environment_models`: `environment_models` is advertised in the tool schema with `callee` required.
 
 ## 8. Exit Gate
 
-- An inferred model **cannot** produce an unconditional `proved` without the assumption appearing in the output.
+- An inferred model **cannot** produce `Proved`; result is `Unknown` with assumption in output.
 - Changing or removing an inferred model changes the result or its assumptions.
-- Provenance (`GraphFact` vs `UserContract` vs `LlmInferredModel`) survives serialization.
+- Provenance (`GraphFact` vs `UserContract` vs `LlmInferredModel`) survives serialization round-trip.
+- MCP dispatch never allows caller to set `source`; it is always `LlmInferredModel` for MCP-originated models.
+- Default feature build (no `solver-z3`) passes all new tests; no arithmetic claims are made.
 
 ## 9. Risks
 
 - **Over-reliance on LLM models**: The rule that inferred models never yield bare `proved` is a guardrail; document it prominently.
-- **Schema evolution**: `Predicate` starts simple (string); plan for structured predicates in Phase 4.
+- **Schema evolution**: Model fields start as opaque strings; plan for structured predicates in Phase 4.
+- **Completeness granularity**: "Relevant to verdict" is a judgment call; start conservative (any unresolved call reachable from entry and able to reach target/sensitive nodes).
 
 ## 10. Estimated Size
 
 | File | Est. Lines |
 |------|------------|
-| `lib.rs` | +80 |
-| `kernel/claims.rs` | +60 |
-| `tools.rs` | +30 |
-| Tests | +150 |
-| **Total** | **~320** |
+| `lib.rs` | +120 |
+| `ir.rs` | +15 |
+| `kernel/claims.rs` | +100 |
+| `tools.rs` | +50 |
+| Tests | +200 |
+| **Total** | **~485** |
 
 ---
 
-**Status**: Not started. Depends on Phase 3 gate.
+**Status**: Done. Depends on Phase 3 gate.

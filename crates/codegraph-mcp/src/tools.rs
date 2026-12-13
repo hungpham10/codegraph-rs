@@ -179,7 +179,22 @@ fn tool_defs() -> Vec<ToolDef> {
                     "max_depth": { "type": "integer" },
                     "max_loop_iter": { "type": "integer" }
                 }},
-                "file": { "type": "string", "description": "File label used in evidence paths" }
+                "file": { "type": "string", "description": "File label used in evidence paths" },
+                "environment_models": {
+                    "type": "array",
+                    "description": "Abstract models for unresolved/external calls. Models are untrusted assumptions: a claim that depends on one returns unknown with the assumption listed.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "callee": { "type": "string", "description": "Callee name to match against unresolved call sites" },
+                            "returns": { "type": "string", "description": "Opaque return predicate, e.g. result > 0 (not interpreted yet)" },
+                            "may_throw": { "type": "boolean", "default": false },
+                            "effects": { "type": "array", "items": { "type": "string" } },
+                            "allowed_order": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["callee"]
+                    }
+                }
             }, "required": ["claim"] }),
         ),
         tool(
@@ -717,7 +732,20 @@ pub async fn dispatch_with_api(
             )
         }
         "codegraph_proof" => {
-            let input: codegraph_proof::ProofInput = serde_json::from_value(args.clone())
+            let mut args = args.clone();
+            // Provenance is assigned by the tool: MCP models are always LLM-inferred,
+            // never caller-declared graph facts or user contracts.
+            if let Some(models) = args
+                .get_mut("environment_models")
+                .and_then(|v| v.as_array_mut())
+            {
+                for model in models {
+                    if let Some(obj) = model.as_object_mut() {
+                        obj.insert("source".into(), Value::String("llmInferredModel".into()));
+                    }
+                }
+            }
+            let input: codegraph_proof::ProofInput = serde_json::from_value(args)
                 .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
             let flow = api.flow(input.claim.entry_id()).await?;
             let output = codegraph_proof::ProofChecker::new()

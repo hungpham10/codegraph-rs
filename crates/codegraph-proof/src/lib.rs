@@ -144,6 +144,8 @@ pub struct ProofInput {
     pub budget: Option<ExplorationBudget>,
     /// File label used in evidence paths.
     pub file: Option<String>,
+    #[serde(default)]
+    pub environment_models: Vec<EnvironmentModel>,
 }
 
 impl ProofInput {
@@ -152,6 +154,7 @@ impl ProofInput {
             claim,
             budget: None,
             file: None,
+            environment_models: Vec::new(),
         }
     }
 
@@ -162,6 +165,11 @@ impl ProofInput {
 
     pub fn with_file(mut self, file: impl Into<String>) -> Self {
         self.file = Some(file.into());
+        self
+    }
+
+    pub fn with_environment_models(mut self, models: Vec<EnvironmentModel>) -> Self {
+        self.environment_models = models;
         self
     }
 }
@@ -211,6 +219,46 @@ pub struct Counterexample {
     pub path: Vec<PathStep>,
 }
 
+/// Provenance of an assumption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AssumptionSource {
+    /// Observed from the graph (e.g., reachability, call edge exists).
+    GraphFact,
+    /// Explicitly provided by a human/developer.
+    UserContract,
+    /// Inferred by an LLM — explicitly untrusted.
+    LlmInferredModel,
+    /// Derived from structural over/under-approximation.
+    StructuralApproximation,
+    /// Placeholder for semantics not yet implemented (arithmetic, memory, ...).
+    MissingSemantics,
+}
+
+/// An assumption recorded during proof checking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Assumption {
+    pub source: AssumptionSource,
+    pub description: String,
+    pub affects_proof: bool,
+}
+
+/// Environment model for an external/unresolved call.
+/// All fields are opaque strings in Phase 3A; future phases may parse them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentModel {
+    pub callee: String,
+    #[serde(default)]
+    pub returns: Option<String>,
+    #[serde(default)]
+    pub may_throw: bool,
+    #[serde(default)]
+    pub effects: Vec<String>,
+    #[serde(default)]
+    pub allowed_order: Vec<String>,
+    pub source: AssumptionSource,
+}
+
 /// Output of the checker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofOutput {
@@ -219,6 +267,10 @@ pub struct ProofOutput {
     pub evidence: Vec<Evidence>,
     pub completeness: CompletenessReport,
     pub counterexample: Option<Counterexample>,
+    #[serde(default)]
+    pub assumptions: Vec<Assumption>,
+    #[serde(default)]
+    pub unused_models: Vec<String>,
 }
 
 /// Entry point for the proof kernel.
@@ -240,13 +292,21 @@ impl ProofChecker {
             )));
         }
 
+        validate_environment_models(&input.environment_models)?;
+
         ir::validate_chain(&flow.chain).map_err(|e| Error::Invalid(e.to_string()))?;
 
         let ir = ir::normalize_flow_result(flow);
         let budget = input.budget.unwrap_or_default();
         let file = input.file.clone().unwrap_or_default();
 
-        let outcome = kernel::claims::check_claim(&ir, &input.claim, budget, &file);
+        let (outcome, assumptions) = kernel::claims::check_claim(
+            &ir,
+            &input.claim,
+            budget,
+            &file,
+            &input.environment_models,
+        );
 
         let status = match outcome.status {
             kernel::claims::ClaimStatus::Proved => ProofStatus::Proved,
@@ -258,6 +318,17 @@ impl ProofChecker {
             claim: input.claim.clone(),
             path,
         });
+
+        let unused_models = input
+            .environment_models
+            .iter()
+            .filter(|m| {
+                !ir.call_sites
+                    .iter()
+                    .any(|site| ir::is_unresolved_call_site(site) && site.callee_name == m.callee)
+            })
+            .map(|m| m.callee.clone())
+            .collect();
 
         Ok(ProofOutput {
             status,
@@ -271,8 +342,27 @@ impl ProofChecker {
                 states_examined: outcome.states_examined,
             },
             counterexample,
+            assumptions,
+            unused_models,
         })
     }
+}
+
+/// Reject duplicate callees so model lookup stays deterministic.
+fn validate_environment_models(models: &[EnvironmentModel]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for model in models {
+        if model.callee.trim().is_empty() {
+            return Err(Error::Invalid("environment model callee is empty".into()));
+        }
+        if !seen.insert(model.callee.as_str()) {
+            return Err(Error::Invalid(format!(
+                "duplicate environment model for {}",
+                model.callee
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -358,6 +448,13 @@ mod tests {
     }
 
     fn sample_flow() -> FlowResult {
+        flow_with_calls(
+            vec![100, 200, codegraph_core::MARKER_RETURN],
+            vec![(1, "target", Some(200))],
+        )
+    }
+
+    fn flow_with_calls(chain: Vec<u64>, calls: Vec<(usize, &str, Option<u64>)>) -> FlowResult {
         use codegraph_core::{EffectType, ResolutionKind, ScopeLevel, Symbol, SymbolKind};
         FlowResult {
             symbol: Symbol {
@@ -378,24 +475,161 @@ mod tests {
                 impl_trait: None,
                 sig_key: Some(String::new()),
             },
-            chain: vec![100, 200, codegraph_core::MARKER_RETURN],
+            chain,
             chain_desc: vec![],
-            calls: vec![codegraph_core::FlowCall {
-                position: 1,
-                to_name: "target".into(),
-                to_id: Some(200),
-                line: 2,
-                condition: None,
-                into_var: None,
-                effect: EffectType::None,
-                effect_desc: None,
-                args: vec![],
-                is_new_var: false,
-                resolved_via: ResolutionKind::Exact,
-                candidate_names: vec![],
-                candidate_ids: vec![],
-            }],
+            calls: calls
+                .into_iter()
+                .map(|(position, name, to_id)| codegraph_core::FlowCall {
+                    position,
+                    to_name: name.into(),
+                    to_id,
+                    line: position as u32 + 1,
+                    condition: None,
+                    into_var: None,
+                    effect: EffectType::None,
+                    effect_desc: None,
+                    args: vec![],
+                    is_new_var: false,
+                    resolved_via: ResolutionKind::Exact,
+                    candidate_names: vec![],
+                    candidate_ids: vec![],
+                })
+                .collect(),
             branch_labels: vec![],
         }
+    }
+
+    fn model(callee: &str, source: AssumptionSource) -> EnvironmentModel {
+        EnvironmentModel {
+            callee: callee.into(),
+            returns: None,
+            may_throw: false,
+            effects: vec![],
+            allowed_order: vec![],
+            source,
+        }
+    }
+
+    /// Entry with an unresolved external call before a resolved target call.
+    fn flow_with_external() -> FlowResult {
+        flow_with_calls(
+            vec![100, 0, 200, codegraph_core::MARKER_RETURN],
+            vec![(1, "external_fn", None), (2, "target", Some(200))],
+        )
+    }
+
+    #[test]
+    fn inferred_model_downgrades_proved() {
+        let flow = flow_with_external();
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![model(
+            "external_fn",
+            AssumptionSource::LlmInferredModel,
+        )]);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        assert_eq!(out.status, ProofStatus::Unknown);
+        assert_eq!(out.assumptions.len(), 1);
+        assert!(out.assumptions[0].affects_proof);
+        assert_eq!(
+            out.assumptions[0].source,
+            AssumptionSource::LlmInferredModel
+        );
+        assert!(out
+            .completeness
+            .reasons
+            .contains(&IncompletenessReason::EnvironmentModel));
+    }
+
+    #[test]
+    fn graph_fact_model_is_still_unknown() {
+        let flow = flow_with_external();
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![model("external_fn", AssumptionSource::GraphFact)]);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        assert_eq!(out.status, ProofStatus::Unknown);
+        assert_eq!(out.assumptions[0].source, AssumptionSource::GraphFact);
+    }
+
+    #[test]
+    fn unmatched_model_is_reported_unused() {
+        let flow = flow_with_external();
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![model("nowhere", AssumptionSource::LlmInferredModel)]);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        assert_eq!(out.status, ProofStatus::Proved);
+        assert!(out.assumptions.is_empty());
+        assert_eq!(out.unused_models, vec!["nowhere".to_string()]);
+    }
+
+    #[test]
+    fn duplicate_models_rejected() {
+        let flow = flow_with_external();
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![
+            model("external_fn", AssumptionSource::LlmInferredModel),
+            model("external_fn", AssumptionSource::UserContract),
+        ]);
+
+        assert!(ProofChecker::new().check_with_flow(&input, &flow).is_err());
+    }
+
+    #[test]
+    fn empty_callee_rejected() {
+        let flow = flow_with_external();
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_environment_models(vec![model("  ", AssumptionSource::LlmInferredModel)]);
+
+        assert!(ProofChecker::new().check_with_flow(&input, &flow).is_err());
+    }
+
+    #[test]
+    fn assumption_provenance_survives_serialization() {
+        let assumption = Assumption {
+            source: AssumptionSource::LlmInferredModel,
+            description: "environment model for external_fn".into(),
+            affects_proof: true,
+        };
+        let json = serde_json::to_value(&assumption).unwrap();
+        assert_eq!(json["source"], "llmInferredModel");
+        let back: Assumption = serde_json::from_value(json).unwrap();
+        assert_eq!(back.source, AssumptionSource::LlmInferredModel);
+    }
+
+    #[test]
+    fn proof_output_decodes_without_new_fields() {
+        let json = serde_json::json!({
+            "status": "proved",
+            "claim": { "kind": "Reachable", "data": { "entry_id": 100, "target_id": 200 } },
+            "evidence": [],
+            "completeness": {
+                "fully_explored": true,
+                "budget_exhausted": false,
+                "reasons": [],
+                "paths_examined": 1,
+                "states_examined": 1
+            },
+            "counterexample": null
+        });
+        let out: ProofOutput = serde_json::from_value(json).unwrap();
+        assert!(out.assumptions.is_empty());
+        assert!(out.unused_models.is_empty());
     }
 }

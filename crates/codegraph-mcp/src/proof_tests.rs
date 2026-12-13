@@ -79,6 +79,10 @@ async fn api_with_call() -> (GraphApi, tempfile::TempDir, Utf8PathBuf) {
 }
 
 async fn proof(api: &GraphApi, root: &Utf8Path, claim: Value) -> Value {
+    proof_with(api, root, json!({ "claim": claim })).await
+}
+
+async fn proof_with(api: &GraphApi, root: &Utf8Path, args: Value) -> Value {
     let text = dispatch_with_api(
         api,
         root,
@@ -86,7 +90,7 @@ async fn proof(api: &GraphApi, root: &Utf8Path, claim: Value) -> Value {
         OutputStyle::Minimal,
         false,
         "codegraph_proof",
-        json!({ "claim": claim }),
+        args,
     )
     .await
     .unwrap();
@@ -146,4 +150,101 @@ async fn proof_budget_cap_is_unknown() {
     let out: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(out["status"], "unknown");
     assert_eq!(out["completeness"]["fully_explored"], false);
+}
+
+#[tokio::test]
+async fn proof_models_are_untrusted_and_downgrade_to_unknown() {
+    // A reaches B, with an unresolved external call on the same path.
+    let dir = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(dir.path()).unwrap().to_path_buf();
+    let dsn = format!("sqlite://{}", root.join("index.db"));
+    let mut idx = GraphIndex::open(&dsn).await.unwrap();
+    idx.ingest(
+        &[ParseResult {
+            path: "a.rs".into(),
+            language: "rust".into(),
+            bytes: 0,
+            lines: 1,
+            symbols: vec![symbol(A, "entry"), symbol(B, "target")],
+            chains: HashMap::from([(
+                A,
+                vec![
+                    A,
+                    codegraph_core::MARKER_CALL_ENTER,
+                    0,
+                    codegraph_core::MARKER_CALL_EXIT,
+                    A,
+                    codegraph_core::MARKER_RETURN,
+                ],
+            )]),
+            calls: vec![call_record(A, "outside", 2)],
+            fn_ptr_assigns: Vec::new(),
+            file_deps: None,
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    drop(idx);
+    let api = GraphApi::new_with_index(Arc::new(SharedGraphIndex::open(Some(dsn)).await.unwrap()));
+
+    // The unresolved call is the only call site, so its id is 0.
+    let claim = json!({ "kind": "Reachable", "data": { "entry_id": A, "target_id": 0 } });
+
+    // Caller-declared provenance is ignored: MCP models are always LLM-inferred.
+    let out = proof_with(
+        &api,
+        &root,
+        json!({
+            "claim": claim,
+            "environment_models": [
+                { "callee": "outside", "returns": "result > 0", "source": "userContract" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(out["status"], "unknown");
+    assert_eq!(out["assumptions"][0]["source"], "llmInferredModel");
+    assert_eq!(out["assumptions"][0]["affects_proof"], true);
+
+    // Removing the model restores the structural verdict.
+    let out = proof(&api, &root, claim).await;
+    assert_eq!(out["status"], "proved");
+    assert!(out["unused_models"].as_array().is_none_or(Vec::is_empty));
+}
+
+#[tokio::test]
+async fn proof_rejects_duplicate_models() {
+    let (api, _dir, root) = api_with_call().await;
+    let err = dispatch_with_api(
+        &api,
+        &root,
+        DetailLevel::Minimal,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_proof",
+        json!({
+            "claim": { "kind": "Reachable", "data": { "entry_id": A, "target_id": B } },
+            "environment_models": [
+                { "callee": "outside" },
+                { "callee": "outside" }
+            ]
+        }),
+    )
+    .await;
+
+    let err = err.unwrap_err();
+    assert!(err.to_string().contains("duplicate environment model"));
+}
+
+#[test]
+fn proof_schema_documents_environment_models() {
+    let tools = crate::tools::rmcp_tools();
+    let proof = tools
+        .iter()
+        .find(|t| t.name == "codegraph_proof")
+        .expect("codegraph_proof tool");
+    let models = &proof.input_schema["properties"]["environment_models"];
+    assert_eq!(models["type"], "array");
+    assert_eq!(models["items"]["required"][0], "callee");
 }

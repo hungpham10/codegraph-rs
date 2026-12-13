@@ -43,6 +43,8 @@ pub enum IncompletenessReason {
     DepthCap,
     /// Hit the loop iteration cap.
     LoopCap,
+    /// A modeled unresolved call participates in the verdict, so the result stays unknown.
+    EnvironmentModel,
 }
 
 impl IncompletenessReason {
@@ -52,6 +54,7 @@ impl IncompletenessReason {
             Self::StepCap => "step budget exhausted",
             Self::DepthCap => "depth limit reached",
             Self::LoopCap => "loop iteration cap reached",
+            Self::EnvironmentModel => "verdict depends on an environment model assumption",
         }
     }
 }
@@ -487,6 +490,11 @@ pub fn unresolved_reason(call: &FlowCall) -> &'static str {
         ResolutionKind::UnresolvedDynamic => "dynamic_dispatch",
         _ => "external_symbol",
     }
+}
+
+/// True when the call site refers to an unresolved call.
+pub fn is_unresolved_call_site(site: &CallSite) -> bool {
+    site.callee_id == 0
 }
 
 #[cfg(test)]

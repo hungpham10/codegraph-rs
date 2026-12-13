@@ -227,8 +227,14 @@ fn marker_name(kind: CFGNodeKind) -> &'static str {
     }
 }
 
-/// Check `claim` against `ir`.
-pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file: &str) -> Outcome {
+/// Check `claim` against `ir` with optional environment models for unresolved calls.
+pub fn check_claim(
+    ir: &ProofIR,
+    claim: &Claim,
+    budget: ExplorationBudget,
+    file: &str,
+    env_models: &[crate::EnvironmentModel],
+) -> (Outcome, Vec<crate::Assumption>) {
     let e = enumerate(ir, budget);
     let paths = e.paths.len();
     let states = e.states;
@@ -281,14 +287,22 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
         } => {
             let target = match symbol_node(ir, *target_id) {
                 Some(t) => t,
-                None => return Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                None => {
+                    return (
+                        Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                        Vec::new(),
+                    )
+                }
             };
             let guards: Vec<usize> = guard_ids
                 .iter()
                 .filter_map(|g| symbol_node(ir, *g))
                 .collect();
             if guards.len() != guard_ids.len() {
-                return Outcome::unknown(IncompletenessReason::StateCap, paths, states);
+                return (
+                    Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                    Vec::new(),
+                );
             }
 
             let reaching: Vec<&Path> = e
@@ -298,7 +312,7 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                 .collect();
 
             if reaching.is_empty() {
-                return if e.reasons.is_empty() {
+                let vacuous = if e.reasons.is_empty() {
                     Outcome::proved(
                         vec![Evidence {
                             kind: EvidenceKind::UniversalWitness,
@@ -314,13 +328,17 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                 } else {
                     Outcome::undecided(e.reasons, paths, states)
                 };
+                return (vacuous, Vec::new());
             }
 
             if let Some(bypass) = reaching
                 .iter()
                 .find(|p| !p.nodes.iter().any(|n| guards.contains(n)))
             {
-                return Outcome::refuted(steps_for(ir, bypass, file), paths, states);
+                return (
+                    Outcome::refuted(steps_for(ir, bypass, file), paths, states),
+                    Vec::new(),
+                );
             }
 
             if e.reasons.is_empty() {
@@ -356,7 +374,10 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                 .collect();
             if sensitive.len() != sensitive_ids.len() || guards.len() != authorized_guard_ids.len()
             {
-                return Outcome::unknown(IncompletenessReason::StateCap, paths, states);
+                return (
+                    Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                    Vec::new(),
+                );
             }
 
             // A sensitive call must be preceded by an authorized guard on the same path.
@@ -365,7 +386,10 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                     sensitive.contains(n) && !p.nodes[..i].iter().any(|g| guards.contains(g))
                 })
             }) {
-                return Outcome::refuted(steps_for(ir, bypass, file), paths, states);
+                return (
+                    Outcome::refuted(steps_for(ir, bypass, file), paths, states),
+                    Vec::new(),
+                );
             }
 
             if e.reasons.is_empty() {
@@ -391,7 +415,12 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
         } => {
             let target = match symbol_node(ir, *target_id) {
                 Some(t) => t,
-                None => return Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                None => {
+                    return (
+                        Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                        Vec::new(),
+                    )
+                }
             };
             let required: Vec<usize> = required_order
                 .iter()
@@ -403,7 +432,10 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                 })
                 .collect();
             if required.len() != required_order.len() {
-                return Outcome::unknown(IncompletenessReason::StateCap, paths, states);
+                return (
+                    Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                    Vec::new(),
+                );
             }
 
             let reaching: Vec<&Path> = e
@@ -413,7 +445,7 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                 .collect();
 
             if reaching.is_empty() {
-                return if e.reasons.is_empty() {
+                let vacuous = if e.reasons.is_empty() {
                     Outcome::proved(
                         vec![Evidence {
                             kind: EvidenceKind::UniversalWitness,
@@ -429,6 +461,7 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                 } else {
                     Outcome::undecided(e.reasons, paths, states)
                 };
+                return (vacuous, Vec::new());
             }
 
             for p in &reaching {
@@ -439,7 +472,10 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
                     .map(|&n| ir.nodes[n].chain_pos)
                     .collect();
                 if !is_ordered_subsequence(&required, &calls) {
-                    return Outcome::refuted(steps_for(ir, p, file), paths, states);
+                    return (
+                        Outcome::refuted(steps_for(ir, p, file), paths, states),
+                        Vec::new(),
+                    );
                 }
             }
 
@@ -463,7 +499,83 @@ pub fn check_claim(ir: &ProofIR, claim: &Claim, budget: ExplorationBudget, file:
         }
     };
 
-    outcome
+    // Environment models record provenance-bearing assumptions. Phase 3A does not
+    // interpret them, so a modeled unresolved call that participates in the verdict
+    // keeps the result `Unknown` instead of turning it into `Proved`.
+    // An unmodeled unresolved call keeps the structural verdict: models are opt-in
+    // declarations, and every real function calls external code.
+    let mut assumptions = Vec::new();
+    let mut affected: Vec<&str> = Vec::new();
+    let mut matched: Vec<&crate::EnvironmentModel> = Vec::new();
+    for model in env_models {
+        if ir.call_sites.iter().any(|site| {
+            crate::ir::is_unresolved_call_site(site) && site.callee_name == model.callee
+        }) {
+            matched.push(model);
+        }
+    }
+
+    if !matched.is_empty() {
+        for model in &matched {
+            let affects = match claim {
+                // Existential witness: only a call on a witness path can change the witness.
+                Claim::Reachable { .. } => e.paths.iter().any(|p| {
+                    p.nodes.iter().any(|&n| {
+                        ir.call_sites.iter().any(|site| {
+                            site.chain_pos == ir.nodes[n].chain_pos
+                                && site.callee_name == model.callee
+                        })
+                    })
+                }),
+                // Universal claims: an unresolved modeled call anywhere in the explored
+                // chain can hide or add behavior, so it always affects the verdict.
+                _ => true,
+            };
+            if affects {
+                affected.push(model.callee.as_str());
+                assumptions.push(crate::Assumption {
+                    source: model.source.clone(),
+                    description: format!("environment model for {}", model.callee),
+                    affects_proof: true,
+                });
+            }
+        }
+    }
+
+    // Conservative status rule: a modeled call never yields `Proved`. A structural
+    // counterexample survives only when its path does not contain the modeled call.
+    let final_status = if assumptions.iter().any(|a| a.affects_proof) {
+        match outcome.status {
+            ClaimStatus::Refuted => {
+                let polluted = outcome.counterexample.as_ref().is_some_and(|path| {
+                    path.iter()
+                        .any(|step| affected.contains(&step.symbol_name.as_str()))
+                });
+                if polluted {
+                    ClaimStatus::Unknown
+                } else {
+                    ClaimStatus::Refuted
+                }
+            }
+            ClaimStatus::Proved => ClaimStatus::Unknown,
+            ClaimStatus::Unknown => ClaimStatus::Unknown,
+        }
+    } else {
+        outcome.status
+    };
+
+    let mut out = Outcome {
+        status: final_status,
+        ..outcome
+    };
+    if out.status == ClaimStatus::Unknown && !assumptions.is_empty() {
+        out.incompleteness
+            .push(IncompletenessReason::EnvironmentModel);
+        out.incompleteness.sort_by_key(|r| *r as u8);
+        out.incompleteness.dedup();
+    }
+
+    (out, assumptions)
 }
 
 fn is_ordered_subsequence(needle: &[usize], haystack: &[usize]) -> bool {
@@ -572,7 +684,7 @@ mod tests {
     fn reachable_is_proved() {
         let f = flow(vec![100, 200, MARKER_RETURN], vec![call(1, "t", Some(200))]);
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::Reachable {
                 entry_id: 100,
@@ -580,6 +692,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Proved);
         assert!(out.counterexample.is_none());
@@ -589,7 +702,7 @@ mod tests {
     fn missing_target_is_unknown() {
         let f = flow(vec![100, MARKER_RETURN], vec![]);
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::Reachable {
                 entry_id: 100,
@@ -597,6 +710,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Unknown);
     }
@@ -605,7 +719,7 @@ mod tests {
     fn unreachable_is_refuted_when_path_exists() {
         let f = flow(vec![100, 200, MARKER_RETURN], vec![call(1, "t", Some(200))]);
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::Unreachable {
                 entry_id: 100,
@@ -613,6 +727,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Refuted);
         assert!(out.counterexample.is_some());
@@ -622,7 +737,7 @@ mod tests {
     fn guarded_reachability_proved_when_all_paths_hit_guard() {
         let f = guarded_flow(false);
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::GuardedReachability {
                 entry_id: 100,
@@ -631,6 +746,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Proved);
     }
@@ -639,7 +755,7 @@ mod tests {
     fn guarded_reachability_refuted_on_bypass() {
         let f = guarded_flow(true);
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::GuardedReachability {
                 entry_id: 100,
@@ -648,6 +764,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Refuted);
         let path = out.counterexample.expect("counterexample path");
@@ -662,7 +779,7 @@ mod tests {
             vec![call(1, "secret", Some(200)), call(2, "auth", Some(300))],
         );
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::NoUnauthorizedReach {
                 entry_id: 100,
@@ -671,6 +788,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Refuted);
     }
@@ -682,7 +800,7 @@ mod tests {
             vec![call(1, "auth", Some(300)), call(2, "secret", Some(200))],
         );
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::NoUnauthorizedReach {
                 entry_id: 100,
@@ -691,6 +809,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Proved);
     }
@@ -702,7 +821,7 @@ mod tests {
             vec![call(1, "second", Some(200)), call(2, "first", Some(300))],
         );
         let ir = ir_of(&f);
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::CallOrder {
                 entry_id: 100,
@@ -711,6 +830,7 @@ mod tests {
             },
             budget(),
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Refuted);
     }
@@ -727,7 +847,7 @@ mod tests {
             max_loop_iter: 1,
             ..ExplorationBudget::default()
         };
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::Reachable {
                 entry_id: 100,
@@ -735,13 +855,14 @@ mod tests {
             },
             tight,
             "e.rs",
+            &[],
         );
         // A witness is conclusive even under a cap.
         assert_eq!(out.status, ClaimStatus::Proved);
 
         // A cap hit leaves other iterations unexplored, so a universal claim
         // cannot be discharged: it must report the reason instead.
-        let out = check_claim(
+        let (out, _assumptions) = check_claim(
             &ir,
             &Claim::GuardedReachability {
                 entry_id: 100,
@@ -750,9 +871,49 @@ mod tests {
             },
             tight,
             "e.rs",
+            &[],
         );
         assert_eq!(out.status, ClaimStatus::Unknown);
         assert!(out.incompleteness.contains(&IncompletenessReason::LoopCap));
+    }
+
+    #[test]
+    fn modeled_call_on_other_arm_preserves_counterexample() {
+        // True arm reaches the target; the false arm calls the modeled external fn.
+        // The counterexample for `Unreachable` is the arm that reaches the target.
+        let f = flow(
+            vec![
+                100,
+                MARKER_IF_TRUE,
+                200,
+                codegraph_core::MARKER_IF_FALSE,
+                0,
+                MARKER_BRANCH_END,
+                MARKER_RETURN,
+            ],
+            vec![call(2, "target", Some(200)), call(4, "external_fn", None)],
+        );
+        let ir = ir_of(&f);
+        let (out, assumptions) = check_claim(
+            &ir,
+            &Claim::Unreachable {
+                entry_id: 100,
+                target_id: 200,
+            },
+            budget(),
+            "e.rs",
+            &[crate::EnvironmentModel {
+                callee: "external_fn".into(),
+                returns: None,
+                may_throw: false,
+                effects: vec![],
+                allowed_order: vec![],
+                source: crate::AssumptionSource::LlmInferredModel,
+            }],
+        );
+        assert_eq!(out.status, ClaimStatus::Refuted);
+        assert_eq!(assumptions.len(), 1);
+        assert!(assumptions[0].affects_proof);
     }
 
     #[test]
