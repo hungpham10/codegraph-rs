@@ -238,4 +238,32 @@ fn proof_schema_documents_environment_models() {
     let models = &proof.input_schema["properties"]["environment_models"];
     assert_eq!(models["type"], "array");
     assert_eq!(models["items"]["required"][0], "callee");
+    assert!(proof.input_schema["properties"]["spec"].is_object());
+}
+
+#[tokio::test]
+async fn proof_spec_only_reports_unknown_and_forces_provenance() {
+    let (api, _dir, root) = api_with_call().await;
+    let out = proof_with(
+        &api,
+        &root,
+        json!({
+            "claim": { "kind": "Spec", "data": { "entry_id": A } },
+            "spec": {
+                "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+                "pre": [{ "kind": "ge", "args": [
+                    { "kind": "var", "args": "x" },
+                    { "kind": "int", "args": 0 }
+                ] }],
+                "asserts": [{ "at": 4, "expr": { "kind": "bool", "args": true } }],
+                "post": [{ "kind": "bool", "args": true }]
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(out["status"], "unknown");
+    assert_eq!(out["spec"]["status"], "unknown");
+    // The tool overrides spec provenance: a model-authored spec is never a user contract.
+    assert_eq!(out["spec"]["assumptions"][0]["source"], "llmInferredModel");
 }

@@ -1,0 +1,161 @@
+//! Verification conditions and the spec-proof report.
+//!
+//! VCs are solver-agnostic: no Z3 (or other backend) types leak into this
+//! module. Phases 4–5 only build obligations and report obligations that are
+//! unsupported; deciding them arrives with the Phase 6 solver.
+
+use crate::ir::{IncompletenessReason, ProofIR};
+use crate::spec::{Expr, UnsupportedExpr};
+use crate::{Assumption, AssumptionSource, CompletenessReport, ProofStatus};
+use serde::{Deserialize, Serialize};
+
+/// Obligation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VcKind {
+    /// Caller-facing precondition obligation.
+    PreCondition,
+    /// Function-exit postcondition obligation.
+    PostCondition,
+    /// A located assertion.
+    Assertion,
+    /// Callee precondition at a call site.
+    CallPre,
+    /// Branch taken/not-taken obligation (Phase 5).
+    BranchTrue,
+    BranchFalse,
+    BranchJoin,
+    /// Switch case selection (Phase 5).
+    SwitchCase,
+    /// Loop invariant at loop entry (Phase 5).
+    LoopInvariantEntry,
+    /// Loop invariant preserved across one iteration (Phase 5).
+    LoopInvariantPreserved,
+    /// Loop invariant usable after exit (Phase 5).
+    LoopExit,
+    /// Declared decreases expression (Phase 5).
+    LoopDecreases,
+    /// Exception handler obligation (Phase 5).
+    ThrowHandler,
+    /// Uncaught exception obligation (Phase 5).
+    Uncaught,
+    /// Finally entry/exit obligations (Phase 5).
+    FinallyEnter,
+    FinallyExit,
+}
+
+impl VcKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreCondition => "pre_condition",
+            Self::PostCondition => "post_condition",
+            Self::Assertion => "assertion",
+            Self::CallPre => "call_pre",
+            Self::BranchTrue => "branch_true",
+            Self::BranchFalse => "branch_false",
+            Self::BranchJoin => "branch_join",
+            Self::SwitchCase => "switch_case",
+            Self::LoopInvariantEntry => "loop_invariant_entry",
+            Self::LoopInvariantPreserved => "loop_invariant_preserved",
+            Self::LoopExit => "loop_exit",
+            Self::LoopDecreases => "loop_decreases",
+            Self::ThrowHandler => "throw_handler",
+            Self::Uncaught => "uncaught",
+            Self::FinallyEnter => "finally_enter",
+            Self::FinallyExit => "finally_exit",
+        }
+    }
+}
+
+/// Reference to the chain position that produced an obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcNodeRef {
+    pub chain_pos: usize,
+    pub line: u32,
+}
+
+impl VcNodeRef {
+    pub fn at(ir: &ProofIR, node: usize) -> Self {
+        Self {
+            chain_pos: ir.nodes[node].chain_pos,
+            line: ir.nodes[node].line,
+        }
+    }
+
+    pub fn at_pos(chain_pos: usize) -> Self {
+        Self { chain_pos, line: 0 }
+    }
+}
+
+/// One verification condition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerificationCondition {
+    pub kind: VcKind,
+    /// Formula that must hold.
+    pub goal: Expr,
+    /// Facts assumed for this obligation (path condition and contracts).
+    pub assumptions: Vec<Expr>,
+    pub at: VcNodeRef,
+    pub source: AssumptionSource,
+}
+
+/// An unsupported constructs occurrence with its location and reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsupportedFeature {
+    pub reason: IncompletenessReason,
+    pub description: String,
+    pub at: VcNodeRef,
+}
+
+impl UnsupportedFeature {
+    pub fn from_expr(feature: UnsupportedExpr, at: VcNodeRef) -> Self {
+        Self {
+            reason: feature.reason,
+            description: feature.description,
+            at,
+        }
+    }
+}
+
+/// Outcome of one obligation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VcOutcome {
+    pub kind: VcKind,
+    pub status: ProofStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<IncompletenessReason>,
+    pub at: VcNodeRef,
+}
+
+impl VcOutcome {
+    pub fn unsupported(kind: VcKind, at: VcNodeRef, reason: IncompletenessReason) -> Self {
+        Self {
+            kind,
+            status: ProofStatus::Unknown,
+            reason: Some(reason),
+            at,
+        }
+    }
+
+    pub fn pending_solver(kind: VcKind, at: VcNodeRef) -> Self {
+        Self {
+            kind,
+            status: ProofStatus::Unknown,
+            reason: Some(IncompletenessReason::SolverUnavailable),
+            at,
+        }
+    }
+}
+
+/// Spec-level proof result. In Phases 4–5 every status stays `Unknown`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecProof {
+    pub status: ProofStatus,
+    pub vcs: Vec<VerificationCondition>,
+    pub outcomes: Vec<VcOutcome>,
+    #[serde(default)]
+    pub unsupported: Vec<UnsupportedFeature>,
+    #[serde(default)]
+    pub assumptions: Vec<Assumption>,
+    pub completeness: CompletenessReport,
+}

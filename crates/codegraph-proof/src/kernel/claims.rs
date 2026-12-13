@@ -6,6 +6,7 @@
 
 use crate::ir::{CFGNodeKind, ExplorationBudget, IncompletenessReason, ProofIR};
 use crate::{Claim, Evidence, EvidenceKind, PathStep, ProofStepKind};
+use codegraph_core::Marker;
 
 /// Verdict of one claim check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +145,8 @@ fn walk(
     path.push(node);
 
     let outgoing = ir.outgoing(node);
-    let terminal = outgoing.is_empty() || ir.nodes[node].kind == CFGNodeKind::Return;
+    let terminal =
+        outgoing.is_empty() || ir.nodes[node].kind == CFGNodeKind::Marker(Marker::Return);
 
     if terminal {
         out.paths.push(Path {
@@ -190,40 +192,30 @@ fn steps_for(ir: &ProofIR, path: &Path, file: &str) -> Vec<PathStep> {
 
 fn step_kind(kind: CFGNodeKind) -> ProofStepKind {
     match kind {
-        CFGNodeKind::Call => ProofStepKind::Call,
-        CFGNodeKind::Return => ProofStepKind::Return,
-        CFGNodeKind::BranchIfTrue | CFGNodeKind::BranchIfFalse | CFGNodeKind::BranchEnd => {
-            ProofStepKind::Branch
-        }
-        CFGNodeKind::LoopHeader | CFGNodeKind::LoopBack => ProofStepKind::Loop,
-        CFGNodeKind::Throw => ProofStepKind::Throw,
-        CFGNodeKind::CatchStart => ProofStepKind::Catch,
-        CFGNodeKind::FinallyStart => ProofStepKind::FinallyEnter,
-        CFGNodeKind::FinallyEnd => ProofStepKind::FinallyExit,
         CFGNodeKind::Entry => ProofStepKind::Enter,
-        _ => ProofStepKind::Statement,
+        CFGNodeKind::CallSite => ProofStepKind::Call,
+        CFGNodeKind::Statement => ProofStepKind::Statement,
+        CFGNodeKind::Marker(marker) => match marker {
+            Marker::Return => ProofStepKind::Return,
+            Marker::IfTrue | Marker::IfFalse | Marker::BranchEnd => ProofStepKind::Branch,
+            Marker::Loop | Marker::LoopBack | Marker::Break | Marker::Continue => {
+                ProofStepKind::Loop
+            }
+            Marker::Throw => ProofStepKind::Throw,
+            Marker::CatchStart => ProofStepKind::Catch,
+            Marker::FinallyStart => ProofStepKind::FinallyEnter,
+            Marker::FinallyEnd => ProofStepKind::FinallyExit,
+            _ => ProofStepKind::Statement,
+        },
     }
 }
 
 fn marker_name(kind: CFGNodeKind) -> &'static str {
     match kind {
         CFGNodeKind::Entry => "ENTRY",
-        CFGNodeKind::Call => "CALL",
-        CFGNodeKind::Return => "RETURN",
-        CFGNodeKind::BranchIfTrue => "IF_TRUE",
-        CFGNodeKind::BranchIfFalse => "IF_FALSE",
-        CFGNodeKind::BranchEnd => "BRANCH_END",
-        CFGNodeKind::LoopHeader => "LOOP",
-        CFGNodeKind::LoopBack => "LOOP_BACK",
-        CFGNodeKind::SwitchCase => "SWITCH_CASE",
-        CFGNodeKind::SwitchEnd => "SWITCH_END",
-        CFGNodeKind::Throw => "THROW",
-        CFGNodeKind::TryStart => "TRY_START",
-        CFGNodeKind::TryEnd => "TRY_END",
-        CFGNodeKind::CatchStart => "CATCH_START",
-        CFGNodeKind::FinallyStart => "FINALLY_START",
-        CFGNodeKind::FinallyEnd => "FINALLY_END",
+        CFGNodeKind::CallSite => "CALL",
         CFGNodeKind::Statement => "STMT",
+        CFGNodeKind::Marker(marker) => marker.as_str(),
     }
 }
 
@@ -241,7 +233,7 @@ pub fn check_claim(
 
     let outcome = match claim {
         Claim::Reachable { target_id, .. } => match symbol_node(ir, *target_id) {
-            None => Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+            None => Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
             Some(target) => {
                 let hit = e.paths.iter().find(|p| p.nodes.contains(&target));
                 match hit {
@@ -262,7 +254,7 @@ pub fn check_claim(
             }
         },
         Claim::Unreachable { target_id, .. } => match symbol_node(ir, *target_id) {
-            None => Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+            None => Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
             Some(target) => {
                 let hit = e.paths.iter().find(|p| p.nodes.contains(&target));
                 match hit {
@@ -289,7 +281,7 @@ pub fn check_claim(
                 Some(t) => t,
                 None => {
                     return (
-                        Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                        Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
                         crate::ModelReport::default(),
                     )
                 }
@@ -300,7 +292,7 @@ pub fn check_claim(
                 .collect();
             if guards.len() != guard_ids.len() {
                 return (
-                    Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                    Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
                     crate::ModelReport::default(),
                 );
             }
@@ -375,7 +367,7 @@ pub fn check_claim(
             if sensitive.len() != sensitive_ids.len() || guards.len() != authorized_guard_ids.len()
             {
                 return (
-                    Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                    Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
                     crate::ModelReport::default(),
                 );
             }
@@ -417,7 +409,7 @@ pub fn check_claim(
                 Some(t) => t,
                 None => {
                     return (
-                        Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                        Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
                         crate::ModelReport::default(),
                     )
                 }
@@ -433,7 +425,7 @@ pub fn check_claim(
                 .collect();
             if required.len() != required_order.len() {
                 return (
-                    Outcome::unknown(IncompletenessReason::StateCap, paths, states),
+                    Outcome::unknown(IncompletenessReason::MissingSymbol, paths, states),
                     crate::ModelReport::default(),
                 );
             }
@@ -468,7 +460,7 @@ pub fn check_claim(
                 let calls: Vec<usize> = p
                     .nodes
                     .iter()
-                    .filter(|&&n| ir.nodes[n].kind == CFGNodeKind::Call)
+                    .filter(|&&n| ir.nodes[n].kind == CFGNodeKind::CallSite)
                     .map(|&n| ir.nodes[n].chain_pos)
                     .collect();
                 if !is_ordered_subsequence(&required, &calls) {
@@ -496,6 +488,11 @@ pub fn check_claim(
             } else {
                 Outcome::undecided(e.reasons, paths, states)
             }
+        }
+        // Spec-only checks never reach the graph claim kernel; kept for
+        // exhaustiveness if `check_claim` is called directly.
+        Claim::Spec { .. } => {
+            Outcome::unknown(IncompletenessReason::SolverUnavailable, paths, states)
         }
     };
 

@@ -170,8 +170,13 @@ fn tool_defs() -> Vec<ToolDef> {
                         { "type": "object", "properties": { "kind": { "const": "NoUnauthorizedReach" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "sensitive_ids": { "type": "array", "items": { "type": "integer" } }, "authorized_guard_ids": { "type": "array", "items": { "type": "integer" } } }, "required": ["entry_id", "sensitive_ids", "authorized_guard_ids"] } }, "required": ["kind", "data"] },
                         { "type": "object", "properties": { "kind": { "const": "Reachable" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" } }, "required": ["entry_id", "target_id"] } }, "required": ["kind", "data"] },
                         { "type": "object", "properties": { "kind": { "const": "Unreachable" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" } }, "required": ["entry_id", "target_id"] } }, "required": ["kind", "data"] },
-                        { "type": "object", "properties": { "kind": { "const": "CallOrder" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" }, "required_order": { "type": "array", "items": { "type": "integer" } } }, "required": ["entry_id", "target_id", "required_order"] } }, "required": ["kind", "data"] }
+                        { "type": "object", "properties": { "kind": { "const": "CallOrder" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" }, "target_id": { "type": "integer" }, "required_order": { "type": "array", "items": { "type": "integer" } } }, "required": ["entry_id", "target_id", "required_order"] } }, "required": ["kind", "data"] },
+                        { "type": "object", "properties": { "kind": { "const": "Spec" }, "data": { "type": "object", "properties": { "entry_id": { "type": "integer" } }, "required": ["entry_id"] } }, "required": ["kind", "data"] }
                     ]
+                },
+                "spec": {
+                    "type": "object",
+                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}], loop_conditions:[{at,expr}], loops:[...], calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}}. Expressions use {kind,args}. Spec results are reported separately from the graph claim; Phases 4-5 return unknown."
                 },
                 "budget": { "type": "object", "properties": {
                     "max_states": { "type": "integer" },
@@ -742,6 +747,18 @@ pub async fn dispatch_with_api(
                 for model in models {
                     if let Some(obj) = model.as_object_mut() {
                         obj.insert("source".into(), Value::String("llmInferredModel".into()));
+                    }
+                }
+            }
+            // A spec supplied through the tool is model-authored, never a user
+            // contract; force the provenance so Phase 6 can never `Proved` from it.
+            if let Some(spec) = args.get_mut("spec").and_then(|v| v.as_object_mut()) {
+                spec.insert("source".into(), Value::String("llmInferredModel".into()));
+                if let Some(calls) = spec.get_mut("calls").and_then(|v| v.as_object_mut()) {
+                    for summary in calls.values_mut() {
+                        if let Some(obj) = summary.as_object_mut() {
+                            obj.insert("source".into(), Value::String("llmInferredModel".into()));
+                        }
                     }
                 }
             }

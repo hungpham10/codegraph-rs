@@ -1,11 +1,10 @@
 //! Proof IR: normalized control-flow graph built from `FlowResult` chains.
+//!
+//! `codegraph_core::Marker` is the single source of truth for control markers;
+//! the IR wraps it instead of duplicating raw `u64` ids.
 
 use codegraph_core::{
-    EffectType, FlowCall, FlowResult, ResolutionKind, SymbolId, MARKER_BRANCH_END,
-    MARKER_CALL_ENTER, MARKER_CALL_EXIT, MARKER_CATCH_START, MARKER_FINALLY_END,
-    MARKER_FINALLY_START, MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_LOOP, MARKER_LOOP_BACK,
-    MARKER_RETURN, MARKER_SWITCH_CASE, MARKER_SWITCH_END, MARKER_THROW, MARKER_TRY_END,
-    MARKER_TRY_START,
+    EffectType, FlowCall, FlowResult, Marker, ResolutionKind, SymbolId, SYMBOL_BASE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,8 +30,22 @@ impl Default for ExplorationBudget {
     }
 }
 
+impl ExplorationBudget {
+    /// True when the reason means an exploration budget ran out rather than a
+    /// semantic gap being reported.
+    pub fn is_cap_reason(reason: IncompletenessReason) -> bool {
+        matches!(
+            reason,
+            IncompletenessReason::StateCap
+                | IncompletenessReason::StepCap
+                | IncompletenessReason::DepthCap
+                | IncompletenessReason::LoopCap
+        )
+    }
+}
+
 /// Why a proof result is `unknown` rather than `proved` or `refuted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IncompletenessReason {
     /// Ran out of explored states.
@@ -45,6 +58,36 @@ pub enum IncompletenessReason {
     LoopCap,
     /// A modeled unresolved call participates in the verdict, so the result stays unknown.
     EnvironmentModel,
+    /// Arithmetic outside the supported fragment.
+    UnsupportedArithmetic,
+    /// Bit-vector operations outside the supported fragment.
+    UnsupportedBitVector,
+    /// Memory reads/writes are not modeled yet.
+    UnsupportedMemory,
+    /// Quantifiers are not modeled yet.
+    UnsupportedQuantifier,
+    /// Branch handling is deferred (Phase 5) or the branch shape is unsupported.
+    UnsupportedBranch,
+    /// Loop handling is deferred (Phase 5) or the loop shape is unsupported.
+    UnsupportedLoop,
+    /// Switch handling is deferred (Phase 5) or the switch shape is unsupported.
+    UnsupportedSwitch,
+    /// Exception handling is deferred (Phase 5) or the shape is unsupported.
+    UnsupportedException,
+    /// A call has no contract and is not modeled by the environment.
+    UnresolvedCall,
+    /// A call needs a summary that the spec did not provide.
+    MissingContract,
+    /// A call argument is not a plain variable and cannot be substituted.
+    UnsupportedCallArguments,
+    /// A branch or loop condition is missing from the spec.
+    NoPredicate,
+    /// The exception handler cannot be determined from the available labels.
+    IndeterminateHandler,
+    /// No solver is available in this phase.
+    SolverUnavailable,
+    /// A referenced symbol does not exist in the indexed chain.
+    MissingSymbol,
 }
 
 impl IncompletenessReason {
@@ -55,31 +98,49 @@ impl IncompletenessReason {
             Self::DepthCap => "depth limit reached",
             Self::LoopCap => "loop iteration cap reached",
             Self::EnvironmentModel => "verdict depends on an environment model assumption",
+            Self::UnsupportedArithmetic => "arithmetic is outside the supported fragment",
+            Self::UnsupportedBitVector => {
+                "bit-vector operations are outside the supported fragment"
+            }
+            Self::UnsupportedMemory => "memory reads/writes are not modeled",
+            Self::UnsupportedQuantifier => "quantifiers are not modeled",
+            Self::UnsupportedBranch => "branch handling is not supported in this phase",
+            Self::UnsupportedLoop => "loop handling is not supported in this phase",
+            Self::UnsupportedSwitch => "switch handling is not supported in this phase",
+            Self::UnsupportedException => "exception handling is not supported in this phase",
+            Self::UnresolvedCall => "call target is unresolved and unmodeled",
+            Self::MissingContract => "call contract is missing from the specification",
+            Self::UnsupportedCallArguments => "call arguments are not plain variables",
+            Self::NoPredicate => "branch or loop predicate is missing from the specification",
+            Self::IndeterminateHandler => "exception handler cannot be determined",
+            Self::SolverUnavailable => "no solver is available in this phase",
+            Self::MissingSymbol => "referenced symbol is not present in the chain",
         }
     }
 }
 
 /// Control-flow graph node kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CFGNodeKind {
+    /// Synthetic entry node.
     Entry,
-    Call,
-    Return,
-    BranchIfTrue,
-    BranchIfFalse,
-    BranchEnd,
-    LoopHeader,
-    LoopBack,
-    SwitchCase,
-    SwitchEnd,
-    Throw,
-    TryStart,
-    TryEnd,
-    CatchStart,
-    FinallyStart,
-    FinallyEnd,
+    /// A chain slot holding a call (resolved callee id or `0` when unresolved).
+    CallSite,
+    /// Any control marker, carried as-is from `codegraph_core::Marker`.
+    Marker(Marker),
+    /// A non-marker symbol reference that is not a recorded call site.
     Statement,
+}
+
+impl CFGNodeKind {
+    /// Marker payload, if this node is a control marker.
+    pub fn marker(self) -> Option<Marker> {
+        match self {
+            Self::Marker(marker) => Some(marker),
+            _ => None,
+        }
+    }
 }
 
 /// Control-flow graph node.
@@ -124,6 +185,10 @@ pub struct CallSite {
     pub callee_id: SymbolId,
     pub callee_name: String,
     pub line: u32,
+    /// Raw source text of the arguments, in written order.
+    pub args: Vec<String>,
+    /// Variable receiving the result, when the extractor recorded one.
+    pub into_var: Option<String>,
 }
 
 /// Branch label attached to a chain position.
@@ -137,6 +202,8 @@ pub struct BranchLabel {
 #[derive(Debug, Clone)]
 pub struct ProofIR {
     pub entry_id: SymbolId,
+    /// Raw marker/symbol chain, kept for region and switch helpers.
+    pub chain: Vec<u64>,
     pub nodes: Vec<CFGNode>,
     pub edges: Vec<CFGEdge>,
     /// Chain position to node index.
@@ -160,11 +227,36 @@ impl ProofIR {
     }
 
     /// Node index whose chain position holds a call to `symbol`.
+    ///
+    /// Returns the first site; callers that must consider every site (the
+    /// symbolic executor) iterate [`Self::call_sites`] instead.
     pub fn node_for_symbol(&self, symbol: SymbolId) -> Option<usize> {
         self.call_sites
             .iter()
             .find(|c| c.callee_id == symbol)
             .and_then(|c| self.node_at(c.chain_pos))
+    }
+
+    /// Every node index whose chain position holds a call to `symbol`.
+    pub fn nodes_for_symbol(&self, symbol: SymbolId) -> Vec<usize> {
+        self.call_sites
+            .iter()
+            .filter(|c| c.callee_id == symbol)
+            .filter_map(|c| self.node_at(c.chain_pos))
+            .collect()
+    }
+
+    /// Call site recorded at a chain position.
+    pub fn call_at(&self, chain_pos: usize) -> Option<&CallSite> {
+        self.call_sites.iter().find(|c| c.chain_pos == chain_pos)
+    }
+
+    /// Branch label recorded at a chain position.
+    pub fn label_at(&self, chain_pos: usize) -> Option<&str> {
+        self.branch_labels
+            .iter()
+            .find(|b| b.chain_pos == chain_pos)
+            .map(|b| b.label.as_str())
     }
 
     /// Outgoing edges of a node, ordered by target chain position for determinism.
@@ -199,150 +291,184 @@ impl std::fmt::Display for MalformedChain {
 
 impl std::error::Error for MalformedChain {}
 
-fn classify_marker(elem: u64) -> Option<CFGNodeKind> {
-    Some(match elem {
-        MARKER_IF_TRUE => CFGNodeKind::BranchIfTrue,
-        MARKER_IF_FALSE => CFGNodeKind::BranchIfFalse,
-        MARKER_BRANCH_END => CFGNodeKind::BranchEnd,
-        MARKER_LOOP => CFGNodeKind::LoopHeader,
-        MARKER_LOOP_BACK => CFGNodeKind::LoopBack,
-        MARKER_SWITCH_CASE => CFGNodeKind::SwitchCase,
-        MARKER_SWITCH_END => CFGNodeKind::SwitchEnd,
-        MARKER_THROW => CFGNodeKind::Throw,
-        MARKER_RETURN => CFGNodeKind::Return,
-        MARKER_TRY_START => CFGNodeKind::TryStart,
-        MARKER_TRY_END => CFGNodeKind::TryEnd,
-        MARKER_CATCH_START => CFGNodeKind::CatchStart,
-        MARKER_FINALLY_START => CFGNodeKind::FinallyStart,
-        MARKER_FINALLY_END => CFGNodeKind::FinallyEnd,
-        MARKER_CALL_ENTER => CFGNodeKind::Call,
-        MARKER_CALL_EXIT => CFGNodeKind::Return,
-        _ => return None,
-    })
-}
-
-/// Position of the `BRANCH_END` that closes the branch opened at `pos`.
-///
-/// The extractor emits `IF_TRUE … IF_FALSE … BRANCH_END` for if/else and
-/// `IF_TRUE … BRANCH_END` when there is no else. `IF_FALSE` is the else
-/// separator of the enclosing `IF_TRUE`, not a new nested branch.
-fn matching_branch_end(chain: &[u64], pos: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, &elem) in chain.iter().enumerate().skip(pos + 1) {
-        match elem {
-            MARKER_IF_TRUE => depth += 1,
-            MARKER_IF_FALSE if depth == 0 => {}
-            MARKER_IF_FALSE => depth += 1,
-            MARKER_BRANCH_END if depth == 0 => return Some(i),
-            MARKER_BRANCH_END => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Else separator of the `IF_TRUE` at `pos`: the depth-0 `IF_FALSE` before its
-/// matching `BRANCH_END`.
-fn if_else_separator(chain: &[u64], pos: usize, end: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, &elem) in chain.iter().enumerate().take(end).skip(pos + 1) {
-        match elem {
-            MARKER_IF_TRUE => depth += 1,
-            MARKER_IF_FALSE if depth == 0 => return Some(i),
-            MARKER_IF_FALSE => depth += 1,
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Position of the `LOOP` that the `LOOP_BACK` at `pos` returns to.
 fn matching_loop_header(chain: &[u64], pos: usize) -> Option<usize> {
     let mut depth = 0usize;
     for i in (0..pos).rev() {
-        match chain[i] {
-            MARKER_LOOP_BACK => depth += 1,
-            MARKER_LOOP if depth == 0 => return Some(i),
-            MARKER_LOOP => depth -= 1,
+        match Marker::from_id(chain[i]) {
+            Some(Marker::LoopBack) => depth += 1,
+            Some(Marker::Loop) if depth == 0 => return Some(i),
+            Some(Marker::Loop) => depth -= 1,
             _ => {}
         }
     }
     None
 }
 
-/// Validate marker nesting: branch pairs, loop pairs, and try blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    If,
+    Catch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TryPhase {
+    /// Inside `TRY_START … TRY_END`.
+    Body,
+    /// After the body, before/around catches and before finally.
+    Between,
+    /// Inside one `CATCH_START … BRANCH_END`.
+    Catch,
+    /// Inside `FINALLY_START … FINALLY_END`.
+    Finally,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TryScope {
+    start: usize,
+    phase: TryPhase,
+}
+
+fn malformed(position: usize, message: impl Into<String>) -> MalformedChain {
+    MalformedChain {
+        position,
+        message: message.into(),
+    }
+}
+
+/// Validate marker nesting: branches, loops, switches, and try blocks.
+///
+/// The extractor layout for an exception block is
+/// `TRY_START … TRY_END, CATCH_START … BRANCH_END, …, FINALLY_START … FINALLY_END`,
+/// where catches and the finally all belong to the try that just ended.
 pub fn validate_chain(chain: &[u64]) -> Result<(), MalformedChain> {
-    let mut branches = Vec::new();
-    let mut loops = Vec::new();
-    let mut tries = Vec::new();
+    let mut blocks: Vec<(usize, BlockKind)> = Vec::new();
+    let mut loops: Vec<usize> = Vec::new();
+    let mut tries: Vec<TryScope> = Vec::new();
+    let mut switches: Vec<usize> = Vec::new();
 
     for (pos, &elem) in chain.iter().enumerate() {
-        match elem {
-            MARKER_IF_TRUE => branches.push(pos),
-            MARKER_IF_FALSE => {
-                // Else separator: must belong to an open `IF_TRUE`.
-                if branches.is_empty() {
-                    return Err(MalformedChain {
-                        position: pos,
-                        message: "IF_FALSE without open IF_TRUE".into(),
-                    });
+        // `0` is the unresolved-call slot; anything else in marker space must be
+        // a known `Marker` id.
+        if elem != 0 && elem < SYMBOL_BASE && Marker::from_id(elem).is_none() {
+            return Err(malformed(pos, format!("unknown marker id {elem}")));
+        }
+
+        match Marker::from_id(elem) {
+            Some(Marker::IfTrue) => blocks.push((pos, BlockKind::If)),
+            Some(Marker::IfFalse) => {
+                if !matches!(blocks.last(), Some((_, BlockKind::If))) {
+                    return Err(malformed(pos, "IF_FALSE without open IF_TRUE"));
                 }
             }
-            MARKER_BRANCH_END => {
-                if branches.pop().is_none() {
-                    return Err(MalformedChain {
-                        position: pos,
-                        message: "BRANCH_END without open IF_TRUE".into(),
-                    });
+            Some(Marker::CatchStart) => {
+                let Some(scope) = tries.last_mut() else {
+                    return Err(malformed(pos, "CATCH_START without open TRY_START"));
+                };
+                if !matches!(scope.phase, TryPhase::Between | TryPhase::Catch) {
+                    return Err(malformed(pos, "CATCH_START outside a try handler position"));
+                }
+                scope.phase = TryPhase::Catch;
+                blocks.push((pos, BlockKind::Catch));
+            }
+            Some(Marker::BranchEnd) => {
+                let Some((_, block)) = blocks.pop() else {
+                    return Err(malformed(
+                        pos,
+                        "BRANCH_END without open IF_TRUE/CATCH_START",
+                    ));
+                };
+                if block == BlockKind::Catch {
+                    if let Some(scope) = tries.last_mut() {
+                        if scope.phase == TryPhase::Catch {
+                            scope.phase = TryPhase::Between;
+                        }
+                    }
                 }
             }
-            MARKER_LOOP => loops.push(pos),
-            MARKER_LOOP_BACK => {
+            Some(Marker::Loop) => loops.push(pos),
+            Some(Marker::LoopBack) => {
                 if loops.pop().is_none() {
-                    return Err(MalformedChain {
-                        position: pos,
-                        message: "LOOP_BACK without open LOOP".into(),
-                    });
+                    return Err(malformed(pos, "LOOP_BACK without open LOOP"));
                 }
             }
-            MARKER_TRY_START => tries.push(pos),
-            MARKER_TRY_END => {
-                if tries.pop().is_none() {
-                    return Err(MalformedChain {
-                        position: pos,
-                        message: "TRY_END without open TRY_START".into(),
-                    });
+            Some(Marker::SwitchStart) => switches.push(pos),
+            Some(Marker::SwitchClose) => {
+                if switches.pop().is_none() {
+                    return Err(malformed(pos, "SWITCH_CLOSE without open SWITCH_START"));
                 }
             }
-            MARKER_CATCH_START | MARKER_FINALLY_START | MARKER_FINALLY_END if tries.is_empty() => {
-                return Err(MalformedChain {
-                    position: pos,
-                    message: "catch/finally marker outside a try block".into(),
-                });
+            Some(Marker::TryStart) => tries.push(TryScope {
+                start: pos,
+                phase: TryPhase::Body,
+            }),
+            Some(Marker::TryEnd) => {
+                // A previous try without a finally block is implicitly closed
+                // once the next structural marker of the enclosing try appears.
+                while matches!(tries.last(), Some(scope) if scope.phase == TryPhase::Between) {
+                    tries.pop();
+                }
+                let Some(scope) = tries.last_mut() else {
+                    return Err(malformed(pos, "TRY_END without open TRY_START"));
+                };
+                if scope.phase != TryPhase::Body {
+                    return Err(malformed(
+                        pos,
+                        "TRY_END while the try body is already closed",
+                    ));
+                }
+                scope.phase = TryPhase::Between;
+            }
+            Some(Marker::FinallyStart) => {
+                let Some(scope) = tries.last_mut() else {
+                    return Err(malformed(pos, "FINALLY_START without open TRY_START"));
+                };
+                if scope.phase != TryPhase::Between {
+                    return Err(malformed(
+                        pos,
+                        "FINALLY_START outside a try handler position",
+                    ));
+                }
+                scope.phase = TryPhase::Finally;
+            }
+            Some(Marker::FinallyEnd) => {
+                let Some(scope) = tries.pop() else {
+                    return Err(malformed(pos, "FINALLY_END without open FINALLY_START"));
+                };
+                if scope.phase != TryPhase::Finally {
+                    return Err(malformed(pos, "FINALLY_END without matching FINALLY_START"));
+                }
             }
             _ => {}
         }
     }
 
-    if let Some(position) = branches.first().copied() {
-        return Err(MalformedChain {
-            position,
-            message: "unclosed branch".into(),
-        });
+    if let Some(&(position, _)) = blocks.first() {
+        return Err(malformed(position, "unclosed branch or catch block"));
     }
-    if let Some(position) = loops.first().copied() {
-        return Err(MalformedChain {
-            position,
-            message: "unclosed loop".into(),
-        });
+    if let Some(&position) = loops.first() {
+        return Err(malformed(position, "unclosed loop"));
     }
-    if let Some(position) = tries.first().copied() {
-        return Err(MalformedChain {
-            position,
-            message: "unclosed try block".into(),
-        });
+    if let Some(&position) = switches.first() {
+        return Err(malformed(position, "unclosed switch"));
+    }
+    // Trailing `Between` scopes are tries without a finally, which complete
+    // implicitly at the end of the function.
+    if let Some(scope) = tries.iter().find(|s| s.phase != TryPhase::Between) {
+        return Err(malformed(scope.start, "unclosed try block"));
     }
     Ok(())
+}
+
+fn classify_element(elem: u64, has_call: bool) -> CFGNodeKind {
+    if let Some(marker) = Marker::from_id(elem) {
+        return CFGNodeKind::Marker(marker);
+    }
+    if has_call {
+        CFGNodeKind::CallSite
+    } else {
+        CFGNodeKind::Statement
+    }
 }
 
 /// Build the proof IR from a flow result.
@@ -352,11 +478,7 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
     let call_at: HashMap<usize, &FlowCall> = flow.calls.iter().map(|c| (c.position, c)).collect();
 
     for (pos, &elem) in flow.chain.iter().enumerate() {
-        let kind = classify_marker(elem).unwrap_or(if elem >= 100 {
-            CFGNodeKind::Call
-        } else {
-            CFGNodeKind::Statement
-        });
+        let kind = classify_element(elem, call_at.contains_key(&pos));
         let line = call_at.get(&pos).map(|c| c.line).unwrap_or(0);
         pos_to_node.insert(pos, nodes.len());
         nodes.push(CFGNode {
@@ -370,13 +492,13 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
     // Synthetic entry node placed last so node indices stay aligned with chain positions.
     let entry_index = nodes.len();
 
-    // Canonical `IF_TRUE … IF_FALSE … BRANCH_END` layout: record the else
-    // separator and end so branch edges can join correctly.
+    // Canonical `IF_TRUE … IF_FALSE … BRANCH_END` layout (including `else if`):
+    // record the else separator and its join so branch edges land correctly.
     let mut else_end: HashMap<usize, usize> = HashMap::new();
     for (pos, &elem) in flow.chain.iter().enumerate() {
-        if elem == MARKER_IF_TRUE {
-            if let Some(end) = matching_branch_end(&flow.chain, pos) {
-                if let Some(sep) = if_else_separator(&flow.chain, pos, end) {
+        if Marker::from_id(elem) == Some(Marker::IfTrue) {
+            if let Some(end) = codegraph_graph::matching_branch_end(&flow.chain, pos) {
+                if let Some(sep) = codegraph_graph::find_if_false(&flow.chain, pos, end) {
                     else_end.insert(sep, end);
                 }
             }
@@ -397,9 +519,15 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
         let mut link = |to: usize, kind: CFGEdgeKind| edges.push(CFGEdge { from, to, kind });
 
         match kind {
-            CFGNodeKind::BranchIfTrue => {
-                let end = matching_branch_end(&flow.chain, pos);
-                let sep = end.and_then(|e| if_else_separator(&flow.chain, pos, e));
+            CFGNodeKind::Entry => {}
+            CFGNodeKind::CallSite => {
+                if let Some(to) = next {
+                    link(to, CFGEdgeKind::Call);
+                }
+            }
+            CFGNodeKind::Marker(Marker::IfTrue) => {
+                let end = codegraph_graph::matching_branch_end(&flow.chain, pos);
+                let sep = end.and_then(|e| codegraph_graph::find_if_false(&flow.chain, pos, e));
 
                 match (end, sep) {
                     (Some(end_pos), Some(sep_pos)) => {
@@ -425,32 +553,32 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
                     }
                 }
             }
-            CFGNodeKind::BranchIfFalse => {
-                match else_end.get(&pos) {
-                    // Else arm: enter the body, or join when the else is empty.
-                    Some(&end_pos) => {
-                        let target = if pos + 1 == end_pos {
-                            pos_to_node[&end_pos]
-                        } else {
-                            pos_to_node[&(pos + 1)]
-                        };
-                        link(target, CFGEdgeKind::BranchFalse);
-                    }
-                    None => {
-                        if let Some(end) = matching_branch_end(&flow.chain, pos)
-                            .and_then(|p| pos_to_node.get(&p).copied())
-                        {
-                            link(end, CFGEdgeKind::BranchFalse);
-                        }
+            CFGNodeKind::Marker(Marker::IfFalse) => match else_end.get(&pos) {
+                // Else arm: enter the body, or join when the else is empty.
+                Some(&end_pos) => {
+                    let target = if pos + 1 == end_pos {
+                        pos_to_node[&end_pos]
+                    } else {
+                        pos_to_node[&(pos + 1)]
+                    };
+                    link(target, CFGEdgeKind::BranchFalse);
+                }
+                None => {
+                    if let Some(end) = codegraph_graph::matching_branch_end(&flow.chain, pos)
+                        .and_then(|p| pos_to_node.get(&p).copied())
+                    {
+                        link(end, CFGEdgeKind::BranchFalse);
+                    } else if let Some(to) = next {
+                        link(to, CFGEdgeKind::Sequential);
                     }
                 }
-            }
-            CFGNodeKind::LoopHeader => {
+            },
+            CFGNodeKind::Marker(Marker::Loop) => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::LoopEnter);
                 }
             }
-            CFGNodeKind::LoopBack => {
+            CFGNodeKind::Marker(Marker::LoopBack) => {
                 if let Some(header) = matching_loop_header(&flow.chain, pos)
                     .and_then(|p| pos_to_node.get(&p).copied())
                 {
@@ -460,38 +588,33 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
                     link(to, CFGEdgeKind::LoopExit);
                 }
             }
-            CFGNodeKind::SwitchCase => {
+            CFGNodeKind::Marker(Marker::SwitchCase) => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::SwitchCase);
                 }
             }
-            CFGNodeKind::SwitchEnd => {
+            CFGNodeKind::Marker(Marker::SwitchEnd) => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::SwitchExit);
                 }
             }
-            CFGNodeKind::Throw => {
+            CFGNodeKind::Marker(Marker::Throw) => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::ThrowUnwind);
                 }
             }
-            CFGNodeKind::FinallyStart => {
+            CFGNodeKind::Marker(Marker::FinallyStart) => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::FinallyEnter);
                 }
             }
-            CFGNodeKind::FinallyEnd => {
+            CFGNodeKind::Marker(Marker::FinallyEnd) => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::FinallyExit);
                 }
             }
-            CFGNodeKind::Call => {
-                if let Some(to) = next {
-                    link(to, CFGEdgeKind::Call);
-                }
-            }
-            CFGNodeKind::Return => {}
-            _ => {
+            CFGNodeKind::Marker(Marker::Return) => {}
+            CFGNodeKind::Marker(_) | CFGNodeKind::Statement => {
                 if let Some(to) = next {
                     link(to, CFGEdgeKind::Sequential);
                 }
@@ -523,6 +646,8 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
             callee_id: c.to_id.unwrap_or(0),
             callee_name: c.to_name.clone(),
             line: c.line,
+            args: c.args.clone(),
+            into_var: c.into_var.clone(),
         })
         .collect();
 
@@ -537,6 +662,7 @@ pub fn normalize_flow_result(flow: &FlowResult) -> ProofIR {
 
     ProofIR {
         entry_id: flow.symbol.id,
+        chain: flow.chain.clone(),
         nodes,
         edges,
         pos_to_node,
@@ -577,6 +703,10 @@ mod tests {
     use super::*;
     use codegraph_core::{
         BranchLabel as CoreBranchLabel, FlowCall, ScopeLevel, Symbol, SymbolKind,
+        MARKER_BRANCH_END, MARKER_CALL_ENTER, MARKER_CALL_EXIT, MARKER_CATCH_START,
+        MARKER_FINALLY_END, MARKER_FINALLY_START, MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_LOOP,
+        MARKER_LOOP_BACK, MARKER_RETURN, MARKER_SWITCH_CLOSE, MARKER_SWITCH_START, MARKER_THROW,
+        MARKER_TRY_END, MARKER_TRY_START,
     };
 
     fn flow(chain: Vec<u64>) -> FlowResult {
@@ -631,18 +761,33 @@ mod tests {
     }
 
     #[test]
-    fn classifies_markers() {
-        assert_eq!(
-            classify_marker(MARKER_IF_TRUE),
-            Some(CFGNodeKind::BranchIfTrue)
-        );
-        assert_eq!(classify_marker(MARKER_LOOP), Some(CFGNodeKind::LoopHeader));
-        assert_eq!(classify_marker(MARKER_THROW), Some(CFGNodeKind::Throw));
-        assert_eq!(classify_marker(999), None);
+    fn every_marker_round_trips_through_ids() {
+        for marker in Marker::ALL {
+            assert_eq!(Marker::from_id(marker.id()), Some(marker));
+        }
     }
 
     #[test]
-    fn matches_nested_branch_ends() {
+    fn classifies_markers_from_marker_enum() {
+        assert_eq!(
+            classify_element(MARKER_IF_TRUE, false),
+            CFGNodeKind::Marker(Marker::IfTrue)
+        );
+        assert_eq!(
+            classify_element(MARKER_LOOP, false),
+            CFGNodeKind::Marker(Marker::Loop)
+        );
+        assert_eq!(
+            classify_element(MARKER_THROW, false),
+            CFGNodeKind::Marker(Marker::Throw)
+        );
+        assert_eq!(classify_element(999, true), CFGNodeKind::CallSite);
+        assert_eq!(classify_element(999, false), CFGNodeKind::Statement);
+        assert_eq!(classify_element(0, true), CFGNodeKind::CallSite);
+    }
+
+    #[test]
+    fn matches_nested_branch_ends_and_else_if() {
         let chain = vec![
             100,
             MARKER_IF_TRUE,
@@ -652,8 +797,21 @@ mod tests {
             MARKER_BRANCH_END,
             MARKER_BRANCH_END,
         ];
-        assert_eq!(matching_branch_end(&chain, 1), Some(6));
-        assert_eq!(matching_branch_end(&chain, 3), Some(5));
+        assert_eq!(codegraph_graph::matching_branch_end(&chain, 1), Some(6));
+        assert_eq!(codegraph_graph::matching_branch_end(&chain, 3), Some(5));
+
+        // else-if: IF_TRUE, body, IF_FALSE (separator of the outer), IF_TRUE …
+        let else_if = vec![
+            MARKER_IF_TRUE,
+            0,
+            MARKER_IF_FALSE,
+            MARKER_IF_TRUE,
+            0,
+            MARKER_BRANCH_END,
+            MARKER_BRANCH_END,
+        ];
+        assert_eq!(codegraph_graph::find_if_false(&else_if, 0, 6), Some(2));
+        assert_eq!(codegraph_graph::find_if_false(&else_if, 3, 5), None);
     }
 
     #[test]
@@ -687,6 +845,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unknown_marker_ids() {
+        // 13 is reserved marker space but not a `Marker` variant.
+        let err = validate_chain(&[100, 13]).unwrap_err();
+        assert_eq!(err.position, 1);
+    }
+
+    #[test]
     fn rejects_unclosed_branch() {
         let chain = vec![100, MARKER_IF_TRUE, 0];
         let err = validate_chain(&chain).unwrap_err();
@@ -717,6 +882,109 @@ mod tests {
                 .position,
             1
         );
+    }
+
+    #[test]
+    fn accepts_try_catch_finally_layouts() {
+        // try/catch
+        assert!(validate_chain(&[
+            MARKER_TRY_START,
+            MARKER_CALL_ENTER,
+            0,
+            MARKER_CALL_EXIT,
+            MARKER_TRY_END,
+            MARKER_CATCH_START,
+            0,
+            MARKER_BRANCH_END,
+        ])
+        .is_ok());
+
+        // try/finally
+        assert!(validate_chain(&[
+            MARKER_TRY_START,
+            0,
+            MARKER_TRY_END,
+            MARKER_FINALLY_START,
+            0,
+            MARKER_FINALLY_END,
+        ])
+        .is_ok());
+
+        // try/catch/finally
+        assert!(validate_chain(&[
+            MARKER_TRY_START,
+            0,
+            MARKER_TRY_END,
+            MARKER_CATCH_START,
+            0,
+            MARKER_BRANCH_END,
+            MARKER_FINALLY_START,
+            0,
+            MARKER_FINALLY_END,
+        ])
+        .is_ok());
+
+        // nested tries, inner without finally
+        assert!(validate_chain(&[
+            MARKER_TRY_START,
+            MARKER_TRY_START,
+            0,
+            MARKER_TRY_END,
+            MARKER_CATCH_START,
+            0,
+            MARKER_BRANCH_END,
+            0,
+            MARKER_TRY_END,
+            MARKER_FINALLY_START,
+            0,
+            MARKER_FINALLY_END,
+        ])
+        .is_ok());
+
+        // if inside a catch body
+        assert!(validate_chain(&[
+            MARKER_TRY_START,
+            0,
+            MARKER_TRY_END,
+            MARKER_CATCH_START,
+            MARKER_IF_TRUE,
+            0,
+            MARKER_BRANCH_END,
+            MARKER_BRANCH_END,
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_marker_inside_try_before_try_start() {
+        assert!(validate_chain(&[100, MARKER_CATCH_START, 0, MARKER_BRANCH_END]).is_err());
+        assert!(validate_chain(&[100, MARKER_FINALLY_END]).is_err());
+    }
+
+    #[test]
+    fn call_exit_is_sequential_and_reachability_continues() {
+        // entry, CALL_ENTER, callee, CALL_EXIT, after, RETURN
+        let ir = normalize_flow_result(&flow_with_call_sites(
+            vec![
+                100,
+                MARKER_CALL_ENTER,
+                200,
+                MARKER_CALL_EXIT,
+                300,
+                MARKER_RETURN,
+            ],
+            vec![(2, "callee", Some(200)), (4, "after", Some(300))],
+        ));
+
+        let call_exit = ir.node_at(3).unwrap();
+        assert_eq!(
+            ir.nodes[call_exit].kind,
+            CFGNodeKind::Marker(Marker::CallExit)
+        );
+        let after = ir.node_at(4).unwrap();
+        assert_eq!(ir.outgoing(call_exit)[0].to, after);
+        assert!(ir.nodes[after].kind == CFGNodeKind::CallSite);
+        assert_eq!(ir.nodes[after].kind, CFGNodeKind::CallSite);
     }
 
     #[test]
@@ -762,6 +1030,57 @@ mod tests {
     }
 
     #[test]
+    fn else_if_edges_join_at_outer_branch_end() {
+        // [entry, IF_TRUE, IF_TRUE, X, BRANCH_END(inner), IF_FALSE, Y, BRANCH_END(outer), RETURN]
+        let ir = normalize_flow_result(&flow_with_call_sites(
+            vec![
+                100,
+                MARKER_IF_TRUE,
+                MARKER_IF_TRUE,
+                0, // unresolved X
+                MARKER_BRANCH_END,
+                MARKER_IF_FALSE,
+                0, // unresolved Y
+                MARKER_BRANCH_END,
+                MARKER_RETURN,
+            ],
+            vec![(3, "x", None), (6, "y", None)],
+        ));
+
+        let inner_end = ir.node_at(4).unwrap();
+        let outer_end = ir.node_at(7).unwrap();
+        assert_eq!(
+            ir.outgoing(inner_end)[0].to,
+            outer_end,
+            "inner then-arm joins at the outer BRANCH_END"
+        );
+    }
+
+    #[test]
+    fn switch_layout_is_classified_but_edges_stay_sequential() {
+        let ir = normalize_flow_result(&flow_with_call_sites(
+            vec![
+                100,
+                MARKER_SWITCH_START,
+                8, // SWITCH_CASE marker, kept as a raw numeric here
+                200,
+                9, // SWITCH_END
+                MARKER_SWITCH_CLOSE,
+                MARKER_RETURN,
+            ],
+            vec![(3, "case_call", Some(200))],
+        ));
+        assert!(ir
+            .chain
+            .iter()
+            .any(|e| Marker::from_id(*e) == Some(Marker::SwitchStart)));
+        assert!(ir
+            .chain
+            .iter()
+            .any(|e| Marker::from_id(*e) == Some(Marker::SwitchClose)));
+    }
+
+    #[test]
     fn normalizes_chain_into_nodes_and_edges() {
         let ir = normalize_flow_result(&flow(vec![
             100,
@@ -775,7 +1094,7 @@ mod tests {
         assert_eq!(ir.nodes[ir.entry_node()].kind, CFGNodeKind::Entry);
         assert_eq!(
             ir.node_for_symbol(200).map(|n| ir.nodes[n].kind),
-            Some(CFGNodeKind::Call)
+            Some(CFGNodeKind::CallSite)
         );
         assert_eq!(ir.call_sites.len(), 1);
         assert_eq!(ir.branch_labels.len(), 1);

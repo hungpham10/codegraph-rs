@@ -105,6 +105,13 @@ pub use crate::flow::{
     FlowExplorer as FlowEngine, PartialReason as FlowPartialReason, SliceStatus as FlowSliceStatus,
     SliceStep as FlowSliceStep, SliceStepKind as FlowStepKind,
 };
+// Marker/region helpers reused by the proof crate. `flow` itself stays private;
+// only the pure chain-walking functions are exposed.
+pub use crate::flow::markers::{
+    find_if_false, matching_branch_end, matching_loop_back, switch_layout,
+};
+pub use crate::flow::regions::{build_regions, parse_catch_types};
+pub use crate::flow::types::{CatchRegion, FinallyRegion, TryRegion};
 pub use crate::meminfo::{MemTracker, fmt_bytes, peak_rss_bytes, rss_bytes};
 pub use crate::memtrack::MemBreakdown;
 

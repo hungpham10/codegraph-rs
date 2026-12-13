@@ -6,12 +6,17 @@
 
 pub mod ir;
 pub mod kernel;
+pub mod spec;
+pub mod symbolic;
+pub mod vc;
 
 use codegraph_core::{Error, FlowResult, Result, TraceAction};
 use codegraph_graph::FlowStepKind;
 use serde::{Deserialize, Serialize};
 
 pub use ir::{ExplorationBudget, IncompletenessReason};
+pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
+pub use vc::{SpecProof, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome, VerificationCondition};
 
 /// Unified step kind for evidence paths.
 ///
@@ -122,6 +127,8 @@ pub enum Claim {
         target_id: u64,
         required_order: Vec<u64>,
     },
+    /// Spec-only check: no graph property, the spec lives in `ProofInput.spec`.
+    Spec { entry_id: u64 },
 }
 
 impl Claim {
@@ -132,6 +139,7 @@ impl Claim {
             | Claim::Reachable { entry_id, .. }
             | Claim::Unreachable { entry_id, .. }
             | Claim::CallOrder { entry_id, .. } => *entry_id,
+            Claim::Spec { entry_id } => *entry_id,
         }
     }
 }
@@ -146,6 +154,9 @@ pub struct ProofInput {
     pub file: Option<String>,
     #[serde(default)]
     pub environment_models: Vec<EnvironmentModel>,
+    /// Optional functional specification checked by the symbolic executor.
+    #[serde(default)]
+    pub spec: Option<Spec>,
 }
 
 impl ProofInput {
@@ -155,6 +166,7 @@ impl ProofInput {
             budget: None,
             file: None,
             environment_models: Vec::new(),
+            spec: None,
         }
     }
 
@@ -170,6 +182,11 @@ impl ProofInput {
 
     pub fn with_environment_models(mut self, models: Vec<EnvironmentModel>) -> Self {
         self.environment_models = models;
+        self
+    }
+
+    pub fn with_spec(mut self, spec: Spec) -> Self {
+        self.spec = Some(spec);
         self
     }
 }
@@ -203,7 +220,7 @@ pub enum EvidenceKind {
 }
 
 /// What the run explored and what it skipped.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompletenessReport {
     pub fully_explored: bool,
     pub budget_exhausted: bool,
@@ -236,7 +253,7 @@ pub enum AssumptionSource {
 }
 
 /// An assumption recorded during proof checking.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assumption {
     pub source: AssumptionSource,
     pub description: String,
@@ -279,6 +296,9 @@ pub struct ProofOutput {
     pub assumptions: Vec<Assumption>,
     #[serde(default)]
     pub unused_models: Vec<String>,
+    /// Separate spec-level result; never merged with the graph claim status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<SpecProof>,
 }
 
 /// Entry point for the proof kernel.
@@ -308,6 +328,43 @@ impl ProofChecker {
         let budget = input.budget.unwrap_or_default();
         let file = input.file.clone().unwrap_or_default();
 
+        // Spec verification is independent of the graph claim verdict.
+        let spec_proof = match (&input.spec, &input.claim) {
+            (Some(spec), _) => {
+                spec.validate(&ir)
+                    .map_err(|e| Error::Invalid(format!("invalid spec: {e}")))?;
+                Some(symbolic::verify(&ir, spec))
+            }
+            (None, Claim::Spec { .. }) => {
+                return Err(Error::Invalid(
+                    "Claim::Spec requires a specification in ProofInput.spec".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+
+        // Spec-only check: no graph property to decide.
+        if matches!(input.claim, Claim::Spec { .. }) {
+            let completeness = spec_proof
+                .as_ref()
+                .map(|proof| proof.completeness.clone())
+                .unwrap_or_default();
+            let assumptions = spec_proof
+                .as_ref()
+                .map(|proof| proof.assumptions.clone())
+                .unwrap_or_default();
+            return Ok(ProofOutput {
+                status: ProofStatus::Unknown,
+                claim: input.claim.clone(),
+                evidence: Vec::new(),
+                completeness,
+                counterexample: None,
+                assumptions,
+                unused_models: Vec::new(),
+                spec: spec_proof,
+            });
+        }
+
         let (outcome, models) = kernel::claims::check_claim(
             &ir,
             &input.claim,
@@ -327,13 +384,20 @@ impl ProofChecker {
             path,
         });
 
+        // Only exploration caps mean the budget ran out; unsupported features
+        // and missing symbols are semantic gaps, not budget exhaustion.
+        let budget_exhausted = outcome
+            .incompleteness
+            .iter()
+            .any(|reason| ExplorationBudget::is_cap_reason(*reason));
+
         Ok(ProofOutput {
             status,
             claim: input.claim.clone(),
             evidence: outcome.evidence,
             completeness: CompletenessReport {
                 fully_explored: outcome.incompleteness.is_empty(),
-                budget_exhausted: !outcome.incompleteness.is_empty(),
+                budget_exhausted,
                 reasons: outcome.incompleteness,
                 paths_examined: outcome.paths_examined,
                 states_examined: outcome.states_examined,
@@ -341,6 +405,7 @@ impl ProofChecker {
             counterexample,
             assumptions: models.assumptions,
             unused_models: models.unused,
+            spec: spec_proof,
         })
     }
 }
@@ -695,5 +760,229 @@ mod tests {
         let out: ProofOutput = serde_json::from_value(json).unwrap();
         assert!(out.assumptions.is_empty());
         assert!(out.unused_models.is_empty());
+        assert!(out.spec.is_none());
+    }
+
+    // ── Phase 4: spec + straight-line symbolic execution ──
+
+    fn var(name: &str) -> Expr {
+        Expr::Var(name.into())
+    }
+
+    fn bool_expr(value: bool) -> Expr {
+        Expr::Bool(value)
+    }
+
+    fn spec_with(located_at: u32) -> Spec {
+        Spec {
+            params: vec![Param {
+                name: "x".into(),
+                sort: Sort::Int(32),
+            }],
+            ret: Sort::Unknown,
+            pre: vec![Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(0)))],
+            post: vec![Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(0)))],
+            asserts: vec![LocatedExpr {
+                at: located_at,
+                expr: Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(0))),
+                source: AssumptionSource::UserContract,
+            }],
+            calls: std::collections::BTreeMap::from([(
+                "target".to_string(),
+                CallSummary::default(),
+            )]),
+            ..Spec::default()
+        }
+    }
+
+    #[test]
+    fn spec_straight_line_emits_pre_assert_and_post() {
+        // entry, CALL_ENTER, target, CALL_EXIT, <statement at 4>, RETURN
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_CALL_ENTER,
+                200,
+                codegraph_core::MARKER_CALL_EXIT,
+                0,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec_with(4));
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        // Graph claim stays a graph claim.
+        assert_eq!(out.status, ProofStatus::Proved);
+        let proof = out.spec.expect("spec proof");
+        assert_eq!(proof.status, ProofStatus::Unknown);
+        let kinds: Vec<VcKind> = proof.vcs.iter().map(|vc| vc.kind).collect();
+        assert!(kinds.contains(&VcKind::PreCondition));
+        assert!(kinds.contains(&VcKind::Assertion));
+        assert!(kinds.contains(&VcKind::PostCondition));
+        assert!(proof.unsupported.is_empty());
+        assert!(proof.completeness.fully_explored);
+        assert!(proof
+            .outcomes
+            .iter()
+            .all(|o| o.status == ProofStatus::Unknown));
+    }
+
+    #[test]
+    fn spec_branch_emits_split_and_join_obligations() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_IF_TRUE,
+                200,
+                codegraph_core::MARKER_BRANCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec_with(2));
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert_eq!(proof.status, ProofStatus::Unknown);
+        let kinds: Vec<VcKind> = proof.vcs.iter().map(|vc| vc.kind).collect();
+        assert!(kinds.contains(&VcKind::BranchTrue));
+        assert!(kinds.contains(&VcKind::BranchFalse));
+        assert!(kinds.contains(&VcKind::BranchJoin));
+        // No branch predicate in the spec: the obligation is undecidable.
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::NoPredicate));
+        assert!(!proof.completeness.fully_explored);
+        assert!(!proof.completeness.budget_exhausted);
+    }
+
+    #[test]
+    fn spec_loop_without_invariant_is_structural_only() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_LOOP,
+                200,
+                codegraph_core::MARKER_LOOP_BACK,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec_with(2));
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert_eq!(proof.status, ProofStatus::Unknown);
+        // The loop is walked once; without a spec guard the condition is missing.
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::NoPredicate));
+    }
+
+    #[test]
+    fn spec_missing_contract_is_reported() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_CALL_ENTER,
+                200,
+                codegraph_core::MARKER_CALL_EXIT,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let mut spec = spec_with(3);
+        spec.calls.clear();
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::MissingContract));
+    }
+
+    #[test]
+    fn spec_arithmetic_keeps_vc_and_reports_unsupported() {
+        let flow = flow_with_calls(vec![100, 0, codegraph_core::MARKER_RETURN], vec![]);
+        let mut spec = spec_with(1);
+        spec.asserts[0].expr = Expr::Eq(
+            Box::new(Expr::Add(Box::new(var("x")), Box::new(Expr::Int(1)))),
+            Box::new(Expr::Int(2)),
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert!(proof.vcs.iter().any(|vc| vc.kind == VcKind::Assertion));
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::UnsupportedArithmetic));
+    }
+
+    #[test]
+    fn spec_only_claim_needs_and_uses_spec() {
+        let flow = flow_with_calls(vec![100, 0, codegraph_core::MARKER_RETURN], vec![]);
+
+        let missing = ProofInput::new(Claim::Spec { entry_id: 100 });
+        assert!(ProofChecker::new()
+            .check_with_flow(&missing, &flow)
+            .is_err());
+
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec_with(1));
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        assert_eq!(out.status, ProofStatus::Unknown);
+        assert!(out.evidence.is_empty());
+        let proof = out.spec.expect("spec proof");
+        assert_eq!(proof.status, ProofStatus::Unknown);
+        assert!(proof.vcs.iter().any(|vc| vc.kind == VcKind::PreCondition));
+    }
+
+    #[test]
+    fn spec_assert_at_unknown_position_is_rejected() {
+        let flow = flow_with_calls(vec![100, 0, codegraph_core::MARKER_RETURN], vec![]);
+        let mut spec = spec_with(99);
+        spec.asserts[0].at = 99;
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
+        assert!(ProofChecker::new().check_with_flow(&input, &flow).is_err());
+    }
+
+    #[test]
+    fn spec_boolean_proof_decodes_from_json() {
+        let value = serde_json::json!({
+            "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+            "ret": { "sort": "bool" },
+            "pre": [{ "kind": "var", "args": "x" }],
+            "post": [{ "kind": "bool", "args": true }]
+        });
+        let spec: Spec = serde_json::from_value(value).unwrap();
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].sort, Sort::Int(32));
+        assert_eq!(spec.post, vec![bool_expr(true)]);
     }
 }

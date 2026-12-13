@@ -16,11 +16,14 @@ Introduce a typed, validated expression IR for preconditions, postconditions, as
 
 | Type | Location | Status |
 |------|----------|--------|
-| `ProofStepKind` | `crates/codegraph-proof/src/lib.rs:300` | Unifies step kinds |
-| `ProofInput.claim` | `crates/codegraph-proof/src/lib.rs` | 5 variants, no arithmetic |
-| `FlowResult.chain` | `crates/codegraph-core/src/semgraph.rs` | Markers + symbol IDs |
-| `FlowCall.condition` | `crates/codegraph-core/src/semgraph.rs` | `Option<String>` — label, not predicate |
-| `z3` crate | `crates/codegraph-proof/Cargo.toml` | Optional, behind `solver-z3` |
+| `ProofStepKind` | `crates/codegraph-proof/src/lib.rs:23` | Unifies step kinds |
+| `ProofInput.claim` | `crates/codegraph-proof/src/lib.rs` | 5 graph-claim variants, no arithmetic |
+| `FlowResult.chain` | `crates/codegraph-core/src/semgraph.rs` | `u64` markers + symbol IDs (`Marker` enum, IDs 1–29) |
+| `FlowCall.condition` | `crates/codegraph-core/src/semgraph.rs` | `Option<String>` — source text label, not a predicate |
+| `CFGNodeKind` / `ProofIR` | `crates/codegraph-proof/src/ir.rs` | Pre-amendment: local enum mirroring markers; `classify_marker` misses 8 markers (see §11) |
+| `z3` crate | `crates/codegraph-proof/Cargo.toml` | Optional, behind `solver-z3`; 35 proof tests pass with and without the feature |
+
+> Note: there is no `engine.rs` and no `check_proof` free function. The public entry point is `ProofChecker::check_with_flow(&ProofInput, &FlowResult)` (`lib.rs:294`); the MCP `codegraph_proof` tool obtains the flow via `GraphApi::flow`. There is no `NodeId` type — nodes are identified by index + `chain_pos`.
 
 ## 4. Work Breakdown
 
@@ -187,8 +190,8 @@ pub async fn check_proof(input: ProofInput) -> Result<ProofOutput> {
 | `crates/codegraph-proof/src/spec.rs` | New — `Sort`, `Expr`, `Spec`, `CallSummary` |
 | `crates/codegraph-proof/src/symbolic.rs` | New — `SymbolicState`, `exec_straight_line` |
 | `crates/codegraph-proof/src/vc.rs` | New — `VerificationCondition` enum |
-| `crates/codegraph-proof/src/lib.rs` | `Claim` gains optional `spec`; `ProofInput` gains `spec`; `SolverResult` enum |
-| `crates/codegraph-proof/src/solver.rs` | New stub — `SolverResult::Unsupported(vcs)` (no `solver::check_vcs` until Phase 6) |
+| `crates/codegraph-proof/src/lib.rs` | `ProofInput` gains optional `spec`; `ProofOutput` gains `spec: Option<SpecProof>` (graph status unchanged); optional `Claim::Spec { entry_id }` for spec-only; see §11 |
+| `crates/codegraph-proof/src/ir.rs` | Pre-requisites: `Marker`-based classification, `CALL_EXIT` fix, `validate_chain` try/catch fix, branch-helper fix (see §11) |
 
 ## 6. Algorithm Detail
 
@@ -250,14 +253,235 @@ No branch splitting, no phi nodes, no loop handling — those are Phase 5.
 
 | File | Est. Lines |
 |------|------------|
-| `spec.rs` | ~400 |
-| `symbolic.rs` | ~300 |
-| `vc.rs` | ~150 |
-| `solver.rs` (stub) | ~50 |
-| `lib.rs` updates | ~100 |
-| Tests | ~400 |
-| **Total** | **~1400** |
+| `spec.rs` | ~450 |
+| `symbolic.rs` | ~350 |
+| `vc.rs` | ~200 |
+| `ir.rs` fixes (Marker, CALL_EXIT, validator, helpers) | ~150 |
+| `lib.rs` updates | ~120 |
+| Tests | ~450 |
+| **Total** | **~1700** |
 
 ---
 
-**Status**: Not started. Depends on Phase 3A gate.
+## 11. Amendments (CodeGraph review — required before coding)
+
+Verified by re-indexing with CodeGraph (226 files, 16,188 symbols) and reading
+`crates/codegraph-proof/src/{lib,ir}.rs`, `kernel/claims.rs`,
+`crates/codegraph-graph/src/flow/{types,regions,markers}.rs`. Baseline:
+`cargo test -p codegraph-proof` → 35 passed, default and `--features solver-z3`;
+clippy `-D warnings` clean in both configurations. The sections above are kept
+as the approved design; the items below **override** them where they conflict.
+
+### 11.1 `Marker` is the single source of truth (no new classification table)
+
+`codegraph_core::Marker` (IDs 1–29, `Marker::ALL`, `from_id`, `id`, `as_str`,
+`From<Marker> for TraceAction`) is already the stable contract. The proof IR
+must not re-encode it with `u64` constants. Change `CFGNodeKind` to a thin
+wrapper:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CFGNodeKind {
+    Entry,           // synthetic entry node
+    CallSite,        // callee symbol id, or 0 for an unresolved call
+    Marker(Marker),  // every control marker
+    Statement,       // other symbol references
+}
+```
+
+`normalize_flow_result` classifies with `Marker::from_id(elem)`; a non-marker
+element is `CallSite` when a `FlowCall` exists at that `chain_pos`, otherwise
+`Statement`. This automatically covers `SwitchStart`/`SwitchClose`, `Break`,
+`Continue`, `StmtEnd`, `Go`, `Defer`, `Await`, `RecCall` — all missed by the
+pre-amendment `classify_marker`. Evidence uses `Marker::as_str()` instead of a
+duplicate `marker_name`. Add a test that every `Marker::ALL` round-trips
+through `from_id(m.id())`.
+
+### 11.2 P0 pre-requisites in `ir.rs` (do these first, with regression tests)
+
+1. **`CALL_EXIT` truncation.** `MARKER_CALL_EXIT` currently maps to
+   `CFGNodeKind::Return` (`ir.rs:219`) which has no outgoing edge
+   (`ir.rs:493`), so `enumerate` terminates at the first call exit and nothing
+   after a call is reachable. Fix: `CALL_EXIT` is `Marker(CallExit)` with a
+   sequential edge; only `Marker(Return)` is terminal. `CallOrder` must iterate
+   `CallSite` nodes only (not `CALL_ENTER`). Add tests: target after a call,
+   call order after a call, branch after a call.
+2. **`validate_chain` rejects real try/catch/finally.** The extractor layout
+   is `TRY_START … TRY_END, CATCH_START … BRANCH_END, FINALLY_START …
+   FINALLY_END`, but the current validator pops the try at `TRY_END` and then
+   rejects `CATCH_START`, and it requires an `IF_TRUE` for every `BRANCH_END`.
+   Fix with a block stack (`If` / `Catch`): `BRANCH_END` closes either, and
+   catches/finally belong to the just-closed try. Add tests for try/catch,
+   try/finally, try/catch/finally, nested tries.
+3. **Branch helpers wrong for `else if` / catch.** Delete the local
+   `matching_branch_end` / `if_else_separator`; reuse
+   `codegraph_graph::flow::markers::{matching_branch_end, find_if_false}`,
+   which increments on `IF_TRUE` and `CATCH_START` only. Add tests for
+   `else if` chains and `if` inside a catch.
+
+These change graph-claim results only where the old result was caused by the
+truncation/rejection bugs. The 35 existing proof tests and 6 MCP proof tests
+must still pass.
+
+### 11.3 Spec additions (predicates and assignments are not in the graph)
+
+`FlowResult` carries no predicate expressions and no assignment nodes:
+`BranchLabel.label` is source text, `FlowCall.args` is raw source text, and
+`CFGNodeKind::Statement` has no payload. Therefore Phase 4/5 obligations that
+need a condition or an update must come from the spec, with provenance.
+Add to `Spec` (Phase 5 reuses the same fields):
+
+```rust
+pub struct Param { pub name: String, pub sort: Sort }
+pub struct LocatedExpr { pub at: u32, pub expr: Expr, pub source: AssumptionSource }
+
+pub struct Spec {
+    pub params: Vec<Param>,
+    pub ret_sort: Sort,
+    pub pre: Vec<Expr>,
+    pub post: Vec<Expr>,
+    pub asserts: Vec<LocatedExpr>,            // at = chain_pos of the assert node
+    pub branch_conditions: Vec<LocatedExpr>,  // at = IF_TRUE / SWITCH_CASE (Phase 5)
+    pub loop_conditions: Vec<LocatedExpr>,    // at = LOOP (Phase 5)
+    pub calls: BTreeMap<String, CallSummary>,
+    pub source: AssumptionSource,
+}
+```
+
+Rules:
+
+- A missing branch/loop condition yields `NoPredicate`; never parse the label
+  text as a predicate. A branch condition whose `at` is not a branch node is a
+  validation error.
+- `CallSummary` gains `params: Vec<Param>` so pre/post can be substituted with
+  actual arguments. Arguments are raw source text: map a plain identifier
+  (`x`, `self.x`) to a variable; anything else is `UnsupportedCallArguments`.
+  Reuse `codegraph_core::EffectType` for `effects`; do not invent `EffectKind`.
+- `Sort` validation: `Int` width in `1..=128`, `BitVec` width in `1..=64`,
+  `ConstInt` range-checked against its sort, comparison operands must share a
+  sort, arithmetic is `Int` only in Phase 4, bitwise is `BitVec` only. Add
+  `Sort::Unknown` (or `Expr::Unknown { sort, reason }`) for opaque values so
+  unsupported code stays representable instead of failing deserialization.
+  Represent `Load`/`Store`/`Forall`/`Exists` as explicit unsupported
+  expressions rather than commenting them out.
+- Use `BTreeMap` for `calls` and `SymbolicState` env so VC order is
+  deterministic. `Spec.source` defaults to `UserContract` for the library API;
+  when the spec arrives via MCP the tool must override it to
+  `LlmInferredModel` (same rule as Phase 3A models), so Phase 6 can never
+  `Proved` from an LLM-inferred predicate. Record spec provenance in
+  `SpecProof.assumptions`.
+- `Expr::sort()` returns `Result<Sort, SpecError>`; validation errors (bad
+  width, sort mismatch, assert at a non-node, duplicate `at`) are `Err(...)`
+  from `check_with_flow`. Unsupported-but-representable features are **not**
+  errors: they become `Unknown` with an `UnsupportedFeature`.
+
+### 11.4 API integration (do not merge graph and spec status)
+
+```rust
+pub struct ProofInput {
+    pub claim: Claim,
+    pub budget: Option<ExplorationBudget>,
+    pub file: Option<String>,
+    pub environment_models: Vec<EnvironmentModel>,
+    #[serde(default)] pub spec: Option<Spec>,
+}
+
+pub struct ProofOutput {
+    pub status: ProofStatus,   // graph claim only — unchanged behaviour
+    // ... existing fields ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<SpecProof>,
+}
+
+pub struct SpecProof {
+    pub status: ProofStatus,               // Unknown in Phases 4–5
+    pub vcs: Vec<VerificationCondition>,
+    pub outcomes: Vec<VcOutcome>,
+    pub unsupported: Vec<UnsupportedFeature>,
+    pub assumptions: Vec<Assumption>,
+    pub completeness: CompletenessReport,
+}
+```
+
+`Claim` stays the five graph claims. For a spec-only check, add
+`Claim::Spec { entry_id }` (spec still lives in `ProofInput.spec`); the MCP
+`codegraph_proof` schema gains the `spec` property and that variant. Do not
+merge statuses: a graph `Refuted` plus a spec `Unknown` stays `Refuted` in
+`status` and `Unknown` in `spec.status`.
+
+### 11.5 Reasons and completeness semantics
+
+Extend `IncompletenessReason` with unit variants (keep it `Copy`):
+`UnsupportedArithmetic`, `UnsupportedBitVector`, `UnsupportedMemory`,
+`UnsupportedQuantifier`, `UnsupportedBranch`, `UnsupportedLoop`,
+`UnsupportedSwitch`, `UnsupportedException`, `UnresolvedCall`,
+`MissingContract`, `NoPredicate`, `IndeterminateHandler`, `SolverUnavailable`,
+`MissingSymbol`. Update `description()` for each.
+
+Fix the derivation in `check_with_flow`:
+
+```rust
+let budget_exhausted = outcome.incompleteness.iter().any(|r| matches!(r,
+    IncompletenessReason::StateCap | IncompletenessReason::StepCap
+    | IncompletenessReason::DepthCap | IncompletenessReason::LoopCap));
+```
+
+Unsupported reasons must not be reported as budget exhaustion.
+`CompletenessReport.fully_explored` stays `false` whenever any reason is
+present. Also replace the misleading `Missing target → StateCap` in
+`kernel/claims.rs` with `MissingSymbol`.
+
+### 11.6 Executor scope for Phase 4
+
+`symbolic::verify(&ProofIR, &Spec)` walks sequential / `CallSite` /
+`Marker(CallEnter|CallExit)` edges. It binds `into_var` to the call result
+(fresh `$call@<chain_pos>` when unnamed), emits located assertions, `CallPre`
+for a known summary, and assumes the summary postcondition; a missing summary
+is `MissingContract`, an unresolved callee without a summary is
+`UnresolvedCall`. At `Marker(Return)` it emits `PostCondition`. Encountering
+`IfTrue`, `Loop`, `Switch*`, `Throw`, `Try*`, `Catch*`, `Finally*`, `Go`,
+`Defer`, `Await` stops the straight-line walk with an `Unsupported` outcome
+(Phase 5 handles them). Arithmetic/bitwise/memory/quantifier expressions
+still produce their VC (with the goal intact) plus an `Unsupported` outcome —
+they are never `Err` and never `Proved`/`Refuted`.
+
+No `solver.rs` stub: Phase 4 returns `VcOutcome::Unsupported` /
+`VcOutcome::Unknown` directly; Phase 6 introduces the solver trait.
+
+### 11.7 Tests
+
+- Existing: 35 proof tests + 6 MCP proof tests stay green (default and
+  `solver-z3`); `proof_output_decodes_without_new_fields` covers `spec` absent.
+- New: IR regressions from 11.2; `Marker::ALL` round-trip; sort validation and
+  substitution; straight-line VCs for pre/assert/call/post; unsupported
+  arithmetic/memory/quantifier/branch/loop/switch; missing contract;
+  unresolved call; `SpecProof.status == Unknown` in both feature configs.
+
+---
+
+**Status**: DONE (Phase 4) — implemented with §11 amendments on 2026-12-13.
+
+### Verification (Phase 4)
+
+Commands run from the workspace root:
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all` | clean |
+| `cargo clippy -p codegraph-proof --all-targets -- -D warnings` | clean |
+| `cargo clippy -p codegraph-proof --all-targets --features solver-z3 -- -D warnings` | clean |
+| `cargo test -p codegraph-proof` | 55 passed (default) |
+| `cargo test -p codegraph-proof --features solver-z3` | 55 passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test --workspace --no-fail-fast` | all pass except the 4 pre-existing `storage::redis::tests::*` failures (no Redis server) |
+| `cargo test -p codegraph-mcp proof` | 7 passed |
+
+Implemented: `Marker`-based `CFGNodeKind { Entry, CallSite, Marker(Marker), Statement }`;
+`CALL_EXIT` is sequential and only `Marker(Return)` is terminal; `validate_chain`
+accepts real try/catch/finally and rejects unknown marker ids; branch helpers are
+the graph's `matching_branch_end`/`find_if_false` (re-exported from
+`codegraph-graph`). New `spec.rs`, `vc.rs`, `symbolic.rs`; `ProofInput.spec`,
+`ProofOutput.spec: Option<SpecProof>`, `Claim::Spec { entry_id }`; all spec statuses
+stay `Unknown` with `SolverUnavailable` or a specific unsupported reason. The MCP
+tool exposes `spec`, forces its provenance to `llmInferredModel`, and reports the
+spec result separately from the graph claim.

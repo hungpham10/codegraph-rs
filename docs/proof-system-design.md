@@ -1,7 +1,9 @@
 # Proof System Design on CodeGraph Sandbox
 
-> **Status**: Design proposal — not yet implemented.
+> **Status**: Design proposal (original). Implemented phases are tracked in `plans/README.md`.
 > **Based on**: Exploration of `codegraph-sboxes` (JIT symbolic execution sandbox) and `codegraph-core` chain IR.
+>
+> **Implementation status (2026-12)**: Phases 0, 1, 2, 3 and 3A of the `plans/` series are done — `crates/codegraph-proof` (graph kernel, `check_with_flow`, environment models), flow completeness metadata, and the `codegraph_proof` MCP tool. Phases 4–5 are **amended and ready to implement** (see the Amendments sections in `plans/04-spec-ir-symbolic.md` §11 and `plans/05-branches-loops-contracts.md` §11): `codegraph_core::Marker` is the single source of truth for control markers, spec-supplied branch/loop predicates and updates make obligations sound, and spec verdicts stay `Unknown` until the Phase 6 Z3 layer. The week-based outline in §8 below is the original proposal timeline, not the current plan.
 
 ---
 
@@ -295,7 +297,7 @@ This **closes the loop**: SMT finds a counterexample → replay in JIT sandbox w
 - [ ] Handle: `LOOP`/`LOOP_BACK` (invariant entry/preservation)
 - [ ] Handle: `RETURN` (postcondition check)
 - [ ] Handle: `CALL` (contract assumption)
-- [ ] Handle: `SWITCH_CASE`/`SWITCH_END`
+- [ ] Handle: `SWITCH_CASE`/`SWITCH_CLOSE` (`SWITCH_END` ends one case; `SWITCH_CLOSE` joins)
 
 ### Phase 3: SMT Integration (Week 3-4)
 - [ ] Implement `SMTBackend::prove` for each VC kind

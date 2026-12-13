@@ -8,7 +8,7 @@ This directory contains detailed implementation documents for each phase of the 
 00 — Semantics & Soundness Gate (DONE)
    |
    v
-01 — Proof Kernel (PARTIAL — IR normalization only)
+01 — Proof Kernel (DONE)
    |
    v
 02 — Flow API Integration
@@ -47,8 +47,8 @@ This directory contains detailed implementation documents for each phase of the 
 | 02 | `02-flow-api-integration.md` | ✅ Done | `crates/codegraph-graph/src/flow/`, `crates/codegraph-api/src/lib.rs` |
 | 03 | `03-mcp-tool.md` | ✅ Done | `crates/codegraph-graph/src/flow/`, `crates/codegraph-mcp/src/tools.rs` |
 | 3A | `03a-environment-models.md` | ✅ Done | `crates/codegraph-proof/src/lib.rs`, `kernel/claims.rs`, `crates/codegraph-mcp/src/tools.rs` |
-| 04 | `04-spec-ir-symbolic.md` | ❌ Not started | `crates/codegraph-proof/src/spec.rs`, `symbolic.rs`, `vc.rs` |
-| 05 | `05-branches-loops-contracts.md` | ❌ Not started | `crates/codegraph-proof/src/kernel/claims.rs` |
+| 04 | `04-spec-ir-symbolic.md` | ✅ Done (2026-12-13) | `crates/codegraph-proof/src/spec.rs`, `symbolic.rs`, `vc.rs`, `ir.rs` (Marker/P0 fixes) |
+| 05 | `05-branches-loops-contracts.md` | ✅ Done (2026-12-13) | `crates/codegraph-proof/src/symbolic.rs`, `spec.rs`, `vc.rs` (`kernel/claims.rs` unchanged) |
 | 06 | `06-z3-constraint-layer.md` | ❌ Not started | `crates/codegraph-proof/src/solver/` |
 | 07 | `07-counterexample-replay.md` | ❌ Not started | `crates/codegraph-proof/src/replay.rs`, `crates/codegraph-sboxes/` |
 | 08 | `08-advanced-semantics.md` | ❌ Not started | (backlog) |
@@ -60,8 +60,8 @@ Every phase must pass these gates before the next begins:
 
 1. **fmt** — `cargo fmt --all`
 2. **clippy** — `cargo clippy --workspace --all-targets -- -D warnings`
-3. **workspace tests** — `cargo test --workspace` (147 pass; 4 Redis failures expected without server)
-4. **focused tests** — `cargo test -p codegraph-proof` and `cargo test -p codegraph-graph --test trace_flow_tests`
+3. **workspace tests** — `cargo test --workspace` (4 Redis failures expected without server; confirm standalone)
+4. **focused tests** — `cargo test -p codegraph-proof`, `cargo test -p codegraph-proof --features solver-z3`, `cargo test -p codegraph-graph --test trace_flow_tests`, and `cargo test -p codegraph-mcp proof`
 5. **algorithm review** — before Phase 4, Phase 6, Phase 8
 6. **MCP contract review** — before Phase 3
 
@@ -82,7 +82,8 @@ Every phase must pass these gates before the next begins:
 
 ## Shared Conventions
 
-- **Marker IDs** (1-29) and serialized types are a stable contract — never renumber.
+- **Marker IDs** (1-29) and serialized types are a stable contract — never renumber. `codegraph_core::Marker` is the single source of truth for control markers; the proof IR wraps it (`CFGNodeKind::Marker(Marker)`) instead of copying `u64` constants.
+- **Amended plans**: Phases 4–5 were amended after a CodeGraph review (`04` §11, `05` §11): `Marker`-based IR, `CALL_EXIT`/`validate_chain`/branch-helper P0 fixes first, spec-supplied predicates and loop updates, `ProofInput.spec`/`ProofOutput.spec` separate from the graph status, `kernel/claims.rs` unchanged in Phase 5, and all spec verdicts `Unknown` until Phase 6.
 - **Three-valued result**: every proof outcome is `proved` | `refuted` | `unknown` with an explicit reason.
 - **Incompleteness is first-class**: path caps, loop caps, state/step/depth caps, caller-depth caps, cross-function throw limits, unresolved symbols, missing contracts, abstracted recursion, unsupported markers, stale indexes, and lack of predicates are all explicit reasons.
 - **No runtime arithmetic claims**: the graph proves structural properties only until Phase 4+.
