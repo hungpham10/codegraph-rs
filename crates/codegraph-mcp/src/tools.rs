@@ -32,8 +32,8 @@ mod rerank_tests;
 #[path = "proof_tests.rs"]
 mod proof_tests;
 
-struct ToolDef {
-    name: &'static str,
+pub struct ToolDef {
+    pub name: &'static str,
     desc: &'static str,
     schema: Value,
 }
@@ -95,7 +95,7 @@ pub fn canonical_name(name: &str) -> &'static str {
     Box::leak(name.to_string().into_boxed_str())
 }
 
-fn tool_defs() -> Vec<ToolDef> {
+pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         tool(
             "codegraph_symbol",

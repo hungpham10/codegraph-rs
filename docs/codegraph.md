@@ -36,6 +36,7 @@ file-reading subtask — codegraph IS the index.
 | composed context for a symbol/topic | `codegraph_context` |
 | who calls library call `foo`? | `codegraph_references` |
 | methods/fields of class X | `codegraph_graphcode_class` |
+| check a graph-property claim (reachability, guards, call order) | `codegraph_proof` |
 | list all classes/interfaces/enums | `codegraph_graphcode_list_types` (`kind`: class\|interface\|enum) |
 | params/locals of function X | `codegraph_graphcode_function_scope` |
 | symbols annotated `@X` | `codegraph_graphcode_search_by_annotation` |
@@ -46,6 +47,43 @@ file-reading subtask — codegraph IS the index.
 | MR impact (draft) | `codegraph_graphcode_diff` |
 | MR before/after trace compare | `codegraph_graphcode_diff_simulate` |
 | ref vs working-tree trace compare | `codegraph_graphcode_origin_simulate` |
+
+## Proof — `codegraph_proof`
+
+Check a structural claim about the indexed flow graph. The tool takes a single claim envelope `{kind, data}` and returns `proved`, `refuted`, or `unknown` with evidence, counterexample path, and a completeness report. The spec result (functional verification) is reported separately and stays `unknown` until the solver phase.
+
+**Supported claims (PascalCase kinds):**
+
+| Kind | Data fields | Meaning |
+|---|---|---|
+| `GuardedReachability` | `entry_id`, `target_id`, `guard_ids: u64[]` | Every path from entry to target passes through at least one guard. |
+| `NoUnauthorizedReach` | `entry_id`, `sensitive_ids: u64[]`, `authorized_guard_ids: u64[]` | No path reaches any sensitive call without passing an authorized guard. |
+| `Reachable` | `entry_id`, `target_id` | Target is reachable from entry. |
+| `Unreachable` | `entry_id`, `target_id` | Target is not reachable from entry. |
+| `CallOrder` | `entry_id`, `target_id`, `required_order: u64[]` | Every path to target calls the required symbols in order. |
+| `Spec` | `entry_id` | Functional spec verification; requires `spec` in input. |
+
+**Input shape:**
+
+```json
+{
+  "claim": { "kind": "GuardedReachability", "data": { "entry_id": 100, "target_id": 200, "guard_ids": [150] } },
+  "budget": { "max_states": 10000, "max_steps": 5000, "max_depth": 5, "max_loop_iter": 1 },
+  "file": "src/auth.rs",
+  "environment_models": [{ "callee": "external_lib", "may_throw": false }],
+  "spec": { ... }
+}
+```
+
+**Verdict interpretation:**
+
+| Status | Meaning | Action |
+|---|---|---|
+| `proved` | Claim holds for all explored paths; cite `evidence`. | Accept. |
+| `refuted` | A bypass exists; `counterexample.path` shows the exact file:line sequence. | **Blocking finding**. |
+| `unknown` | Graph/budget cannot decide; `completeness.reasons` lists why (e.g., `StateCap`, `MissingContract`, `UnresolvedCall`). | **Review finding** — not a pass. Resolve or accept risk. |
+
+**Never** treat `unknown` as `proved`. If the author intended a guarantee, the gap must be resolved before merge.
 
 ## Document & binary graphs
 Document tools are `codegraph_graphdoc_*` (ingest file/dir, search, search_value,

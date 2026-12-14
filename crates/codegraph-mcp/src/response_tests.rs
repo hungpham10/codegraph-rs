@@ -164,6 +164,71 @@ fn every_registered_tool_advertises_output_controls() {
     }
 }
 
+#[test]
+fn skill_tool_references_exist_in_registry() {
+    // Collect all tool names referenced in skills/**/SKILL.md
+    let skill_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("skills");
+    let mut referenced = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(&skill_dir).expect("skills dir") {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            let skill_file = entry.path().join("SKILL.md");
+            if skill_file.exists() {
+                let content = std::fs::read_to_string(&skill_file).unwrap();
+                for line in content.lines() {
+                    // Match codegraph_<tool_name> patterns that look like tool calls
+                    // Use a simple regex to find tool references
+                    if let Some(start) = line.find("codegraph_") {
+                        let rest = &line[start..];
+                        // Find the word boundary after codegraph_xxx_yyy (at least two underscores)
+                        let end = rest
+                            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .unwrap_or(rest.len());
+                        let candidate = &rest[..end];
+                        // Only add if it looks like a full tool name (contains at least two underscores after codegraph_)
+                        // e.g., codegraph_graphbin_list, codegraph_graphdoc_search
+                        // This excludes generic references like codegraph_graphdoc_* or codegraph_graphbin_*
+                        if candidate.matches('_').count() >= 2 {
+                            // Exclude wildcard/family references
+                            if !candidate.ends_with('_') && !candidate.ends_with("*") {
+                                referenced.insert(candidate.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect all registered tool names from tool_defs() (without codegraph__ prefix)
+    let tool_defs = tools::tool_defs();
+    let registered: std::collections::HashSet<_> = tool_defs.iter().map(|d| d.name).collect();
+
+    // Check that every referenced tool exists in the registry
+    for tool in &referenced {
+        if !registered.contains(tool.as_str()) {
+            panic!("Skill references unknown tool: {tool} (registered: {registered:?})");
+        }
+    }
+
+    // Also check the reverse: tools that are in registry but not documented in any skill (optional warning)
+    // We don't fail on this, but it's useful info
+    let mut undocumented = Vec::new();
+    for tool in &registered {
+        if !referenced.contains(*tool) {
+            undocumented.push((*tool).to_string());
+        }
+    }
+    if !undocumented.is_empty() {
+        eprintln!("Tools not referenced in any skill: {undocumented:?}");
+    }
+}
+
 #[tokio::test]
 async fn server_routes_share_formatting_and_overrides() {
     let dir = tempfile::tempdir().unwrap();

@@ -64,6 +64,11 @@ For each component to implement:
 
 ## Gotchas
 
-- The document graph and code graph are separate datasets — `codegraph_graphdoc_*` never sees source code, `codegraph_search_symbol` never sees the design.
+- The document graph and code graph are separate datasets — the `codegraph_graphdoc_*` tool family never sees source code, `codegraph_search_symbol` never sees the design.
 - `figma export` output can be large; prefer `list-components` for inventory and targeted `graphdoc_search` over dumping the whole JSON into context.
 - Node ids in the document graph are per-ingest; re-ingesting invalidates old ids.
+
+> **Proof claims**: The `codegraph_proof` tool checks structural graph properties
+> (reachability, guards, call order) over the *indexed source code*. It does not
+> verify UI rendering, binary semantics, or runtime arithmetic. Claims about
+> frontend behavior or binary execution are outside its scope.

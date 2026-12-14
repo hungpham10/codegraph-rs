@@ -14,10 +14,27 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 2. codegraph_context   {query: "..."}                    # symbol + callers + callees in one call
 3. codegraph_search_symbol / codegraph_symbol           # locate + signature
 4. codegraph_callers / codegraph_callees / codegraph_impact   # upstream / downstream / blast radius
-   ... edit code ...
-5. codegraph_index {}                                    # re-index only when you need fresh data
-6. codegraph_flow / codegraph_search_flow                # verify control flow after the edit
+
+5. **Formulate** the claim the change should satisfy:
+   - "Every path to X passes through Y"
+   - "No path reaches Z without A"
+
+6. **Prove** it:
+   `codegraph_proof { "claim": { ... } }`
+   - `proved` → you're good to edit
+   - `refuted` → your mental model is wrong; re-inspect
+   - `unknown` → you're missing a contract or hit a budget; fix or accept
+
+7. ... edit code ...
+
+8. codegraph_index {}                                    # re-index only when you need fresh data
+
+9. **Re-prove** to confirm the property still holds.
+
+10. codegraph_flow / codegraph_search_flow               # verify control flow after the edit
 ```
+
+> **Note**: The proof tool never mutates the index. It only reads. Re-index after your edits if you need fresh results.
 
 ### Tool cheatsheet
 

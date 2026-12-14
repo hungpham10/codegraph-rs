@@ -5,7 +5,7 @@ description: Analyze compiled binaries with CodeGraph's binary graph — use whe
 
 # Reverse Engineering Binaries with CodeGraph
 
-CodeGraph maintains a separate **binary graph** dataset (extracted via radare2 during indexing, feature `binary`). Query it with the `codegraph_graphbin_*` tools — these search the binary dataset, independent from source-code symbols.
+CodeGraph maintains a separate **binary graph** dataset (extracted via radare2 during indexing, feature `binary`). Query it with the `codegraph_graphbin_list` and `codegraph_graphbin_addr` tools — these search the binary dataset, independent from source-code symbols.
 
 ## Prerequisite: the binary must be indexed
 
@@ -13,7 +13,7 @@ Binaries are discovered and extracted when the workspace is indexed (orchestrato
 
 1. `codegraph_init {"path": "<workspace containing the binary>"}`
 2. `codegraph_index {}` — this is where extraction actually runs (radare2 must be on PATH).
-3. Confirm with `codegraph_graphbin_stats` — it reports symbol/entrypoint/import/export counts and which binaries were indexed. If all zeros, the binary wasn't scanned (check extension, location, and that the build has feature `binary`).
+3. Confirm with `codegraph_status` — it reports symbol/entrypoint/import/export counts and which binaries were indexed. If all zeros, the binary wasn't scanned (check extension, location, and that the build has feature `binary`).
 
 ## Anchoring: start from entrypoints, not grep
 
@@ -28,7 +28,7 @@ codegraph_graphbin_list {"flag": "jni"}                     # JNI symbols (Andro
 codegraph_graphbin_list {"flag": "import", "kind": "Function", "limit": 100, "offset": 0}
 codegraph_graphbin_list {"addr": 4198400}                   # O(1) lookup at a virtual address (start address exact match)
 codegraph_graphbin_list {"flag": "entrypoint"}              # entrypoints of one binary (or all)
-codegraph_graphbin_stats {}                                 # overview: what got indexed (alias for codegraph_status)
+codegraph_status {}                                 # overview: what got indexed
 ```
 
 - Results come back in two sections: `code` (source index hits) and `binary` (binary graph hits) when searching with `codegraph_search_symbol` and `source: "all"`. Use `source: "binary"` to restrict to binary symbols only.
@@ -36,7 +36,7 @@ codegraph_graphbin_stats {}                                 # overview: what got
 
 ## Typical analysis flow
 
-1. `codegraph_graphbin_stats` → what binaries and symbol classes exist.
+1. `codegraph_status` → what binaries and symbol classes exist.
 2. `codegraph_graphbin_list {flag: "entrypoint"}` → anchor list.
 3. From an entrypoint symbol, switch to the source-side tools (`codegraph_flow`, `codegraph_callers`) when the binary was built from indexed sources — the shared symbol space lets you trace chains across both datasets.
 4. `codegraph_graphbin_list {"addr": ...}` to resolve any address you encounter.
@@ -46,3 +46,8 @@ codegraph_graphbin_stats {}                                 # overview: what got
 - Requires `radare2` on PATH for extraction.
 - Results are a snapshot, same as the source index — re-run `codegraph_index` after adding/replacing a binary.
 - `codegraph_graphbin_list` is paginated: use `offset`/`order` (`name` | `addr` | `id`) for large binaries.
+
+> **Proof claims**: The `codegraph_proof` tool checks structural graph properties
+> (reachability, guards, call order) over the *indexed source code*. It does not
+> verify UI rendering, binary semantics, or runtime arithmetic. Claims about
+> frontend behavior or binary execution are outside its scope.

@@ -25,6 +25,44 @@ Use `codegraph_references {query: "dangerous_lib_call"}` to find every call site
 
 For a dangerous **target** function, enumerate every path that can reach it with `codegraph_explore_flow {target_id}` — it returns all caller→target paths with call/return/throw/branch info. Defaults: `max_depth: 5` (caller hops), `max_paths: 50`, `max_loop_iter: 1` (loop body runs once — raise only if you must audit repeated iterations). For a structured verdict, pass the same guard/target ids to `codegraph_proof` with a `GuardedReachability` or `NoUnauthorizedReach` claim. Unvalidated-input review = for each returned path, check where the guard (if any) sits relative to the entry.
 
+### Mandatory Proof Claims for Security Review
+
+For every sensitive operation (SQL execution, HTTP call, file write, crypto, auth decision):
+
+1. **Guarded Reachability**: Every path to the sensitive call passes through the
+   authorization guard.
+
+   ```json
+   codegraph_proof {
+     "claim": {
+       "kind": "GuardedReachability",
+       "data": { "entry_id": <app_entry>, "target_id": <sensitive_call>, "guard_ids": [<auth_check>] }
+     }
+   }
+   ```
+
+2. **No Unauthorized Reach**: No path reaches the sensitive call without passing
+   through at least one authorized guard.
+
+   ```json
+   codegraph_proof {
+     "claim": {
+       "kind": "NoUnauthorizedReach",
+       "data": { "entry_id": <app_entry>, "sensitive_ids": [<sensitive_call>], "authorized_guard_ids": [<auth_check_1>, <auth_check_2>] }
+     }
+   }
+   ```
+
+**Interpretation:**
+
+| Verdict | Action |
+|---------|--------|
+| `proved` | Property holds; cite the evidence in the review. |
+| `refuted` | **Blocking finding**. The `counterexample.path` shows the exact bypass. |
+| `unknown` | **Review finding**. The `completeness.reasons` list why (e.g., `MissingContract` on an external auth library). The author must either provide a contract or accept the risk. |
+
+**Never** treat `unknown` as a pass for a security property.
+
 ## 2. Simulate with `codegraph_graphcode_sandbox`
 
 Run a function's compiled flow with mocks for callees:

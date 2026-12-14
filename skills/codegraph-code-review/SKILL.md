@@ -15,7 +15,30 @@ Use CodeGraph to turn a raw diff into a structural review: which symbols changed
 3. For each touched symbol: codegraph_impact {node}           # who transitively depends on it
 4. codegraph_flow {node: <changed function>}                  # branches/guards around the change
 5. codegraph_mermaid {node, kind: "impact"|"callers"}         # render a diagram for the review comment
-6. Report findings, citing file:line from the diff report
+6. **Verify with proof tool** — If the change is supposed to satisfy a graph property
+   (e.g., "every path to `auth_check` passes through `validate_token"`),
+   formulate the claim and run:
+
+   ```json
+   codegraph_proof {
+     "claim": {
+       "kind": "GuardedReachability",
+       "data": { "entry_id": 100, "target_id": 200, "guard_ids": [150] }
+     }
+   }
+   ```
+
+   Read the verdict:
+   - `proved` — the property holds for all explored paths; cite the evidence.
+   - `refuted` — a bypass path exists; the `counterexample.path` shows the exact
+     file:line sequence that violates the claim. This is a **blocking finding**.
+   - `unknown` — the graph or budget cannot decide; the `completeness.reasons`
+     list why (e.g., `StateCap`, `MissingContract`). This is a **review finding**,
+     not a pass.
+
+   **Do not** treat `unknown` as `proved`. If the author intended a guarantee,
+   the gap must be resolved before merge.
+7. Report findings, citing file:line from the diff report
 ```
 
 ### What `codegraph_graphcode_diff` reports
@@ -36,7 +59,8 @@ Pass the full multi-file diff; added/removed/renamed files and `\ No newline at 
   1. Correctness of the diff itself (read the files).
   2. Hidden dependents (`codegraph_impact`) the author may not have considered.
   3. Control-flow placement: does the change run on every loop iteration / only in the error branch?
-  4. Contract-sensitive edits: marker ids and serialized types must not be renumbered (check the repo's conventions doc if present).
+  4. **Proof check**: does the change satisfy the intended graph property? (`codegraph_proof`)
+  5. Contract-sensitive edits: marker ids and serialized types must not be renumbered (check the repo's conventions doc if present).
 - Cite findings as `file:line` from the diff and the touched-symbol list, not from memory.
 
 ### Example calls
