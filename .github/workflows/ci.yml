@@ -55,6 +55,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p codegraph-graph --features postgres,mysql,redis --tests -- -D warnings
 
+  # Opt-in Z3 constraint layer (Phase 6). The default workspace build has no
+  # native Z3 dependency; this job installs libz3 and exercises `solver-z3`.
+  proof-z3:
+    name: proof (z3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test with Z3 backend
+        run: cargo test -p codegraph-proof --features solver-z3
+      - name: Test MCP proof with Z3 backend
+        run: cargo test -p codegraph-mcp --features solver-z3 proof
+      - name: Clippy with Z3 backend
+        run: cargo clippy -p codegraph-proof --all-targets --features solver-z3 -- -D warnings
+
   clippy-windows:
     name: clippy (windows)
     needs: web

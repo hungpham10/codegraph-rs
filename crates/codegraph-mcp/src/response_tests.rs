@@ -138,9 +138,9 @@ fn minimal_format_name_round_trips() {
 #[test]
 fn every_registered_tool_advertises_output_controls() {
     let tools = tools::rmcp_tools();
-    // Visible tools after Phase 1 merge: 44 - 6 = 38 expected, but actual is 39
-    // (one extra due to graphdoc_patterns being new visible while 7 hidden)
-    assert_eq!(tools.len(), 39);
+    // 38 visible tools after Phase 3: one merged flow tool, no hidden aliases,
+    // and `codegraph_proof` added.
+    assert_eq!(tools.len(), 38);
     for tool in tools {
         let props = &tool.input_schema["properties"];
         assert!(props.get("detail").is_some(), "{}", tool.name);
@@ -165,48 +165,68 @@ fn every_registered_tool_advertises_output_controls() {
 }
 
 #[test]
-fn hidden_aliases_still_routable() {
-    // Aliases are hidden from list but still callable
-    for alias in [
-        "codegraph_explore_flow_paths",
-        "codegraph_graphcode_stats",
-        "codegraph_graphdoc_stats",
-        "codegraph_graphbin_stats",
-        "codegraph_graphdoc_ingest_dir",
-        "codegraph_graphdoc_mine_patterns",
-        "codegraph_graphdoc_list_patterns",
-    ] {
-        assert!(tools::is_known_tool(alias), "alias {alias} should be known");
+fn skill_tool_references_exist_in_registry() {
+    // Collect all tool names referenced in skills/**/SKILL.md
+    let skill_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("skills");
+    let mut referenced = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(&skill_dir).expect("skills dir") {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            let skill_file = entry.path().join("SKILL.md");
+            if skill_file.exists() {
+                let content = std::fs::read_to_string(&skill_file).unwrap();
+                for line in content.lines() {
+                    // Match codegraph_<tool_name> patterns that look like tool calls
+                    // Use a simple regex to find tool references
+                    if let Some(start) = line.find("codegraph_") {
+                        let rest = &line[start..];
+                        // Find the word boundary after codegraph_xxx_yyy (at least two underscores)
+                        let end = rest
+                            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .unwrap_or(rest.len());
+                        let candidate = &rest[..end];
+                        // Only add if it looks like a full tool name (contains at least two underscores after codegraph_)
+                        // e.g., codegraph_graphbin_list, codegraph_graphdoc_search
+                        // This excludes generic references like codegraph_graphdoc_* or codegraph_graphbin_*
+                        if candidate.matches('_').count() >= 2 {
+                            // Exclude wildcard/family references
+                            if !candidate.ends_with('_') && !candidate.ends_with("*") {
+                                referenced.insert(candidate.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    // Check each alias maps to its canonical
-    assert_eq!(
-        tools::canonical_name("codegraph_explore_flow_paths"),
-        "codegraph_explore_flow"
-    );
-    assert_eq!(
-        tools::canonical_name("codegraph_graphcode_stats"),
-        "codegraph_status"
-    );
-    assert_eq!(
-        tools::canonical_name("codegraph_graphdoc_stats"),
-        "codegraph_status"
-    );
-    assert_eq!(
-        tools::canonical_name("codegraph_graphbin_stats"),
-        "codegraph_status"
-    );
-    assert_eq!(
-        tools::canonical_name("codegraph_graphdoc_ingest_dir"),
-        "codegraph_graphdoc_ingest"
-    );
-    assert_eq!(
-        tools::canonical_name("codegraph_graphdoc_mine_patterns"),
-        "codegraph_graphdoc_patterns"
-    );
-    assert_eq!(
-        tools::canonical_name("codegraph_graphdoc_list_patterns"),
-        "codegraph_graphdoc_patterns"
-    );
+
+    // Collect all registered tool names from tool_defs() (without codegraph__ prefix)
+    let tool_defs = tools::tool_defs();
+    let registered: std::collections::HashSet<_> = tool_defs.iter().map(|d| d.name).collect();
+
+    // Check that every referenced tool exists in the registry
+    for tool in &referenced {
+        if !registered.contains(tool.as_str()) {
+            panic!("Skill references unknown tool: {tool} (registered: {registered:?})");
+        }
+    }
+
+    // Also check the reverse: tools that are in registry but not documented in any skill (optional warning)
+    // We don't fail on this, but it's useful info
+    let mut undocumented = Vec::new();
+    for tool in &registered {
+        if !referenced.contains(*tool) {
+            undocumented.push((*tool).to_string());
+        }
+    }
+    if !undocumented.is_empty() {
+        eprintln!("Tools not referenced in any skill: {undocumented:?}");
+    }
 }
 
 #[tokio::test]
@@ -224,12 +244,7 @@ async fn server_routes_share_formatting_and_overrides() {
     );
     assert!(!init.contains('\n'));
     assert_eq!(server.session.detail().await, DetailLevel::Minimal);
-    for name in [
-        "codegraph_status",
-        "codegraph_graphcode_stats",
-        "codegraph_graphdoc_stats",
-        "codegraph_query_usage_report",
-    ] {
+    for name in ["codegraph_status", "codegraph_query_usage_report"] {
         let compact = text(server.run_tool(name, json!({})).await.unwrap());
         assert!(!compact.contains('\n'), "{name}: {compact}");
         serde_json::from_str::<Value>(&compact).unwrap();
@@ -303,4 +318,113 @@ async fn server_routes_share_formatting_and_overrides() {
             .unwrap(),
         ToolOutput::Error(_)
     ));
+}
+
+/// Completeness metadata must survive both output styles: a capped result
+/// reports `complete: false` plus its reasons, and an uncapped one says true.
+#[test]
+fn completeness_survives_formatting() {
+    for style in [OutputStyle::Minimal, OutputStyle::Medium] {
+        let capped = json!({
+            "entry": 100,
+            "status": {"Partial": {"reason": "PathCap"}},
+            "completeness": {
+                "limits": {"max_states": 10, "max_steps": 20, "max_depth": 4, "max_loop_iter": 1, "max_paths": 1, "hit": ["PathCap"]},
+                "complete": false,
+                "reasons": ["PathCap"]
+            }
+        });
+        let out = tools::format_response("/repo", &capped.to_string(), DetailLevel::Minimal, style)
+            .unwrap();
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            result["completeness"]["complete"],
+            json!(false),
+            "style {style:?}"
+        );
+        assert_eq!(result["completeness"]["reasons"], json!(["PathCap"]));
+        assert_eq!(result["completeness"]["limits"]["max_paths"], json!(1));
+
+        let full = json!({
+            "entry": 100,
+            "completeness": {"limits": {"max_paths": 0}, "complete": true, "reasons": []}
+        });
+        let out = tools::format_response("/repo", &full.to_string(), DetailLevel::Minimal, style)
+            .unwrap();
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            result["completeness"]["complete"],
+            json!(true),
+            "style {style:?}"
+        );
+    }
+}
+
+#[test]
+fn replay_evidence_survives_formatting() {
+    for style in [OutputStyle::Minimal, OutputStyle::Medium] {
+        let input = json!({
+            "status": "refuted",
+            "claim": {"kind": "Spec", "data": {"entry_id": 100}},
+            "evidence": [],
+            "completeness": {
+                "fully_explored": true,
+                "budget_exhausted": false,
+                "reasons": [],
+                "paths_examined": 1,
+                "states_examined": 1
+            },
+            "counterexample": null,
+            "spec": {
+                "status": "refuted",
+                "vcs": [],
+                "outcomes": [{
+                    "kind": "assertion",
+                    "status": "refuted",
+                    "at": {"chain_pos": 4, "line": 3},
+                    "model": {"values": {"x": {"kind": "int", "value": 0}}},
+                    "replay": {
+                        "args": [{"kind": "int", "value": 0}],
+                        "status": "structural_only",
+                        "path": [{
+                            "step_kind": "call",
+                            "chain_pos": 2,
+                            "symbol_id": 200,
+                            "symbol_name": "target",
+                            "file": "/repo/a.rs",
+                            "line": 2,
+                            "marker": null,
+                            "condition": null
+                        }]
+                    }
+                }],
+                "unsupported": [],
+                "assumptions": [],
+                "completeness": {
+                    "fully_explored": true,
+                    "budget_exhausted": false,
+                    "reasons": [],
+                    "paths_examined": 1,
+                    "states_examined": 1
+                }
+            },
+            "report": "Proof Report: structural_only"
+        });
+        let out = tools::format_response("/repo", &input.to_string(), DetailLevel::Minimal, style)
+            .unwrap();
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            result["spec"]["outcomes"][0]["replay"]["status"], "structural_only",
+            "style {style:?}"
+        );
+        assert_eq!(
+            result["spec"]["outcomes"][0]["replay"]["args"][0]["value"],
+            json!(0)
+        );
+        assert_eq!(
+            result["spec"]["outcomes"][0]["replay"]["path"][0]["symbol_name"],
+            "target"
+        );
+        assert_eq!(result["report"], "Proof Report: structural_only");
+    }
 }

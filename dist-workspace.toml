@@ -13,15 +13,21 @@ allow-dirty = ["ci"]
 ci = "github"
 # cargo-dist builds cross-compiled archives and the GitHub Release.
 # Homebrew (.rb) and Linux (.deb/.rpm) packages are produced by dedicated
-# jobs in .github/workflows/release.yml from these archives.
+# jobs in .github/workflows/release-packages.yml from these archives.
 installers = []
-# Target platforms to build apps for (Rust target-triple syntax)
+# Z3 proof backend is shipped in every release artifact. `solver-z3` links a
+# prebuilt libz3 statically (`z3/gh-release`), so users need no system Z3.
+# Runtime use still requires `[proof] solver = "z3"` in the project config.
+features = ["solver-z3"]
+# Target platforms to build apps for (Rust target-triple syntax).
+# `x86_64-unknown-linux-musl` is intentionally absent: the prebuilt Z3 archive
+# is glibc-only and does not link into a musl binary. Re-add it only as a
+# separate no-Z3 artifact set.
 targets = [
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-musl",
     "x86_64-pc-windows-msvc",
 ]
 
@@ -30,4 +36,7 @@ targets = [
 # been retired from GitHub-hosted runners. 'macos-15' is the current GA arm64
 # image and matches the OS family the x86_64-apple-darwin leg already uses
 # (macos-15-intel).
-github-custom-runners = { aarch64-apple-darwin = "macos-15" }
+#
+# aarch64 Linux builds natively on the arm64 runner so the static Z3 archive
+# links against a real libstdc++ (zig cross-linking only ships libc++).
+github-custom-runners = { aarch64-apple-darwin = "macos-15", aarch64-unknown-linux-gnu = "ubuntu-24.04-arm" }

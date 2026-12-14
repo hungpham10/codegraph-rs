@@ -9,25 +9,8 @@ use std::sync::Arc;
 /// Identifies a try/catch/finally statement inside one function.
 pub type RegionId = u32;
 
-/// Hard caps for one exploration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExplorationBudget {
-    pub max_states: usize,
-    pub max_steps: usize,
-    pub max_depth: usize,
-    pub max_loop_iter: usize,
-}
-
-impl Default for ExplorationBudget {
-    fn default() -> Self {
-        ExplorationBudget {
-            max_states: 20_000,
-            max_steps: 50_000,
-            max_depth: 32,
-            max_loop_iter: 2,
-        }
-    }
-}
+/// Re-export the canonical exploration budget from the budget module.
+pub use crate::flow::budget::ExplorationBudget;
 
 /// Statistics of one exploration run.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -265,17 +248,9 @@ pub struct ReturnBinding {
     pub call_site: CallSiteRef,
 }
 
-/// Why exploration stopped early.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PartialReason {
-    Budget,
-    DepthLimit,
-    UnresolvedType,
-    IndeterminateHandler,
-    /// A dynamic-dispatch call site with no concrete target and no candidates:
-    /// the implementers are unknown, so the slice cannot claim completeness.
-    UnresolvedDispatch,
-}
+/// Why exploration stopped early, plus the limits used and caps hit.
+/// Defined in `codegraph-core` so `FullFlowPath` can carry the same metadata.
+pub use codegraph_core::{FlowCompleteness, FlowLimits, PartialReason};
 
 /// Completeness of a slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +270,7 @@ pub struct ExecutionSlice {
     pub returns: Vec<ReturnBinding>,
     pub exceptions: Vec<ExceptionRecord>,
     pub stats: ExplorationStats,
+    pub completeness: FlowCompleteness,
 }
 
 impl ExecutionSlice {
@@ -308,6 +284,7 @@ impl ExecutionSlice {
             returns: Vec::new(),
             exceptions: Vec::new(),
             stats: ExplorationStats::default(),
+            completeness: FlowCompleteness::default(),
         }
     }
 }

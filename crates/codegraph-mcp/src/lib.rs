@@ -375,25 +375,6 @@ impl CodegraphServer {
                             source_bytes: 0,
                         })
                 }
-                "codegraph_graphdoc_ingest_dir" => {
-                    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
-                        McpError::invalid_params(
-                            "codegraph_graphdoc_ingest_dir requires `path`",
-                            None,
-                        )
-                    })?;
-                    let limit = args
-                        .get("limit")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize);
-                    tools::dispatch_doc_ingest(doc_graph, path, None, limit)
-                        .await
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))
-                        .map(|text| ToolOutput::Text {
-                            text,
-                            source_bytes: 0,
-                        })
-                }
                 "codegraph_graphdoc_remove" => {
                     let doc_id = args.get("doc_id").and_then(|v| v.as_u64()).ok_or_else(|| {
                         McpError::invalid_params(
@@ -437,28 +418,6 @@ impl CodegraphServer {
                             })
                     }
                 }
-                "codegraph_graphdoc_mine_patterns" => {
-                    // Alias: call canonical with refresh=true
-                    let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    let min_count =
-                        args.get("min_count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-                    let max_depth =
-                        args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
-                    tools::dispatch_doc_mine_patterns(doc_graph, top_k, min_count, max_depth)
-                        .await
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))
-                        .map(|text| ToolOutput::Text {
-                            text,
-                            source_bytes: 0,
-                        })
-                }
-                "codegraph_graphdoc_list_patterns" => tools::dispatch_doc_list_patterns(doc_graph)
-                    .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))
-                    .map(|text| ToolOutput::Text {
-                        text,
-                        source_bytes: 0,
-                    }),
                 "codegraph_graphdoc_search_struct" => {
                     let pattern =
                         args.get("pattern")
@@ -481,13 +440,6 @@ impl CodegraphServer {
                         })
                 }
                 "codegraph_graphdoc_list" => tools::dispatch_doc_list(doc_graph)
-                    .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))
-                    .map(|text| ToolOutput::Text {
-                        text,
-                        source_bytes: 0,
-                    }),
-                "codegraph_graphdoc_stats" => tools::dispatch_doc_stats(doc_graph)
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))
                     .map(|text| ToolOutput::Text {

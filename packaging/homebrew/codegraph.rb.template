@@ -17,7 +17,7 @@ class Codegraph < Formula
     # output is not committed, so build it first from web/.
     system "npm", "--prefix", "web", "ci", "--no-audit", "--no-fund"
     system "npm", "--prefix", "web", "run", "build"
-    system "cargo", "build", "--release", "--locked", "-p", "codegraph"
+    system "cargo", "build", "--release", "--locked", "-p", "codegraph", "--features", "solver-z3"
     bin.install "target/release/codegraph"
   end
 

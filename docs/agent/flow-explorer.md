@@ -1,41 +1,44 @@
 # Interprocedural flow explorer
 
-The flow explorer reconstructs execution paths forward from an entry function:
+The flow explorer reconstructs execution paths across function boundaries:
 calls, returns, branches, loops, exceptions, stack unwinding and `finally`
-completion. It is the engine behind `GraphIndex::explore_flow` and
-`GraphIndex::explore_flow_paths`.
+completion. It powers both directions of the single MCP tool
+`codegraph_explore_flow`:
 
-It answers a different question than `codegraph_trace_full_flow`. That tool starts
-from a target and walks *backwards* through callers; the explorer starts from an
-entry and walks *forwards* across function boundaries, so it can answer "what can
-this function reach, and through which transitions".
+- `entry_id` explores forward: what can this function reach, and through which
+  transitions.
+- `target_id` explores backward: callers are resolved first, then the same
+  explorer runs forward from each caller and keeps the slices that reach the
+  target.
 
-## Why it exists next to `trace_full_flow`
+`codegraph_trace_full_flow` no longer exists as a separate tool or interpreter.
+`GraphIndex::trace_full_flow` remains only as a projection of the backward run
+to `FullFlowPath`, for GraphQL and older API callers.
 
-| Requirement | `trace_full_flow` | Explorer |
-|---|---|---|
-| Entry-forward exploration | No (caller-driven) | Yes |
-| Interprocedural depth | 2–3 frames | `max_depth` (default 32) |
-| Exception types | string prefix compare | superclass/subtype walk |
-| Multi-catch (`A \| B`) | first type only | every type in the union |
-| `finally` | not modelled | regions + completion stack |
-| Partial vs complete | indistinguishable | `SliceStatus` on every slice |
-| Value provenance | none | `TransitionEvidence` |
+## Why one explorer
 
-`trace_full_flow` is unchanged and remains the regression oracle for Phase 1
-call/return behaviour.
+| Requirement | Shared explorer |
+|---|---|
+| Entry-forward exploration | Yes |
+| Backward reachability | Caller walk + goal filter over the same slices |
+| Interprocedural depth | `max_depth` (default 32 forward, 5 backward) |
+| Exception types | superclass/subtype walk |
+| Multi-catch (`A \| B`) | every type in the union |
+| `finally` | regions + completion stack |
+| Partial vs complete | `FlowCompleteness` plus `SliceStatus` on every slice |
+| Value provenance | `TransitionEvidence` |
 
 ## Entry points
 
 ```rust
-// Richest slice only.
-let slice = index.explore_flow(entry_id, None).await?;
+// Forward: every explored path, richest first.
+let paths = index.explore_flow(entry_id, None, Some(1)).await?;
 
-// Every explored path, richest first — this is what shows both branch arms.
-let paths = index.explore_flow_paths(entry_id, None).await?;
+// Backward: slices that reach `target_id`, richest first.
+let reaching = index.explore_flow_to(target_id, None, Some(50)).await?;
 ```
 
-`None` uses [`ExplorationBudget::default`]: 20 000 states, 50 000 steps,
+`None` budget uses `ExplorationBudget::default`: 20 000 states, 50 000 steps,
 32 frames, 2 loop iterations.
 
 ## Budgets and status
@@ -44,13 +47,21 @@ Every slice carries `SliceStatus`:
 
 - `Complete` — the path reached a return or an uncaught exception without
   hitting a cap.
-- `Partial { reason }` — `Budget`, `DepthLimit`, `UnresolvedType`,
-  `IndeterminateHandler` or `UnresolvedDispatch`.
+- `Partial { reason }` — `Budget`, `DepthLimit`, `LoopCap`, `CallerDepth`,
+  `PathCap`, `UnresolvedType`, `IndeterminateHandler` or `UnresolvedDispatch`.
+
+It also carries `FlowCompleteness`: the limits used, `complete: bool`, and the
+list of `reasons`. `complete` is false whenever any reason was recorded, so a
+capped result cannot be read as complete. `max_paths` truncation records
+`PathCap`; the backward caller walk records `CallerDepth` when a deeper caller
+walk would have found more callers.
 
 A slice is never `Complete` when the thrown type could not be resolved, when
 handler resolution lacked hierarchy data, or when a dynamic-dispatch call site
 has no known implementers. Those are the cases where "we found no target" and
-"we cannot tell" differ.
+"we cannot tell" differ. An unmatched handler in an intermediate frame is a
+normal hop outward and does not downgrade the slice; only the frame that gives
+up does.
 
 ## Calls and dispatch
 

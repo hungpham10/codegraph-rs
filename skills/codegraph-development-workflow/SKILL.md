@@ -14,10 +14,27 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 2. codegraph_context   {query: "..."}                    # symbol + callers + callees in one call
 3. codegraph_search_symbol / codegraph_symbol           # locate + signature
 4. codegraph_callers / codegraph_callees / codegraph_impact   # upstream / downstream / blast radius
-   ... edit code ...
-5. codegraph_index {}                                    # re-index only when you need fresh data
-6. codegraph_flow / codegraph_search_flow                # verify control flow after the edit
+
+5. **Formulate** the claim the change should satisfy:
+   - "Every path to X passes through Y"
+   - "No path reaches Z without A"
+
+6. **Prove** it:
+   `codegraph_proof { "claim": { ... } }`
+   - `proved` → you're good to edit
+   - `refuted` → your mental model is wrong; re-inspect
+   - `unknown` → you're missing a contract or hit a budget; fix or accept
+
+7. ... edit code ...
+
+8. codegraph_index {}                                    # re-index only when you need fresh data
+
+9. **Re-prove** to confirm the property still holds.
+
+10. codegraph_flow / codegraph_search_flow               # verify control flow after the edit
 ```
+
+> **Note**: The proof tool never mutates the index. It only reads. Re-index after your edits if you need fresh results.
 
 ### Tool cheatsheet
 
@@ -28,7 +45,7 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 | Who calls this / what does it call | `codegraph_callers` / `codegraph_callees` |
 | What breaks if I change X | `codegraph_impact` |
 | Control flow of one function (branches, loops, effects) | `codegraph_flow` |
-| Full execution trace to a target: all caller→target paths with call/return/throw/branch info | `codegraph_trace_full_flow` |
+| Full execution trace to a target: all caller→target paths with call/return/throw/branch info | `codegraph_explore_flow {target_id}` |
 | Which functions match a flow pattern (LOOP, THROW, CALL_ENTER…) | `codegraph_search_flow` |
 | Bundled context (callers + callees + optional source) | `codegraph_context` |
 | Where a library call is used | `codegraph_references` |

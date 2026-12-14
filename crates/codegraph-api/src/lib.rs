@@ -568,25 +568,32 @@ impl GraphApi {
         self.index().await.flow(id).await
     }
 
-    /// Explore interprocedural execution flow forward from `entry`, returning the
-    /// richest slice with call/return chain, exception records, evidence, and
-    /// status.
+    /// Explore interprocedural execution flow forward from `entry`, returning
+    /// explored paths richest first. `max_paths` caps the list; `None` keeps all.
     pub async fn explore_flow(
         &self,
         entry: u64,
         budget: Option<ExplorationBudget>,
-    ) -> Result<ExecutionSlice> {
-        self.index().await.explore_flow(entry, budget).await
+        max_paths: Option<usize>,
+    ) -> Result<Vec<ExecutionSlice>> {
+        self.index()
+            .await
+            .explore_flow(entry, budget, max_paths)
+            .await
     }
 
-    /// Explore interprocedural execution flow forward from `entry`, returning
-    /// every distinct explored path ordered richest first.
-    pub async fn explore_flow_paths(
+    /// Explore interprocedural execution flow backward to `target`, returning
+    /// the slices that reach it, richest first.
+    pub async fn explore_flow_to(
         &self,
-        entry: u64,
+        target_id: u64,
         budget: Option<ExplorationBudget>,
+        max_paths: Option<usize>,
     ) -> Result<Vec<ExecutionSlice>> {
-        self.index().await.explore_flow_paths(entry, budget).await
+        self.index()
+            .await
+            .explore_flow_to(target_id, budget, max_paths)
+            .await
     }
 
     /// Trace full flow đến target với stacktrace từ các caller.

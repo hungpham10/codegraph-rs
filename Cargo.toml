@@ -12,15 +12,16 @@ members = [
     "crates/codegraph-bench",
     "crates/codegraph-installer",
     "crates/codegraph-binary",
-    "crates/codegraph",
     "crates/codegraph-docs",
     "crates/codegraph-source",
+    "crates/codegraph-proof",
     "crates/codegraph-web",
+    "crates/codegraph",
     "crates/codesmell",
 ]
 
 [workspace.package]
-version = "2.2.17"
+version = "2.2.18"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"

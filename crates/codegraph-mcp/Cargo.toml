@@ -12,6 +12,9 @@ http = ["rmcp/transport-streamable-http-server", "dep:axum"]
 # Backend RDBMS (Postgres/MySQL, multi-tenant + sharding). Bật để MCP server
 # (và CLI `codegraph serve`) có thể mở index trên Postgres/MySQL.
 rdbms = ["codegraph-graph/postgres", "codegraph-graph/mysql"]
+# Z3 proof backend. OPT-IN: liên kết tĩnh libz3 (prebuilt archive). Chọn solver
+# thật sự dùng qua `[proof] solver = "z3"` trong `.codegraph/config.toml`.
+solver-z3 = ["codegraph-proof/solver-z3"]
 
 [dependencies]
 codegraph-api    = { path = "../codegraph-api" }
@@ -20,6 +23,7 @@ codegraph-extract = { path = "../codegraph-extract" }
 codegraph-graph   = { path = "../codegraph-graph", features = ["sqlite"] }
 codegraph-context = { path = "../codegraph-context" }
 codegraph-docs    = { path = "../codegraph-docs" }
+codegraph-proof   = { path = "../codegraph-proof" }
 codegraph-source  = { path = "../codegraph-source" }
 codegraph-sboxes  = { path = "../codegraph-sboxes" }
 serde = { workspace = true }

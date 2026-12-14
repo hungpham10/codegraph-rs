@@ -29,13 +29,14 @@ file-reading subtask — codegraph IS the index.
 | what does this call directly? | `codegraph_callees` |
 | change-impact radius | `codegraph_impact` |
 | call chain (markers + callees + sites) | `codegraph_flow` |
-| forward exploration, all paths (branches + exceptions) | `codegraph_explore_flow` (max_paths defaults to 1; set higher for branch arms) |
-| backward trace: how does execution reach X? | `codegraph_trace_full_flow` |
+| forward exploration, all paths (branches + exceptions) | `codegraph_explore_flow {entry_id}` (max_paths defaults to 1; set higher for branch arms) |
+| backward trace: how does execution reach X? | `codegraph_explore_flow {target_id}` |
 | diagram (Mermaid) of flow/callers/callees/impact | `codegraph_mermaid` (needs `--mermaid`) |
 | functions whose chain matches a pattern | `codegraph_search_flow` |
 | composed context for a symbol/topic | `codegraph_context` |
 | who calls library call `foo`? | `codegraph_references` |
 | methods/fields of class X | `codegraph_graphcode_class` |
+| check a graph-property claim (reachability, guards, call order) | `codegraph_proof` |
 | list all classes/interfaces/enums | `codegraph_graphcode_list_types` (`kind`: class\|interface\|enum) |
 | params/locals of function X | `codegraph_graphcode_function_scope` |
 | symbols annotated `@X` | `codegraph_graphcode_search_by_annotation` |
@@ -46,6 +47,62 @@ file-reading subtask — codegraph IS the index.
 | MR impact (draft) | `codegraph_graphcode_diff` |
 | MR before/after trace compare | `codegraph_graphcode_diff_simulate` |
 | ref vs working-tree trace compare | `codegraph_graphcode_origin_simulate` |
+
+## Proof — `codegraph_proof`
+
+Check a structural claim about the indexed flow graph. The tool takes a single claim envelope `{kind, data}` and returns `proved`, `refuted`, or `unknown` with evidence, counterexample path, and a completeness report. The spec result (functional verification) is reported separately and stays `unknown` until the solver phase.
+
+**Supported claims (PascalCase kinds):**
+
+| Kind | Data fields | Meaning |
+|---|---|---|
+| `GuardedReachability` | `entry_id`, `target_id`, `guard_ids: u64[]` | Every path from entry to target passes through at least one guard. |
+| `NoUnauthorizedReach` | `entry_id`, `sensitive_ids: u64[]`, `authorized_guard_ids: u64[]` | No path reaches any sensitive call without passing an authorized guard. |
+| `Reachable` | `entry_id`, `target_id` | Target is reachable from entry. |
+| `Unreachable` | `entry_id`, `target_id` | Target is not reachable from entry. |
+| `CallOrder` | `entry_id`, `target_id`, `required_order: u64[]` | Every path to target calls the required symbols in order. |
+| `Spec` | `entry_id` | Functional spec verification; requires `spec` in input. |
+
+**Input shape:**
+
+```json
+{
+  "claim": { "kind": "GuardedReachability", "data": { "entry_id": 100, "target_id": 200, "guard_ids": [150] } },
+  "budget": { "max_states": 10000, "max_steps": 5000, "max_depth": 5, "max_loop_iter": 1 },
+  "file": "src/auth.rs",
+  "environment_models": [{ "callee": "external_lib", "may_throw": false }],
+  "spec": { ... }
+}
+```
+
+**Verdict interpretation:**
+
+| Status | Meaning | Action |
+|---|---|---|
+| `proved` | Claim holds for all explored paths; cite `evidence`. | Accept. |
+| `refuted` | A bypass exists; `counterexample.path` shows the exact file:line sequence. | **Blocking finding**. |
+| `unknown` | Graph/budget cannot decide; `completeness.reasons` lists why (e.g., `StateCap`, `MissingContract`, `UnresolvedCall`). | **Review finding** — not a pass. Resolve or accept risk. |
+
+**Never** treat `unknown` as `proved`. If the author intended a guarantee, the gap must be resolved before merge.
+
+**Replay and report.** Refuted spec obligations carry a `replay` object: converted
+arguments, a status (`structural_only`, `not_attempted`, or `mismatch`), and the
+structural path walked in the IR. `structural_only` validates the recorded path
+facts only — it does not mean the code was executed or that arithmetic was
+checked. Spec-bearing responses also include a human-readable `report` string.
+The sandbox-backed replay is not implemented yet; when a path is underdetermined
+the status is `not_attempted` with a reason, never an implicit pass.
+
+**Future sandbox replay (planned Phase 7b).** When a future sandbox-backed replay
+is enabled and a refuted obligation has a model, the observed JIT+Rhai trace
+will be compared against the structural path and the model's `$ret` assignment
+(if any). A `validated` status will mean the observed trace matched the
+structural path and (when the solver model assigns `$ret`) the observed return
+value matched the model. **This does not verify fixed-width arithmetic**; both
+the Z3 model (unbounded integer) and the sandbox ABI (i64) may diverge from the
+source language's declared widths. The report will list exactly what was
+compared (path, mock order, branch decisions, and return value only when the
+model assigns `$ret`) and state that fixed-width arithmetic is not validated.
 
 ## Document & binary graphs
 Document tools are `codegraph_graphdoc_*` (ingest file/dir, search, search_value,

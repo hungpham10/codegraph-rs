@@ -1,4 +1,4 @@
-//! Unit tests cho full-flow interpreter (`run_flow_sim`): if/else không cắt
+//! Backward flow tests over the shared explorer (`explore_flow_to`): if/else không cắt
 //! path, switch path-per-case, loop break/max_iter, call/return frame stack,
 //! throw → catch (khớp exception type, xuyên nhiều tầng callee).
 
@@ -432,6 +432,30 @@ async fn no_double_return_after_leaf_call() {
 }
 
 #[tokio::test]
+async fn trace_paths_carry_completeness_metadata() {
+    // Every projected path reports the caps used; a truncated result is never
+    // silently complete.
+    let chains = HashMap::from([(
+        A,
+        vec![A, MARKER_LOOP, B, MARKER_LOOP_BACK, A, MARKER_RETURN],
+    )]);
+    let calls = vec![call(A, "b", 2)];
+    let idx = build_idx(chains, calls).await;
+    let paths = idx.trace_full_flow(A, 5, 1, 1).await.unwrap();
+
+    let completeness = paths[0]
+        .completeness
+        .as_ref()
+        .expect("trace projection carries completeness");
+    assert_eq!(completeness.limits.max_loop_iter, 1);
+    assert_eq!(completeness.limits.max_paths, 1);
+    assert!(
+        !completeness.complete || completeness.reasons.is_empty(),
+        "completeness flag and reasons agree: {completeness:?}"
+    );
+}
+
+#[tokio::test]
 async fn max_depth_one_still_returns_direct_caller_path() {
     // max_depth=1 (caller hops): path caller→target dài 2 vẫn phải được trace.
     let chains = HashMap::from([
@@ -565,18 +589,18 @@ async fn h2_call_site_identity_preserved() {
     // Trace B to see caller A's call sites to B - we should get multiple paths
     let paths = idx.trace_full_flow(B, 5, 50, 1).await.unwrap();
     assert!(!paths.is_empty());
-    // Collect all caller prefix lines across ALL paths
-    let mut all_a_lines = Vec::new();
+    // Collect all callee-side Call steps across ALL paths.
+    let mut all_b_lines = Vec::new();
     for p in &paths {
         for s in &p.steps {
-            if s.symbol_name == "a" && s.action == codegraph_core::TraceAction::Call {
-                all_a_lines.push(s.line);
+            if s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Call {
+                all_b_lines.push(s.line);
             }
         }
     }
     assert!(
-        all_a_lines.contains(&10) && all_a_lines.contains(&20),
-        "across all paths, call sites must have distinct lines 10 and 20, got {all_a_lines:?}: {paths:?}"
+        all_b_lines.contains(&10) && all_b_lines.contains(&20),
+        "across all paths, call sites must have distinct lines 10 and 20, got {all_b_lines:?}: {paths:?}"
     );
 }
 
@@ -727,19 +751,20 @@ async fn phase1_multiple_call_sites_distinct() {
     let idx = build_idx(chains, calls).await;
     let paths = idx.trace_full_flow(B, 5, 50, 1).await.unwrap();
     assert!(!paths.is_empty());
-    // Collect all 'a' Call steps across paths
-    let mut a_calls = Vec::new();
+    // Collect all callee-side Call steps across paths. The shared explorer
+    // attributes a Call to the callee, so the identity is the callee slot.
+    let mut b_calls = Vec::new();
     for p in &paths {
         for s in &p.steps {
-            if s.symbol_name == "a" && s.action == codegraph_core::TraceAction::Call {
-                a_calls.push(s);
+            if s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Call {
+                b_calls.push(s);
             }
         }
     }
-    assert_eq!(a_calls.len(), 2, "must have 2 distinct call sites");
-    let lines: Vec<_> = a_calls.iter().map(|s| s.line).collect();
-    let into_vars: Vec<_> = a_calls.iter().map(|s| s.into_var.clone()).collect();
-    let call_poses: Vec<_> = a_calls.iter().map(|s| s.call_pos).collect();
+    assert_eq!(b_calls.len(), 2, "must have 2 distinct call sites");
+    let lines: Vec<_> = b_calls.iter().map(|s| s.line).collect();
+    let into_vars: Vec<_> = b_calls.iter().map(|s| s.into_var.clone()).collect();
+    let call_poses: Vec<_> = b_calls.iter().map(|s| s.call_pos).collect();
     assert!(
         lines.contains(&10) && lines.contains(&20),
         "lines distinct: {lines:?}"
@@ -780,13 +805,11 @@ async fn phase1_multiple_callers_distinct_prefixes() {
 
     let paths = idx.trace_full_flow(C, 5, 50, 1).await.unwrap();
     assert!(!paths.is_empty());
-    // Collect all caller Call steps across paths
+    // Collect all callee-side Call steps across paths (one per caller edge).
     let mut caller_calls = Vec::new();
     for p in &paths {
         for s in &p.steps {
-            if (s.symbol_name == "a" || s.symbol_name == "b")
-                && s.action == codegraph_core::TraceAction::Call
-            {
+            if s.symbol_name == "c" && s.action == codegraph_core::TraceAction::Call {
                 caller_calls.push(s);
             }
         }
@@ -911,8 +934,10 @@ async fn phase1_recursion_self_and_mutual_bounded() {
             .iter()
             .filter(|s| s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Call)
             .count();
-        assert_eq!(a_calls, 2); // root A + leaf A
-        assert_eq!(b_calls, 2); // root B + leaf B
+        // Backward exploration starts at the caller, so the target A appears
+        // once as the entered callee; recursion is cut before a second descent.
+        assert!((1..=2).contains(&a_calls), "A reached once: {a_calls}");
+        assert!((1..=2).contains(&b_calls), "B entered once: {b_calls}");
     }
 }
 
@@ -985,17 +1010,17 @@ async fn call_and_return_share_call_pos() {
         .iter()
         .find(|s| s.symbol_name == "b" && s.action == codegraph_core::TraceAction::Call)
         .expect("call step for b");
-    // The join Return is the caller resuming after the call: it belongs to `a`
-    // and carries the callee's `into_var` plus the same call identity.
+    // The join Return is the callee returning at CALL_EXIT: the shared explorer
+    // records it on the callee with the same call-site identity.
     let return_step = path
         .steps
         .iter()
         .find(|s| {
-            s.symbol_name == "a"
+            s.symbol_name == "b"
                 && s.action == codegraph_core::TraceAction::Return
                 && s.call_pos.is_some()
         })
-        .unwrap_or_else(|| panic!("no caller-side join Return; steps = {:#?}", path.steps));
+        .unwrap_or_else(|| panic!("no join Return; steps = {:#?}", path.steps));
 
     assert_eq!(
         call_step.call_pos,

@@ -149,7 +149,7 @@ async fn catch_runs_before_finally_of_same_try() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let with_catch = paths
         .iter()
         .find(|p| sequence(p).iter().any(|(k, _)| *k == SliceStepKind::Catch))
@@ -221,7 +221,7 @@ async fn inner_finally_runs_before_outer_catch() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let with_catch = paths
         .iter()
         .find(|p| sequence(p).iter().any(|(k, _)| *k == SliceStepKind::Catch))
@@ -283,7 +283,11 @@ async fn normal_completion_still_runs_finally() {
     )
     .await;
 
-    let slice = idx.explore_flow(MAIN, None).await.unwrap();
+    let slice = idx
+        .explore_flow(MAIN, None, Some(1))
+        .await
+        .unwrap()
+        .remove(0);
     let seq = sequence(&slice);
 
     let work_at = position_of(&seq, SliceStepKind::Call, "work").expect("work");
@@ -328,7 +332,7 @@ async fn return_inside_try_runs_finally_first() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let with_finally = paths
         .iter()
         .find(|p| sequence(p).iter().any(|(k, _)| *k == SliceStepKind::Call))
@@ -391,7 +395,7 @@ async fn exception_in_nested_callee_unwinds_and_is_caught() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let caught = paths
         .iter()
         .find(|p| {
@@ -424,7 +428,7 @@ async fn uncaught_exception_terminates_path() {
     let calls = vec![label(MAIN, 1, "throw IllegalState", 2)];
     let idx = build(vec![fn_sym("main", MAIN)], chains, calls).await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let uncaught = paths
         .iter()
         .find(|p| {
@@ -485,7 +489,7 @@ async fn multiple_catch_clauses_pick_the_matching_one() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let caught = paths
         .iter()
         .find(|p| sequence(p).iter().any(|(k, _)| *k == SliceStepKind::Catch))
@@ -548,7 +552,7 @@ async fn subtype_matches_superclass_clause() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     let caught = paths
         .iter()
         .find(|p| sequence(p).iter().any(|(k, _)| *k == SliceStepKind::Catch));
@@ -602,7 +606,7 @@ async fn dedup_keeps_states_with_different_provenance() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     // The catch path survives in full: exception, catch, finally all present.
     let full = paths
         .iter()
@@ -652,7 +656,7 @@ async fn exploration_is_bounded_on_exception_heavy_flow() {
         max_depth: 8,
         max_loop_iter: 1,
     };
-    let paths = idx.explore_flow_paths(MAIN, Some(budget)).await.unwrap();
+    let paths = idx.explore_flow(MAIN, Some(budget), None).await.unwrap();
     assert!(!paths.is_empty(), "always yields at least one slice");
     assert!(
         paths.len() <= 64,
@@ -691,7 +695,7 @@ async fn indeterminate_handler_is_never_complete() {
     )
     .await;
 
-    let paths = idx.explore_flow_paths(MAIN, None).await.unwrap();
+    let paths = idx.explore_flow(MAIN, None, None).await.unwrap();
     for path in &paths {
         let unresolved = path
             .exceptions
@@ -755,7 +759,11 @@ class Loader {
 
     let mut idx = GraphIndex::in_memory();
     idx.ingest(&[parsed], None).await.unwrap();
-    let slice = idx.explore_flow(entry, None).await.unwrap();
+    let slice = idx
+        .explore_flow(entry, None, Some(1))
+        .await
+        .unwrap()
+        .remove(0);
 
     let seq = sequence(&slice);
     // Chain-driven exploration must reach the finally body that the entry

@@ -5,9 +5,10 @@ use super::markers::{find_if_false, matching_branch_end, matching_loop_back, swi
 use super::resolve::{HandlerResolver, TypeHierarchy};
 use super::types::{
     CallMeta, CallSiteRef, CompletionFrame, ExceptionRecord, ExceptionRelation, ExceptionType,
-    ExecutionSlice, ExplorationBudget, ExplorationStats, FlowData, HandlerResolution, Origin,
-    PartialReason, PendingCompletion, Provenance, RegionId, ResumeTarget, ReturnBinding,
-    SliceStatus, SliceStep, SliceStepKind, Transformation, TransitionEvidence, ValueId,
+    ExecutionSlice, ExplorationBudget, ExplorationStats, FlowCompleteness, FlowData, FlowLimits,
+    HandlerResolution, Origin, PartialReason, PendingCompletion, Provenance, RegionId,
+    ResumeTarget, ReturnBinding, SliceStatus, SliceStep, SliceStepKind, Transformation,
+    TransitionEvidence, ValueId,
 };
 use super::values::{ValueStore, infer_transformation, resolve_argument};
 use crate::GraphIndex;
@@ -195,6 +196,18 @@ pub struct FlowExplorer<'g> {
     stats: ExplorationStats,
 }
 
+/// Record a global cap on a slice without duplicating entries.
+fn mark_partial(slice: &mut ExecutionSlice, reason: PartialReason) {
+    slice.status = SliceStatus::Partial { reason };
+    slice.completeness.complete = false;
+    if !slice.completeness.reasons.contains(&reason) {
+        slice.completeness.reasons.push(reason);
+    }
+    if !slice.completeness.limits.hit.contains(&reason) {
+        slice.completeness.limits.hit.push(reason);
+    }
+}
+
 impl<'g> FlowExplorer<'g> {
     pub fn new(graph: &'g GraphIndex, budget: ExplorationBudget) -> Self {
         let hierarchy = TypeHierarchy::build(&graph.symbols);
@@ -310,7 +323,7 @@ impl<'g> FlowExplorer<'g> {
             .map(|state| {
                 let mut slice = self.to_slice(entry, state);
                 if let Some(reason) = stop_reason {
-                    slice.status = SliceStatus::Partial { reason };
+                    mark_partial(&mut slice, reason);
                 }
                 slice
             })
@@ -319,17 +332,163 @@ impl<'g> FlowExplorer<'g> {
         if slices.is_empty() {
             let mut empty = ExecutionSlice::empty(entry);
             if let Some(reason) = stop_reason {
-                empty.status = SliceStatus::Partial { reason };
+                mark_partial(&mut empty, reason);
             }
             slices.push(empty);
         }
         Ok(slices)
     }
 
+    /// Explore from multiple start symbols (e.g., callers for backward reachability).
+    /// Returns all distinct finished paths, richest first. Callers that want only
+    /// paths reaching a goal symbol filter the returned slices.
+    pub async fn explore_from_starts(
+        &mut self,
+        starts: Vec<SymbolId>,
+    ) -> Result<Vec<ExecutionSlice>, Error> {
+        let mut all_slices = Vec::new();
+        let mut seen_signatures: HashSet<StateSignature> = HashSet::new();
+
+        for start in starts {
+            let data = self.cache.entry(start, self.graph).await?;
+            let symbol = self
+                .graph
+                .symbols
+                .get(&start)
+                .ok_or_else(|| Error::Invalid(format!("symbol id {start} not found")))?
+                .clone();
+
+            let mut initial = FlowState::new(start, data);
+            initial.steps.push(SliceStep {
+                kind: SliceStepKind::Enter,
+                func: start,
+                symbol: start,
+                symbol_name: symbol.name.clone(),
+                file: symbol.file.clone(),
+                line: symbol.line,
+                call_site: None,
+                depth: 1,
+                provenance: Provenance {
+                    via: None,
+                    symbol: start,
+                    line: symbol.line,
+                },
+            });
+
+            let mut work: VecDeque<FlowState> = VecDeque::from([initial]);
+            let mut finished: Vec<FlowState> = Vec::new();
+            let mut stop_reason: Option<PartialReason> = None;
+
+            while let Some(mut state) = work.pop_front() {
+                if self.stats.states_explored >= self.budget.max_states
+                    || self.stats.steps_total >= self.budget.max_steps
+                {
+                    stop_reason = Some(PartialReason::Budget);
+                    finished.push(state);
+                    break;
+                }
+                if state.frames.len() > self.budget.max_depth {
+                    state.partial.get_or_insert(PartialReason::DepthLimit);
+                    finished.push(state);
+                    continue;
+                }
+
+                // Terminal states all share an empty frame stack; deduplicating them
+                // against each other would drop whole branch arms.
+                if state.frames.is_empty() {
+                    finished.push(state);
+                    continue;
+                }
+
+                let signature = state.signature();
+                if !seen_signatures.insert(signature) {
+                    self.stats.states_deduped += 1;
+                    continue;
+                }
+
+                self.stats.states_explored += 1;
+                self.stats.frames_peak = self.stats.frames_peak.max(state.frames.len());
+                self.stats.steps_total += 1;
+
+                match self.step(&mut state, &mut work).await? {
+                    Next::Step => work.push_back(state),
+                    Next::Done(status) => {
+                        state.partial = match (state.partial, status.clone()) {
+                            (Some(reason), _) => Some(reason),
+                            (None, SliceStatus::Partial { reason }) => Some(reason),
+                            (None, SliceStatus::Complete) => None,
+                        };
+                        finished.push(state);
+                    }
+                }
+            }
+
+            finished.sort_by_key(|s| {
+                let complete = s.partial.is_none();
+                let calls = s.calls.len();
+                let steps = s.steps.len();
+                (
+                    std::cmp::Reverse(complete),
+                    std::cmp::Reverse(calls),
+                    std::cmp::Reverse(steps),
+                )
+            });
+
+            let mut slices: Vec<ExecutionSlice> = finished
+                .into_iter()
+                .map(|state| {
+                    let mut slice = self.to_slice(start, state);
+                    if let Some(reason) = stop_reason {
+                        mark_partial(&mut slice, reason);
+                    }
+                    slice
+                })
+                .collect();
+
+            if slices.is_empty() {
+                let mut empty = ExecutionSlice::empty(start);
+                if let Some(reason) = stop_reason {
+                    mark_partial(&mut empty, reason);
+                }
+                slices.push(empty);
+            }
+
+            all_slices.extend(slices);
+        }
+
+        // Sort all slices by richness
+        all_slices.sort_by_key(|s| {
+            let complete = s.completeness.complete;
+            let calls = s.calls.len();
+            let steps = s.steps.len();
+            (
+                std::cmp::Reverse(complete),
+                std::cmp::Reverse(calls),
+                std::cmp::Reverse(steps),
+            )
+        });
+
+        Ok(all_slices)
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
     fn to_slice(&self, entry: SymbolId, state: FlowState) -> ExecutionSlice {
         let status = match state.partial {
             Some(reason) => SliceStatus::Partial { reason },
             None => SliceStatus::Complete,
+        };
+        let hit: Vec<PartialReason> = state.partial.into_iter().collect();
+        let completeness = FlowCompleteness {
+            limits: FlowLimits {
+                max_states: self.budget.max_states,
+                max_steps: self.budget.max_steps,
+                max_depth: self.budget.max_depth,
+                max_loop_iter: self.budget.max_loop_iter,
+                max_paths: 0,
+                hit: hit.clone(),
+            },
+            complete: hit.is_empty(),
+            reasons: hit,
         };
         ExecutionSlice {
             entry,
@@ -340,6 +499,7 @@ impl<'g> FlowExplorer<'g> {
             returns: state.returns,
             exceptions: state.exceptions,
             stats: self.stats,
+            completeness,
         }
     }
 
@@ -372,6 +532,13 @@ impl<'g> FlowExplorer<'g> {
         }
         let elem = frame.data.chain[pos];
 
+        // A self id at a non-entry position is a plain statement placeholder,
+        // not a recursive call. Recording it as a Call invents a call site.
+        if elem >= 100 && elem == frame.func {
+            self.on_plain(state, pos);
+            return Ok(Next::Step);
+        }
+
         match elem {
             MARKER_CALL_ENTER => self.on_call(state, work, pos).await?,
             MARKER_CALL_EXIT => self.on_call_exit(state, pos),
@@ -389,7 +556,7 @@ impl<'g> FlowExplorer<'g> {
             MARKER_LOOP_BACK => self.on_loop_back(state, pos),
             MARKER_BREAK => self.on_break(state, pos),
             MARKER_CONTINUE => self.on_continue(state, pos),
-            MARKER_SWITCH_START => self.on_switch_start(state, pos),
+            MARKER_SWITCH_START => self.on_switch_start(state, work, pos),
             MARKER_SWITCH_CASE => self.on_plain(state, pos),
             MARKER_SWITCH_CLOSE => self.on_plain(state, pos),
             _ if elem < 100 => self.on_plain(state, pos),
@@ -499,18 +666,32 @@ impl<'g> FlowExplorer<'g> {
 
         let descendant = self.descend_target(state, callee).await?;
         let depth = state.depth() + 1;
-        let file = self
-            .graph
-            .symbols
-            .get(&callee)
-            .map(|s| s.file.clone())
-            .unwrap_or_default();
+        // An unresolved call has no symbol: keep the record's name so the step
+        // still says what was called (`cleanup`, `ereport`, ...).
+        let symbol_name = if callee == 0 {
+            meta.map(|m| m.name.clone()).unwrap_or_default()
+        } else {
+            self.symbol_name(callee)
+        };
+        let file = if callee == 0 {
+            self.graph
+                .symbols
+                .get(&caller)
+                .map(|s| s.file.clone())
+                .unwrap_or_default()
+        } else {
+            self.graph
+                .symbols
+                .get(&callee)
+                .map(|s| s.file.clone())
+                .unwrap_or_default()
+        };
 
         state.steps.push(SliceStep {
             kind: SliceStepKind::Call,
             func: caller,
             symbol: callee,
-            symbol_name: self.symbol_name(callee),
+            symbol_name,
             file,
             line,
             call_site: Some(call_site.clone()),
@@ -632,12 +813,20 @@ impl<'g> FlowExplorer<'g> {
         };
         let symbol = self.graph.symbols.get(&callee);
         let depth = state.depth();
-        let file = symbol.map(|s| s.file.clone()).unwrap_or_default();
+        let symbol_name = if callee == 0 {
+            meta.map(|m| m.name.clone()).unwrap_or_default()
+        } else {
+            self.symbol_name(callee)
+        };
+        let file = symbol
+            .map(|s| s.file.clone())
+            .or_else(|| self.graph.symbols.get(&caller).map(|s| s.file.clone()))
+            .unwrap_or_default();
         state.steps.push(SliceStep {
             kind: SliceStepKind::Return,
             func: callee,
             symbol: callee,
-            symbol_name: self.symbol_name(callee),
+            symbol_name,
             file,
             line,
             call_site: Some(call_site.clone()),
@@ -665,7 +854,10 @@ impl<'g> FlowExplorer<'g> {
         let meta = frame.data.calls.get(&pos);
         let line = meta.map(|m| m.line).unwrap_or(0);
         let symbol = self.graph.symbols.get(&elem);
-        let file = symbol.map(|s| s.file.clone()).unwrap_or_default();
+        let file = symbol
+            .map(|s| s.file.clone())
+            .or_else(|| self.graph.symbols.get(&caller).map(|s| s.file.clone()))
+            .unwrap_or_default();
         let depth = state.depth() + 1;
         let call_site = CallSiteRef {
             caller,
@@ -678,7 +870,11 @@ impl<'g> FlowExplorer<'g> {
             kind: SliceStepKind::Call,
             func: caller,
             symbol: elem,
-            symbol_name: self.symbol_name(elem),
+            symbol_name: if elem == 0 {
+                meta.map(|m| m.name.clone()).unwrap_or_default()
+            } else {
+                self.symbol_name(elem)
+            },
             file,
             line,
             call_site: Some(call_site.clone()),
@@ -915,13 +1111,17 @@ impl<'g> FlowExplorer<'g> {
                 Ok(true)
             }
             HandlerResolution::NoMatch | HandlerResolution::Indeterminate { .. } => {
-                if matches!(resolution, HandlerResolution::Indeterminate { .. }) {
-                    state
-                        .partial
-                        .get_or_insert(PartialReason::IndeterminateHandler);
-                }
+                // An unmatched clause in an intermediate frame is a normal hop
+                // outward: only the frame that finally gives up (or the outer
+                // frame with no callers left) makes the slice indeterminate.
+                let indeterminate = matches!(resolution, HandlerResolution::Indeterminate { .. });
                 self.unwind_to_caller(state, exc);
                 if state.frames.is_empty() {
+                    if indeterminate {
+                        state
+                            .partial
+                            .get_or_insert(PartialReason::IndeterminateHandler);
+                    }
                     let symbol = self.graph.symbols.get(&self.last_unwound(state)).cloned();
                     let (id, name, file, line) = match &symbol {
                         Some(s) => (s.id, s.name.clone(), s.file.clone(), s.line),
@@ -1424,37 +1624,71 @@ impl<'g> FlowExplorer<'g> {
 
     fn on_continue(&mut self, state: &mut FlowState, pos: usize) {
         let Some(frame) = state.top() else { return };
-        if let Some((loop_pos, _)) = frame.loops.last().copied() {
+        let func = frame.func;
+        if let Some((loop_pos, back)) = frame.loops.last().copied() {
+            // `continue` skips LOOP_BACK, so it must charge the iteration cap
+            // itself; otherwise a continue-driven loop never terminates.
+            let count = state.loop_iters.entry((func, loop_pos)).or_insert(1);
+            *count += 1;
+            let exhausted = *count >= self.budget.max_loop_iter;
             let frame = state.top_mut().expect("frame");
-            frame.pos = loop_pos + 1;
+            if exhausted {
+                frame.loops.pop();
+                frame.pos = back + 1;
+            } else {
+                frame.pos = loop_pos + 1;
+            }
         } else if let Some(frame) = state.top_mut() {
             frame.pos = pos + 1;
         }
     }
 
-    fn on_switch_start(&mut self, state: &mut FlowState, pos: usize) {
+    fn on_switch_start(
+        &mut self,
+        state: &mut FlowState,
+        work: &mut VecDeque<FlowState>,
+        pos: usize,
+    ) {
         let Some(frame) = state.top() else { return };
         let (cases, close) = switch_layout(&frame.data.chain, pos);
         let close = close.unwrap_or(pos);
-        let symbol = self.graph.symbols.get(&frame.func).cloned();
-        state.steps.push(SliceStep {
-            kind: SliceStepKind::Branch,
-            func: frame.func,
-            symbol: frame.func,
-            symbol_name: self.symbol_name(frame.func),
-            file: symbol.as_ref().map(|s| s.file.clone()).unwrap_or_default(),
-            line: symbol.as_ref().map(|s| s.line).unwrap_or(0),
-            call_site: None,
-            depth: state.depth(),
-            provenance: Provenance {
-                via: None,
-                symbol: frame.func,
+        let func = frame.func;
+        let symbol = self.graph.symbols.get(&func).cloned();
+
+        // One state per case arm: entering at SWITCH_CASE + 1 runs that case
+        // body. Without the fork every path would take only the first case.
+        let mut forks: Vec<FlowState> = Vec::with_capacity(cases.len());
+        for (idx, &case) in cases.iter().enumerate() {
+            let mut fork = state.clone();
+            fork.branch_path.extend([pos * 2, idx]);
+            fork.steps.push(SliceStep {
+                kind: SliceStepKind::Branch,
+                func,
+                symbol: func,
+                symbol_name: self.symbol_name(func),
+                file: symbol.as_ref().map(|s| s.file.clone()).unwrap_or_default(),
                 line: symbol.as_ref().map(|s| s.line).unwrap_or(0),
-            },
-        });
-        let first = cases.first().copied().unwrap_or(close);
-        let frame = state.top_mut().expect("frame");
-        frame.pos = first;
+                call_site: None,
+                depth: fork.depth(),
+                provenance: Provenance {
+                    via: None,
+                    symbol: func,
+                    line: symbol.as_ref().map(|s| s.line).unwrap_or(0),
+                },
+            });
+            if let Some(frame) = fork.top_mut() {
+                frame.pos = case + 1;
+            }
+            forks.push(fork);
+        }
+
+        if let Some(first) = forks.drain(..1).next() {
+            *state = first;
+        } else if let Some(frame) = state.top_mut() {
+            // No case at all: skip the switch.
+            frame.pos = close + 1;
+        }
+        work.extend(forks);
     }
 
     fn on_plain(&mut self, state: &mut FlowState, pos: usize) {
