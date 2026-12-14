@@ -359,3 +359,72 @@ fn completeness_survives_formatting() {
         );
     }
 }
+
+#[test]
+fn replay_evidence_survives_formatting() {
+    for style in [OutputStyle::Minimal, OutputStyle::Medium] {
+        let input = json!({
+            "status": "refuted",
+            "claim": {"kind": "Spec", "data": {"entry_id": 100}},
+            "evidence": [],
+            "completeness": {
+                "fully_explored": true,
+                "budget_exhausted": false,
+                "reasons": [],
+                "paths_examined": 1,
+                "states_examined": 1
+            },
+            "counterexample": null,
+            "spec": {
+                "status": "refuted",
+                "vcs": [],
+                "outcomes": [{
+                    "kind": "assertion",
+                    "status": "refuted",
+                    "at": {"chain_pos": 4, "line": 3},
+                    "model": {"values": {"x": {"kind": "int", "value": 0}}},
+                    "replay": {
+                        "args": [{"kind": "int", "value": 0}],
+                        "status": "structural_only",
+                        "path": [{
+                            "step_kind": "call",
+                            "chain_pos": 2,
+                            "symbol_id": 200,
+                            "symbol_name": "target",
+                            "file": "/repo/a.rs",
+                            "line": 2,
+                            "marker": null,
+                            "condition": null
+                        }]
+                    }
+                }],
+                "unsupported": [],
+                "assumptions": [],
+                "completeness": {
+                    "fully_explored": true,
+                    "budget_exhausted": false,
+                    "reasons": [],
+                    "paths_examined": 1,
+                    "states_examined": 1
+                }
+            },
+            "report": "Proof Report: structural_only"
+        });
+        let out = tools::format_response("/repo", &input.to_string(), DetailLevel::Minimal, style)
+            .unwrap();
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            result["spec"]["outcomes"][0]["replay"]["status"], "structural_only",
+            "style {style:?}"
+        );
+        assert_eq!(
+            result["spec"]["outcomes"][0]["replay"]["args"][0]["value"],
+            json!(0)
+        );
+        assert_eq!(
+            result["spec"]["outcomes"][0]["replay"]["path"][0]["symbol_name"],
+            "target"
+        );
+        assert_eq!(result["report"], "Proof Report: structural_only");
+    }
+}

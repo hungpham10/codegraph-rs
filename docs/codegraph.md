@@ -85,6 +85,25 @@ Check a structural claim about the indexed flow graph. The tool takes a single c
 
 **Never** treat `unknown` as `proved`. If the author intended a guarantee, the gap must be resolved before merge.
 
+**Replay and report.** Refuted spec obligations carry a `replay` object: converted
+arguments, a status (`structural_only`, `not_attempted`, or `mismatch`), and the
+structural path walked in the IR. `structural_only` validates the recorded path
+facts only — it does not mean the code was executed or that arithmetic was
+checked. Spec-bearing responses also include a human-readable `report` string.
+The sandbox-backed replay is not implemented yet; when a path is underdetermined
+the status is `not_attempted` with a reason, never an implicit pass.
+
+**Future sandbox replay (planned Phase 7b).** When a future sandbox-backed replay
+is enabled and a refuted obligation has a model, the observed JIT+Rhai trace
+will be compared against the structural path and the model's `$ret` assignment
+(if any). A `validated` status will mean the observed trace matched the
+structural path and (when the solver model assigns `$ret`) the observed return
+value matched the model. **This does not verify fixed-width arithmetic**; both
+the Z3 model (unbounded integer) and the sandbox ABI (i64) may diverge from the
+source language's declared widths. The report will list exactly what was
+compared (path, mock order, branch decisions, and return value only when the
+model assigns `$ret`) and state that fixed-width arithmetic is not validated.
+
 ## Document & binary graphs
 Document tools are `codegraph_graphdoc_*` (ingest file/dir, search, search_value,
 search_struct, hydrate, list, patterns, remove). `codegraph_graphdoc_ingest`

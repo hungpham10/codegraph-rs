@@ -154,6 +154,9 @@ pub struct VcOutcome {
     /// decomposed conjunction goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_of: Option<usize>,
+    /// Replay evidence for refuted obligations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<crate::replay::SpecCounterexample>,
 }
 
 impl VcOutcome {
@@ -165,6 +168,7 @@ impl VcOutcome {
             at,
             model: None,
             child_of: None,
+            replay: None,
         }
     }
 
@@ -176,6 +180,7 @@ impl VcOutcome {
             at,
             model: None,
             child_of: None,
+            replay: None,
         }
     }
 }

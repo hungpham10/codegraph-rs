@@ -6,6 +6,7 @@
 
 pub mod ir;
 pub mod kernel;
+pub mod replay;
 pub mod solver;
 pub mod spec;
 pub mod symbolic;
@@ -16,6 +17,7 @@ use codegraph_graph::FlowStepKind;
 use serde::{Deserialize, Serialize};
 
 pub use ir::{ExplorationBudget, IncompletenessReason};
+pub use replay::{ConversionError, ConvertedArg, ReplayStatus, SpecCounterexample};
 pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
 pub use vc::{SpecProof, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome, VerificationCondition};
@@ -91,7 +93,7 @@ impl IntoProofStepKind for FlowStepKind {
 }
 
 /// One step of an evidence path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathStep {
     pub step_kind: ProofStepKind,
     pub chain_pos: usize,
@@ -301,6 +303,9 @@ pub struct ProofOutput {
     /// Separate spec-level result; never merged with the graph claim status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<SpecProof>,
+    /// Human-readable proof report (spec only). Generated when a spec is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
 }
 
 /// Entry point for the proof kernel.
@@ -409,6 +414,7 @@ impl ProofChecker {
                         at: vc.at,
                         model: child.result.model,
                         child_of: Some(vc_index),
+                        replay: None,
                     });
                 }
             }
@@ -435,6 +441,11 @@ impl ProofChecker {
             };
         }
 
+        // Attach replay results to refuted spec obligations.
+        if let Some(ref mut proof) = spec_proof {
+            replay::attach_to_spec_proof(proof, input.spec.as_ref().unwrap(), &ir, &file);
+        }
+
         // Spec-only check: no graph property to decide.
         if matches!(input.claim, Claim::Spec { .. }) {
             let completeness = spec_proof
@@ -445,6 +456,22 @@ impl ProofChecker {
                 .as_ref()
                 .map(|proof| proof.assumptions.clone())
                 .unwrap_or_default();
+            let report = spec_proof.as_ref().map(|p| {
+                replay::format_proof_report(
+                    &ProofOutput {
+                        status: ProofStatus::Unknown,
+                        claim: input.claim.clone(),
+                        evidence: Vec::new(),
+                        completeness: completeness.clone(),
+                        counterexample: None,
+                        assumptions: assumptions.clone(),
+                        unused_models: Vec::new(),
+                        spec: Some(p.clone()),
+                        report: None,
+                    },
+                    &file,
+                )
+            });
             return Ok(ProofOutput {
                 status: ProofStatus::Unknown,
                 claim: input.claim.clone(),
@@ -454,6 +481,7 @@ impl ProofChecker {
                 assumptions,
                 unused_models: Vec::new(),
                 spec: spec_proof,
+                report,
             });
         }
 
@@ -483,6 +511,29 @@ impl ProofChecker {
             .iter()
             .any(|reason| ExplorationBudget::is_cap_reason(*reason));
 
+        let report = spec_proof.as_ref().map(|p| {
+            replay::format_proof_report(
+                &ProofOutput {
+                    status,
+                    claim: input.claim.clone(),
+                    evidence: outcome.evidence.clone(),
+                    completeness: CompletenessReport {
+                        fully_explored: outcome.incompleteness.is_empty(),
+                        budget_exhausted,
+                        reasons: outcome.incompleteness.clone(),
+                        paths_examined: outcome.paths_examined,
+                        states_examined: outcome.states_examined,
+                    },
+                    counterexample: counterexample.clone(),
+                    assumptions: models.assumptions.clone(),
+                    unused_models: models.unused.clone(),
+                    spec: Some(p.clone()),
+                    report: None,
+                },
+                &file,
+            )
+        });
+
         Ok(ProofOutput {
             status,
             claim: input.claim.clone(),
@@ -498,6 +549,7 @@ impl ProofChecker {
             assumptions: models.assumptions,
             unused_models: models.unused,
             spec: spec_proof,
+            report,
         })
     }
 }
@@ -1371,5 +1423,300 @@ mod tests {
             .outcomes
             .iter()
             .all(|outcome| outcome.child_of.is_none()));
+    }
+
+    // ── Phase 7: replay tests (no solver required) ──
+
+    fn replay_vc(assumptions: Vec<Expr>, at: usize) -> VerificationCondition {
+        VerificationCondition {
+            kind: VcKind::Assertion,
+            goal: Expr::Bool(true),
+            assumptions,
+            at: VcNodeRef::at_pos(at),
+            source: AssumptionSource::UserContract,
+        }
+    }
+
+    fn branch_spec(predicate_at: Option<u32>) -> Spec {
+        let mut spec = Spec::default();
+        if let Some(at) = predicate_at {
+            spec.branch_conditions = vec![LocatedExpr {
+                at,
+                expr: var("c"),
+                source: AssumptionSource::UserContract,
+            }];
+        }
+        spec
+    }
+
+    fn if_else_flow() -> FlowResult {
+        // 0 entry, 1 IF_TRUE, 2 then-target, 3 IF_FALSE, 4 else-target, 5 BRANCH_END, 6 RETURN
+        flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_IF_TRUE,
+                200,
+                codegraph_core::MARKER_IF_FALSE,
+                300,
+                codegraph_core::MARKER_BRANCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "then_target", Some(200)), (4, "else_target", Some(300))],
+        )
+    }
+
+    #[test]
+    fn replay_linear_walk_reaches_target() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_CALL_ENTER,
+                200,
+                codegraph_core::MARKER_CALL_EXIT,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let ir = ir::normalize_flow_result(&flow);
+        let vc = replay_vc(Vec::new(), 4);
+        let (status, path) = replay::GraphReplayer.replay(&ir, &vc, &Spec::default(), "entry.rs");
+        assert_eq!(status, ReplayStatus::StructuralOnly);
+        assert_eq!(path.len(), 5);
+        assert_eq!(path.last().unwrap().chain_pos, 4);
+        assert!(path
+            .iter()
+            .any(|step| step.symbol_name == "target" && step.step_kind == ProofStepKind::Call));
+    }
+
+    #[test]
+    fn replay_then_arm_follows_recorded_predicate() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(vec![var("c")], 6);
+        let (status, path) = replay::GraphReplayer.replay(&ir, &vc, &spec, "entry.rs");
+        assert_eq!(status, ReplayStatus::StructuralOnly);
+        let positions: Vec<usize> = path.iter().map(|step| step.chain_pos).collect();
+        assert!(positions.contains(&2), "then arm visited: {positions:?}");
+        assert!(!positions.contains(&4), "else arm skipped: {positions:?}");
+    }
+
+    #[test]
+    fn replay_else_arm_follows_negated_predicate() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(vec![Expr::Not(Box::new(var("c")))], 6);
+        let (status, path) = replay::GraphReplayer.replay(&ir, &vc, &spec, "entry.rs");
+        assert_eq!(status, ReplayStatus::StructuralOnly);
+        let positions: Vec<usize> = path.iter().map(|step| step.chain_pos).collect();
+        assert!(positions.contains(&4), "else arm visited: {positions:?}");
+        assert!(!positions.contains(&2), "then arm skipped: {positions:?}");
+    }
+
+    #[test]
+    fn replay_undetermined_branch_not_attempted() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(Vec::new(), 6);
+        let (status, _) = replay::GraphReplayer.replay(&ir, &vc, &spec, "entry.rs");
+        match status {
+            ReplayStatus::NotAttempted { reason } => {
+                assert!(reason.contains("chain position 1"), "{reason}");
+            }
+            other => panic!("expected NotAttempted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_missing_predicate_not_attempted() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let vc = replay_vc(vec![var("c")], 6);
+        let (status, _) = replay::GraphReplayer.replay(&ir, &vc, &Spec::default(), "entry.rs");
+        match status {
+            ReplayStatus::NotAttempted { reason } => {
+                assert!(reason.contains("no branch predicate"), "{reason}");
+            }
+            other => panic!("expected NotAttempted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_conflicting_assumptions_mismatch() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(vec![var("c"), Expr::Not(Box::new(var("c")))], 6);
+        let (status, _) = replay::GraphReplayer.replay(&ir, &vc, &spec, "entry.rs");
+        assert!(matches!(status, ReplayStatus::Mismatch { .. }));
+    }
+
+    #[test]
+    fn replay_switch_not_attempted() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_SWITCH_CASE,
+                200,
+                codegraph_core::MARKER_SWITCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let ir = ir::normalize_flow_result(&flow);
+        let vc = replay_vc(Vec::new(), 4);
+        let (status, _) = replay::GraphReplayer.replay(&ir, &vc, &Spec::default(), "entry.rs");
+        match status {
+            ReplayStatus::NotAttempted { reason } => {
+                assert!(reason.contains("SWITCH_CASE"), "{reason}");
+            }
+            other => panic!("expected NotAttempted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_unreachable_target_mismatch() {
+        let flow = flow_with_calls(vec![100, codegraph_core::MARKER_RETURN], vec![]);
+        let ir = ir::normalize_flow_result(&flow);
+        let vc = replay_vc(Vec::new(), 9);
+        let (status, _) = replay::GraphReplayer.replay(&ir, &vc, &Spec::default(), "entry.rs");
+        assert!(matches!(status, ReplayStatus::Mismatch { .. }));
+    }
+
+    #[cfg(feature = "solver-z3")]
+    #[test]
+    fn replay_refuted_postcondition_carries_structural_only() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_CALL_ENTER,
+                200,
+                codegraph_core::MARKER_CALL_EXIT,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let mut spec = spec_with(4);
+        spec.post = vec![Expr::Lt(Box::new(var("x")), Box::new(Expr::Int(0)))];
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec);
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        let refuted = proof
+            .outcomes
+            .iter()
+            .find(|o| o.kind == VcKind::PostCondition && o.status == ProofStatus::Refuted)
+            .expect("refuted PostCondition");
+
+        let replay = refuted.replay.as_ref().expect("replay attached");
+        assert_eq!(replay.status, ReplayStatus::StructuralOnly);
+        let args = replay.args.as_ref().expect("converted args");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(args[0], ConvertedArg::Int(_)));
+        assert!(!replay.path.is_empty());
+        assert_eq!(
+            replay.path.last().unwrap().chain_pos,
+            refuted.at.chain_pos,
+            "the replay must walk to the obligation's own location"
+        );
+    }
+
+    #[test]
+    fn replay_absent_without_refutation_and_old_json_decodes() {
+        // Without a solver every obligation stays unknown; no replay is attached.
+        let flow = flow_with_calls(
+            vec![100, 200, codegraph_core::MARKER_RETURN],
+            vec![(1, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec_with(2));
+
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        if !cfg!(feature = "solver-z3") {
+            let proof = out.spec.as_ref().expect("spec proof");
+            assert!(proof.outcomes.iter().all(|o| o.replay.is_none()));
+            let json = serde_json::to_value(&out).unwrap();
+            assert!(json["spec"]["outcomes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o.get("replay").is_none()));
+        }
+
+        // Old JSON without replay still decodes.
+        let json = serde_json::json!({
+            "kind": "post_condition",
+            "status": "unknown",
+            "at": { "chain_pos": 2, "line": 3 }
+        });
+        let outcome: VcOutcome = serde_json::from_value(json).unwrap();
+        assert!(outcome.replay.is_none());
+    }
+
+    #[test]
+    fn report_present_when_spec_supplied() {
+        let flow = flow_with_calls(
+            vec![100, 200, codegraph_core::MARKER_RETURN],
+            vec![(1, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec_with(2));
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let report = out.report.expect("report");
+        assert!(report.contains("Proof Report"));
+        assert!(report.contains("Spec proof status"));
+        assert!(report.contains("structural evidence"));
+    }
+
+    #[cfg(feature = "solver-z3")]
+    #[test]
+    fn report_mentions_structural_only_for_refuted_spec() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_CALL_ENTER,
+                200,
+                codegraph_core::MARKER_CALL_EXIT,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let mut spec = spec_with(4);
+        spec.post = vec![Expr::Lt(Box::new(var("x")), Box::new(Expr::Int(0)))];
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        })
+        .with_spec(spec);
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let report = out.report.expect("report");
+        assert!(report.contains("structural_only"), "{report}");
+    }
+
+    #[test]
+    fn report_absent_for_graph_only_claim() {
+        let flow = flow_with_calls(
+            vec![100, 200, codegraph_core::MARKER_RETURN],
+            vec![(1, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Reachable {
+            entry_id: 100,
+            target_id: 200,
+        });
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        assert!(out.report.is_none());
+        assert!(out.spec.is_none());
     }
 }

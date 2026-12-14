@@ -333,3 +333,81 @@ async fn proof_config_rejects_unknown_solver() {
     .unwrap_err();
     assert!(err.to_string().contains("unsupported proof solver"));
 }
+
+/// `x > 0` and `x < 0` cannot both hold: the assertion is refuted with a model.
+#[cfg(feature = "solver-z3")]
+fn refuted_spec_args() -> Value {
+    json!({
+        "claim": { "kind": "Spec", "data": { "entry_id": A } },
+        "spec": {
+            "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+            "pre": [{ "kind": "gt", "args": [
+                { "kind": "var", "args": "x" },
+                { "kind": "int", "args": 0 }
+            ] }],
+            "asserts": [{ "at": 4, "expr": { "kind": "lt", "args": [
+                { "kind": "var", "args": "x" },
+                { "kind": "int", "args": 0 }
+            ] } }]
+        },
+        "file": "a.rs"
+    })
+}
+
+#[tokio::test]
+async fn proof_graph_only_has_no_report_or_replay() {
+    let (api, _dir, root) = api_with_call().await;
+    let out = proof(
+        &api,
+        &root,
+        json!({ "kind": "Reachable", "data": { "entry_id": A, "target_id": B } }),
+    )
+    .await;
+    assert_eq!(out["status"], "proved");
+    assert!(out.get("report").is_none());
+    assert!(out.get("spec").is_none());
+}
+
+#[tokio::test]
+async fn proof_spec_report_present_without_solver() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"none\"\n");
+    let out = proof_with(&api, &root, implication_spec_args()).await;
+    assert_eq!(out["spec"]["status"], "unknown");
+    let report = out["report"].as_str().expect("report");
+    assert!(report.contains("Proof Report"), "{report}");
+    assert!(report.contains("Spec proof status"), "{report}");
+    // Unknown obligations carry no replay evidence.
+    assert!(out["spec"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|o| o.get("replay").is_none()));
+}
+
+#[cfg(feature = "solver-z3")]
+#[tokio::test]
+async fn proof_refuted_spec_carries_structural_replay() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"z3\"\n");
+    let out = proof_with(&api, &root, refuted_spec_args()).await;
+    assert_eq!(out["spec"]["status"], "refuted");
+
+    let refuted = out["spec"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|outcome| outcome["status"] == "refuted")
+        .expect("refuted outcome");
+    assert_eq!(refuted["replay"]["status"], "structural_only");
+    assert!(refuted["replay"]["args"].is_array());
+    // The minimal formatter may compact repeated path records into {columns, rows}.
+    let path = &refuted["replay"]["path"];
+    let rows = path
+        .as_array()
+        .or_else(|| path.get("rows").and_then(|rows| rows.as_array()));
+    assert!(rows.is_some_and(|rows| !rows.is_empty()), "{path}");
+
+    let report = out["report"].as_str().expect("report");
+    assert!(report.contains("structural_only"), "{report}");
+}

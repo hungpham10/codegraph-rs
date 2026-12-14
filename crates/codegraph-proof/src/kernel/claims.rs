@@ -190,7 +190,7 @@ fn steps_for(ir: &ProofIR, path: &Path, file: &str) -> Vec<PathStep> {
     path.nodes.iter().map(|&n| step(ir, n, file)).collect()
 }
 
-fn step_kind(kind: CFGNodeKind) -> ProofStepKind {
+pub(crate) fn step_kind(kind: CFGNodeKind) -> ProofStepKind {
     match kind {
         CFGNodeKind::Entry => ProofStepKind::Enter,
         CFGNodeKind::CallSite => ProofStepKind::Call,

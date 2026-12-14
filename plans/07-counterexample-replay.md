@@ -298,7 +298,9 @@ Each must not panic, must not invent `0`, and must not be `Validated`.
 
 ---
 
-**Status**: Design reconciled 2026-12-14. Implementation has not started. Depends on the Phase 6 gate, which is committed (`6a62336`), including runtime solver selection.
+**Status**: DONE (Phase 7) — implemented on 2026-12-15. Structural replay and the
+proof report ship; the sandbox adapter remains deferred. See §13 for the
+implemented shape and §12 for the review findings it resolves.
 
 ---
 
@@ -377,3 +379,83 @@ Keep the rule that a replay can only validate decisions represented in the
 failing VC/IR; model values for unconstrained variables cannot establish a
 path. Preserve `Unknown`/`NotAttempted` for underdetermined paths and avoid
 presenting structural replay as arithmetic execution or a safety proof.
+---
+
+## 13. Implemented shape (as built, 2026-12-15)
+
+Files: `crates/codegraph-proof/src/replay.rs` (new), `vc.rs`, `lib.rs`;
+tests in `replay.rs`, `lib.rs`, and `crates/codegraph-mcp/src/proof_tests.rs`
+plus a formatter test in `response_tests.rs`.
+
+### 13.1 Types
+
+- `ConvertedArg { Bool, Int(i128), BitVec { bits, width } }` — converted
+  arguments, serialized with a `kind`/`value` tag.
+- `ConversionError { reason }` — conversion outcome, independent of replay
+  status (review finding 12.3).
+- `ReplayStatus { NotAttempted { reason }, StructuralOnly, Validated,
+  Mismatch { detail } }` — `Validated` exists for the deferred sandbox adapter.
+- `SpecCounterexample { args: Option<Vec<ConvertedArg>>, #[serde(flatten)]
+  status: ReplayStatus, path: Vec<PathStep> }` — attached to refuted
+  `VcOutcome.replay`. Flattening keeps JSON as `{"status":"structural_only"}`
+  or `{"status":"not_attempted","reason":...}`; empty args/path are omitted.
+  The structural path is serialized as evidence (review finding 12.4).
+- `ProofOutput.report: Option<String>` — human-readable report, produced only
+  when a spec is supplied; graph-only responses are unchanged.
+
+### 13.2 Conversion boundary handling
+
+`Sort::Int(w)` widths outside 1..=128 are rejected; width 128 uses the full
+`i128` range and widths 1..=127 shift safely. `Sort::BitVec(w)` requires the
+model width to match; width 64 accepts every `u64`, widths 1..=63 reject high
+bits without shifting by the width. Missing assignments, `ModelValue::Unknown`,
+and cross-sort values are explicit errors — no default 0. `Sort::Unknown`
+accepts integer assignments, matching Phase 6's integer encoding of unknown
+sorts.
+
+### 13.3 Structural replay
+
+`GraphReplayer::replay(ir, vc, spec, file)` walks the IR from chain position 0
+to `vc.at.chain_pos`, recording `PathStep`s. Branch arms come only from the
+spec's `branch_conditions` and the failing VC's assumptions: predicate present →
+`BranchTrue`, `Not(predicate)` present → `BranchFalse`. Both polarities →
+`Mismatch`; neither → `NotAttempted`. `LoopBack` follows `LoopExit` (one
+iteration); `SwitchStart`/`SwitchCase`/`TryStart`/`CatchStart`/`FinallyStart`
+and loops without an exit edge return `NotAttempted` because their selection or
+handlers are not recorded in the obligation (review findings 12.5–12.7). A walk
+that cannot reach the recorded location, a detected cycle, or an exhausted step
+budget returns `Mismatch`.
+
+### 13.4 Wiring and report
+
+`replay::attach_to_spec_proof` runs after the solver loop and attaches evidence
+to every refuted obligation with a model (including decomposed children, which
+reuse their parent VC). `format_proof_report` renders the graph claim result,
+each refuted obligation's kind/location/model/args/replay status/path, spec
+assumptions, and completeness, and states that the evidence is structural.
+Reports never describe `structural_only` as execution, arithmetic checking, or
+whole-function safety.
+
+### 13.5 Verification
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all` | clean |
+| `cargo clippy -p codegraph-proof --all-targets -- -D warnings` | clean, with and without `solver-z3` |
+| `cargo test -p codegraph-proof` | 126 passed |
+| `cargo test -p codegraph-proof --features solver-z3` | 128 passed |
+| `cargo test -p codegraph-mcp` | 34 passed (report/replay absent without solver) |
+| `cargo test -p codegraph-mcp --features solver-z3` | 35 passed (refuted spec carries `structural_only`) |
+
+### 13.6 Implemented as a separate phase
+
+The sandbox adapter is implemented in **Phase 7b** (`plans/07b-sandbox-replay.md`).
+Phase 7b adds a neutral observation layer in `codegraph-proof`, a shared
+`sandbox_group_ids` helper in `codegraph-api`, and MCP wiring under
+`ProofInput.sandbox_replay`. It upgrades `SpecCounterexample.status` to
+`Validated`/`Mismatch` when the observed trace matches the structural path
+and (when assigned) the model's `$ret`; otherwise leaves `StructuralOnly`/
+`NotAttempted` with a reason. `Validated` is documented as certifying
+path/mock/decision fidelity under the i64 ABI, plus the return value when the
+solver model assigns `$ret` — not fixed-width arithmetic. The graph
+`Counterexample` and structural replay remain unchanged.
