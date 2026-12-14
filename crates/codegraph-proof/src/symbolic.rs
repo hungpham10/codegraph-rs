@@ -636,8 +636,15 @@ impl Executor<'_> {
     }
 
     fn case_end(&self, case: usize, close: usize) -> usize {
-        for pos in case + 1..close {
-            match Marker::from_id(self.ir.chain[pos]) {
+        for (pos, &elem) in self
+            .ir
+            .chain
+            .iter()
+            .enumerate()
+            .skip(case + 1)
+            .take(close - case - 1)
+        {
+            match Marker::from_id(elem) {
                 Some(Marker::SwitchEnd) | Some(Marker::SwitchCase) | Some(Marker::SwitchClose) => {
                     return pos;
                 }
