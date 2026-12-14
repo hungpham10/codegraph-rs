@@ -84,8 +84,16 @@ pub enum IncompletenessReason {
     NoPredicate,
     /// The exception handler cannot be determined from the available labels.
     IndeterminateHandler,
-    /// No solver is available in this phase.
+    /// No solver backend is compiled into this build (`solver-z3` off).
     SolverUnavailable,
+    /// Solver per-query timeout elapsed.
+    SolverTimeout,
+    /// Solver resource limit exceeded.
+    SolverResourceLimit,
+    /// The solver backend could not translate an expression it should support.
+    SolverTranslationFailure,
+    /// A goal conjunction was split into more children than the configured cap.
+    DecompositionCap,
     /// A referenced symbol does not exist in the indexed chain.
     MissingSymbol,
 }
@@ -113,7 +121,11 @@ impl IncompletenessReason {
             Self::UnsupportedCallArguments => "call arguments are not plain variables",
             Self::NoPredicate => "branch or loop predicate is missing from the specification",
             Self::IndeterminateHandler => "exception handler cannot be determined",
-            Self::SolverUnavailable => "no solver is available in this phase",
+            Self::SolverUnavailable => "no solver backend is compiled into this build",
+            Self::SolverTimeout => "solver per-query timeout elapsed",
+            Self::SolverResourceLimit => "solver resource limit exceeded",
+            Self::SolverTranslationFailure => "solver could not translate the expression",
+            Self::DecompositionCap => "goal decomposition exceeded the child cap",
             Self::MissingSymbol => "referenced symbol is not present in the chain",
         }
     }

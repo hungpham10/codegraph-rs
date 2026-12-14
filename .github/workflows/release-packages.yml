@@ -65,12 +65,12 @@ jobs:
         if: ${{ matrix.target == 'aarch64-unknown-linux-gnu' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
       - name: Build + package .deb
-        run: cargo deb -p codegraph --target ${{ matrix.target }}
+        run: cargo deb -p codegraph --features solver-z3 --target ${{ matrix.target }}
       - name: Upload .deb to release
         run: |
           set -euo pipefail
@@ -104,7 +104,7 @@ jobs:
         if: ${{ matrix.target == 'aarch64-unknown-linux-gnu' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu rpm
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu rpm
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
       - name: Install rpm tooling (x86_64)
         if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
@@ -114,7 +114,7 @@ jobs:
       - name: Install cargo-rpm
         run: cargo install cargo-rpm --locked
       - name: Build + package .rpm
-        run: cargo rpm build -p codegraph --target ${{ matrix.target }}
+        run: cargo rpm build -p codegraph --features solver-z3 --target ${{ matrix.target }}
       - name: Upload .rpm to release
         run: |
           set -euo pipefail
@@ -180,10 +180,10 @@ jobs:
           mkdir -p dl
           gh release download "$TAG" \
             --repo "${{ github.repository }}" \
-            --pattern 'codegraph-x86_64-unknown-linux-musl.tar.gz' \
+            --pattern 'codegraph-x86_64-unknown-linux-gnu.tar.gz' \
             --pattern 'codegraph-aarch64-unknown-linux-gnu.tar.gz' \
             --dir dl
-          x86_sha=$(sha256sum dl/codegraph-x86_64-unknown-linux-musl.tar.gz | awk '{print $1}')
+          x86_sha=$(sha256sum dl/codegraph-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
           arm_sha=$(sha256sum dl/codegraph-aarch64-unknown-linux-gnu.tar.gz | awk '{print $1}')
           echo "X86_SHA=$x86_sha" >> "$GITHUB_ENV"
           echo "ARM_SHA=$arm_sha" >> "$GITHUB_ENV"

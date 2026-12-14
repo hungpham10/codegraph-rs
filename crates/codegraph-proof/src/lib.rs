@@ -6,6 +6,7 @@
 
 pub mod ir;
 pub mod kernel;
+pub mod solver;
 pub mod spec;
 pub mod symbolic;
 pub mod vc;
@@ -15,6 +16,7 @@ use codegraph_graph::FlowStepKind;
 use serde::{Deserialize, Serialize};
 
 pub use ir::{ExplorationBudget, IncompletenessReason};
+pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
 pub use vc::{SpecProof, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome, VerificationCondition};
 
@@ -303,11 +305,33 @@ pub struct ProofOutput {
 
 /// Entry point for the proof kernel.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ProofChecker;
+pub struct ProofChecker {
+    /// Backend selected for spec obligations.
+    solver: solver::SolverSelection,
+    /// Per-query solver limits.
+    solver_config: SolverConfig,
+}
 
 impl ProofChecker {
+    /// Checker that uses whichever solver backend was compiled in.
     pub fn new() -> Self {
-        Self
+        Self {
+            solver: solver::SolverSelection::Auto,
+            solver_config: SolverConfig::default(),
+        }
+    }
+
+    /// Checker with an explicit backend and limits.
+    pub fn with_solver(selection: solver::SolverSelection, config: SolverConfig) -> Self {
+        Self {
+            solver: selection,
+            solver_config: config,
+        }
+    }
+
+    /// Selected backend for this checker.
+    pub fn solver_selection(&self) -> solver::SolverSelection {
+        self.solver
     }
 
     /// Check a claim against an already-computed flow result.
@@ -329,7 +353,7 @@ impl ProofChecker {
         let file = input.file.clone().unwrap_or_default();
 
         // Spec verification is independent of the graph claim verdict.
-        let spec_proof = match (&input.spec, &input.claim) {
+        let mut spec_proof = match (&input.spec, &input.claim) {
             (Some(spec), _) => {
                 spec.validate(&ir)
                     .map_err(|e| Error::Invalid(format!("invalid spec: {e}")))?;
@@ -342,6 +366,74 @@ impl ProofChecker {
             }
             (None, _) => None,
         };
+
+        // If we have a spec, run the solver on obligation VCs.
+        if let Some(ref mut proof) = spec_proof {
+            let mut solver = solver::make_solver_for(self.solver, self.solver_config);
+
+            // Sort environment from the declared parameters. Unknown sorts are
+            // translated as integers so opaque values stay representable.
+            let mut sort_env = spec::SortEnv::new();
+            for param in &input.spec.as_ref().expect("spec is present").params {
+                sort_env.insert(param.name.clone(), param.sort);
+            }
+
+            // `outcomes` holds one entry per obligation VC, in VC order.
+            let obligation_indices: Vec<usize> = proof
+                .vcs
+                .iter()
+                .enumerate()
+                .filter(|(_, vc)| vc.kind.is_obligation())
+                .map(|(index, _)| index)
+                .collect();
+
+            let mut children = Vec::new();
+            for (outcome_index, &vc_index) in obligation_indices.iter().enumerate() {
+                let vc = &proof.vcs[vc_index];
+                let checked =
+                    solver::check_obligation(&mut solver, &vc.assumptions, &vc.goal, &sort_env);
+
+                let Some(outcome) = proof.outcomes.get_mut(outcome_index) else {
+                    continue;
+                };
+                let previous_reason = outcome.reason;
+                outcome.status = status_of(checked.result.status);
+                outcome.model = checked.result.model.clone();
+                outcome.reason = solver_reason(checked.result.reason, previous_reason);
+
+                for child in checked.children {
+                    children.push(VcOutcome {
+                        kind: vc.kind,
+                        status: status_of(child.result.status),
+                        reason: solver_reason(child.result.reason, None),
+                        at: vc.at,
+                        model: child.result.model,
+                        child_of: Some(vc_index),
+                    });
+                }
+            }
+            proof.outcomes.extend(children);
+
+            // Aggregate from obligation outcomes only. Structural records never
+            // influence the spec verdict.
+            let obligation_outcomes: Vec<ProofStatus> = proof.outcomes[..obligation_indices.len()]
+                .iter()
+                .map(|outcome| outcome.status)
+                .collect();
+
+            proof.status = if obligation_outcomes.is_empty() {
+                ProofStatus::Unknown
+            } else if obligation_outcomes
+                .iter()
+                .all(|s| *s == ProofStatus::Proved)
+            {
+                ProofStatus::Proved
+            } else if obligation_outcomes.contains(&ProofStatus::Refuted) {
+                ProofStatus::Refuted
+            } else {
+                ProofStatus::Unknown
+            };
+        }
 
         // Spec-only check: no graph property to decide.
         if matches!(input.claim, Claim::Spec { .. }) {
@@ -407,6 +499,38 @@ impl ProofChecker {
             unused_models: models.unused,
             spec: spec_proof,
         })
+    }
+}
+
+/// Map a solver satisfiability result onto a proof verdict.
+fn status_of(result: solver::SatResult) -> ProofStatus {
+    match result {
+        solver::SatResult::Sat => ProofStatus::Refuted,
+        solver::SatResult::Unsat => ProofStatus::Proved,
+        solver::SatResult::Unknown => ProofStatus::Unknown,
+    }
+}
+
+/// Map a solver reason onto an incompleteness reason.
+///
+/// A translation failure is reported as `SolverTranslationFailure` unless an
+/// earlier phase already recorded a more specific reason (for example
+/// `UnsupportedMemory`).
+fn solver_reason(
+    reason: Option<solver::SolverUnknownReason>,
+    previous: Option<IncompletenessReason>,
+) -> Option<IncompletenessReason> {
+    use solver::SolverUnknownReason as Reason;
+    match reason {
+        None => None,
+        Some(Reason::SolverUnavailable) => Some(IncompletenessReason::SolverUnavailable),
+        Some(Reason::Timeout) => Some(IncompletenessReason::SolverTimeout),
+        Some(Reason::ResourceLimit) => Some(IncompletenessReason::SolverResourceLimit),
+        Some(Reason::DecompositionCap) => Some(IncompletenessReason::DecompositionCap),
+        Some(Reason::TranslationFailure) => {
+            Some(previous.unwrap_or(IncompletenessReason::SolverTranslationFailure))
+        }
+        Some(Reason::InternalError) => Some(IncompletenessReason::SolverUnavailable),
     }
 }
 
@@ -819,17 +943,27 @@ mod tests {
         // Graph claim stays a graph claim.
         assert_eq!(out.status, ProofStatus::Proved);
         let proof = out.spec.expect("spec proof");
-        assert_eq!(proof.status, ProofStatus::Unknown);
+        // The assert and postcondition follow from `pre: x >= 0`, so a solver
+        // proves the spec; without one every obligation stays unknown.
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+            assert!(proof
+                .outcomes
+                .iter()
+                .all(|o| o.status == ProofStatus::Proved));
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+            assert!(proof
+                .outcomes
+                .iter()
+                .all(|o| o.status == ProofStatus::Unknown));
+        }
         let kinds: Vec<VcKind> = proof.vcs.iter().map(|vc| vc.kind).collect();
         assert!(kinds.contains(&VcKind::PreCondition));
         assert!(kinds.contains(&VcKind::Assertion));
         assert!(kinds.contains(&VcKind::PostCondition));
         assert!(proof.unsupported.is_empty());
         assert!(proof.completeness.fully_explored);
-        assert!(proof
-            .outcomes
-            .iter()
-            .all(|o| o.status == ProofStatus::Unknown));
     }
 
     #[test]
@@ -939,10 +1073,23 @@ mod tests {
         let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
         let proof = out.spec.expect("spec proof");
         assert!(proof.vcs.iter().any(|vc| vc.kind == VcKind::Assertion));
-        assert!(proof
-            .unsupported
-            .iter()
-            .any(|u| u.reason == IncompletenessReason::UnsupportedArithmetic));
+        if cfg!(feature = "solver-z3") {
+            // `x + 1 == 2` does not follow from `x >= 0`, so the solver refutes it.
+            assert!(proof.unsupported.is_empty());
+            assert_eq!(proof.status, ProofStatus::Refuted);
+            let assertion = proof
+                .outcomes
+                .iter()
+                .find(|outcome| outcome.kind == VcKind::Assertion)
+                .expect("assertion outcome");
+            assert_eq!(assertion.status, ProofStatus::Refuted);
+            assert!(assertion.model.is_some());
+        } else {
+            assert!(proof
+                .unsupported
+                .iter()
+                .any(|u| u.reason == IncompletenessReason::UnsupportedArithmetic));
+        }
     }
 
     #[test]
@@ -959,7 +1106,11 @@ mod tests {
         assert_eq!(out.status, ProofStatus::Unknown);
         assert!(out.evidence.is_empty());
         let proof = out.spec.expect("spec proof");
-        assert_eq!(proof.status, ProofStatus::Unknown);
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+        }
         assert!(proof.vcs.iter().any(|vc| vc.kind == VcKind::PreCondition));
     }
 
@@ -970,6 +1121,48 @@ mod tests {
         spec.asserts[0].at = 99;
         let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
         assert!(ProofChecker::new().check_with_flow(&input, &flow).is_err());
+    }
+
+    #[test]
+    fn explicit_none_selection_keeps_obligations_unknown() {
+        let spec = spec_with_pre_and_assert(
+            Expr::Gt(Box::new(var("x")), Box::new(Expr::Int(0))),
+            Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(1))),
+        );
+        let flow = flow_with_calls(vec![100, 0, codegraph_core::MARKER_RETURN], vec![]);
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
+        let out = ProofChecker::with_solver(SolverSelection::None, SolverConfig::default())
+            .check_with_flow(&input, &flow)
+            .unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert_eq!(proof.status, ProofStatus::Unknown);
+        assert!(proof
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.reason == Some(IncompletenessReason::SolverUnavailable)));
+    }
+
+    #[test]
+    fn z3_selection_without_feature_stays_unknown() {
+        let spec = spec_with_pre_and_assert(
+            Expr::Gt(Box::new(var("x")), Box::new(Expr::Int(0))),
+            Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(1))),
+        );
+        let flow = flow_with_calls(vec![100, 0, codegraph_core::MARKER_RETURN], vec![]);
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
+        let out = ProofChecker::with_solver(SolverSelection::Z3, SolverConfig::default())
+            .check_with_flow(&input, &flow)
+            .unwrap();
+        let proof = out.spec.expect("spec proof");
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+            assert!(proof
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.reason == Some(IncompletenessReason::SolverUnavailable)));
+        }
     }
 
     #[test]
@@ -984,5 +1177,199 @@ mod tests {
         assert_eq!(spec.params.len(), 1);
         assert_eq!(spec.params[0].sort, Sort::Int(32));
         assert_eq!(spec.post, vec![bool_expr(true)]);
+    }
+
+    fn spec_with_pre_and_assert(pre: Expr, assertion: Expr) -> Spec {
+        Spec {
+            params: vec![Param {
+                name: "x".into(),
+                sort: Sort::Int(32),
+            }],
+            pre: vec![pre],
+            asserts: vec![LocatedExpr {
+                at: 1,
+                expr: assertion,
+                source: AssumptionSource::UserContract,
+            }],
+            ..Spec::default()
+        }
+    }
+
+    fn spec_only_check(spec: Spec) -> SpecProof {
+        let flow = flow_with_calls(vec![100, 0, codegraph_core::MARKER_RETURN], vec![]);
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
+        ProofChecker::new()
+            .check_with_flow(&input, &flow)
+            .unwrap()
+            .spec
+            .expect("spec proof")
+    }
+
+    #[test]
+    fn solver_proves_implication_from_precondition() {
+        let spec = spec_with_pre_and_assert(
+            Expr::Gt(Box::new(var("x")), Box::new(Expr::Int(0))),
+            Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(1))),
+        );
+        let proof = spec_only_check(spec);
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+            assert!(proof
+                .outcomes
+                .iter()
+                .all(|o| o.reason == Some(IncompletenessReason::SolverUnavailable)));
+        }
+    }
+
+    #[test]
+    fn solver_refutes_and_reports_model() {
+        let spec = spec_with_pre_and_assert(
+            Expr::Gt(Box::new(var("x")), Box::new(Expr::Int(0))),
+            Expr::Lt(Box::new(var("x")), Box::new(Expr::Int(0))),
+        );
+        let proof = spec_only_check(spec);
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Refuted);
+            let assertion = proof
+                .outcomes
+                .iter()
+                .find(|o| o.kind == VcKind::Assertion)
+                .expect("assertion outcome");
+            assert_eq!(assertion.status, ProofStatus::Refuted);
+            let model = assertion.model.as_ref().expect("counterexample model");
+            match model.values.get("x") {
+                Some(crate::solver::ModelValue::Int(value)) => assert!(*value > 0),
+                other => panic!("expected integer assignment for x, got {other:?}"),
+            }
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+        }
+    }
+
+    #[test]
+    fn structural_vcs_never_produce_solver_outcomes() {
+        // `if` with no spec predicate: BranchTrue/BranchFalse/BranchJoin VCs exist,
+        // but none of them is an obligation checked by the solver.
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_IF_TRUE,
+                200,
+                codegraph_core::MARKER_BRANCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![(2, "target", Some(200))],
+        );
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec_with(2));
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        let obligations = proof
+            .vcs
+            .iter()
+            .filter(|vc| vc.kind.is_obligation())
+            .count();
+        let parent_outcomes = proof
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.child_of.is_none())
+            .count();
+        assert_eq!(obligations, parent_outcomes);
+        assert!(proof
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.kind.is_obligation()));
+    }
+
+    #[test]
+    fn solver_decomposes_conjunction_goal() {
+        let post = Expr::And(vec![
+            Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(1))),
+            Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(2))),
+        ]);
+        let mut spec = spec_with(1);
+        spec.pre = vec![Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(2)))];
+        spec.asserts.clear();
+        spec.post = vec![post];
+        let proof = spec_only_check(spec);
+
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+            let children: Vec<&VcOutcome> = proof
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.child_of.is_some())
+                .collect();
+            assert_eq!(children.len(), 2);
+            assert!(children.iter().all(|c| c.status == ProofStatus::Proved));
+            assert!(children
+                .iter()
+                .all(|c| c.child_of.is_some_and(|index| index < proof.vcs.len())));
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+            let children: Vec<&VcOutcome> = proof
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.child_of.is_some())
+                .collect();
+            assert_eq!(children.len(), 2);
+            assert!(children.iter().all(|c| c.status == ProofStatus::Unknown));
+        }
+    }
+
+    #[test]
+    fn solver_decomposition_refuted_child_refutes_parent() {
+        let post = Expr::And(vec![
+            Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(0))),
+            Expr::Lt(Box::new(var("x")), Box::new(Expr::Int(0))),
+        ]);
+        let mut spec = spec_with(1);
+        spec.pre = vec![Expr::Ge(Box::new(var("x")), Box::new(Expr::Int(0)))];
+        spec.asserts.clear();
+        spec.post = vec![post];
+        let proof = spec_only_check(spec);
+
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Refuted);
+            let refuted_child = proof
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.child_of.is_some())
+                .find(|outcome| outcome.status == ProofStatus::Refuted)
+                .expect("refuted child");
+            assert!(refuted_child.model.is_some());
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+            assert!(proof
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.child_of.is_some())
+                .all(|outcome| outcome.status == ProofStatus::Unknown));
+        }
+    }
+
+    #[test]
+    fn solver_decomposition_caps_child_count() {
+        let conjuncts: Vec<Expr> = (1..=solver::MAX_DECOMPOSED_CHILDREN + 1)
+            .map(|i| Expr::Gt(Box::new(var("x")), Box::new(Expr::Int(i as i64))))
+            .collect();
+        let mut spec = spec_with(1);
+        spec.asserts.clear();
+        spec.post = vec![Expr::And(conjuncts)];
+        let proof = spec_only_check(spec);
+
+        // The cap is applied before any solver query, so it holds in both builds.
+        assert_eq!(proof.status, ProofStatus::Unknown);
+        let post = proof
+            .outcomes
+            .iter()
+            .find(|o| o.kind == VcKind::PostCondition)
+            .expect("post outcome");
+        assert_eq!(post.reason, Some(IncompletenessReason::DecompositionCap));
+        assert!(proof
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.child_of.is_none()));
     }
 }

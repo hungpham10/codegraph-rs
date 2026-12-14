@@ -21,8 +21,10 @@ workspace members.
 
 ## Distribution
 
-- GitHub Releases with per-platform archives (Linux x86_64 musl + aarch64,
+- GitHub Releases with per-platform archives (Linux x86_64 gnu + aarch64,
   macOS x86_64 + arm64, Windows x86_64) — see the README install matrix.
+  Releases ship the statically linked Z3 proof backend (`solver-z3`); musl is
+  not built because the prebuilt Z3 archive is glibc-only.
 - `scripts/install.sh` (curl | sh → `~/.local/bin`, override with
   `CODEGRAPH_INSTALL_DIR`) and `scripts/install.ps1` (Windows).
 - Arch Linux AUR package (`packaging/aur`, `codegraph-rs-bin`).

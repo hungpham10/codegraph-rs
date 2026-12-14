@@ -248,22 +248,36 @@ impl Expr {
     }
 
     /// First unsupported construct in pre-order, if any.
+    ///
+    /// Arithmetic and bit-vectors are supported once the Z3 backend is compiled
+    /// in (`solver-z3`); without it they stay unsupported. Memory and
+    /// quantifiers are unsupported in every configuration.
     pub fn first_unsupported(&self) -> Option<UnsupportedExpr> {
         match self {
-            Expr::Add(..) | Expr::Sub(..) | Expr::Mul(..) | Expr::Div(..) => {
-                Some(UnsupportedExpr {
-                    reason: IncompletenessReason::UnsupportedArithmetic,
-                    description: "arithmetic expression".into(),
-                })
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+                if cfg!(feature = "solver-z3") {
+                    a.first_unsupported().or_else(|| b.first_unsupported())
+                } else {
+                    Some(UnsupportedExpr {
+                        reason: IncompletenessReason::UnsupportedArithmetic,
+                        description: "arithmetic expression".into(),
+                    })
+                }
             }
-            Expr::BitAnd(..)
-            | Expr::BitOr(..)
-            | Expr::BitXor(..)
-            | Expr::Shl(..)
-            | Expr::Shr(..) => Some(UnsupportedExpr {
-                reason: IncompletenessReason::UnsupportedBitVector,
-                description: "bit-vector expression".into(),
-            }),
+            Expr::BitAnd(a, b)
+            | Expr::BitOr(a, b)
+            | Expr::BitXor(a, b)
+            | Expr::Shl(a, b)
+            | Expr::Shr(a, b) => {
+                if cfg!(feature = "solver-z3") {
+                    a.first_unsupported().or_else(|| b.first_unsupported())
+                } else {
+                    Some(UnsupportedExpr {
+                        reason: IncompletenessReason::UnsupportedBitVector,
+                        description: "bit-vector expression".into(),
+                    })
+                }
+            }
             Expr::Load(_) | Expr::Store { .. } => Some(UnsupportedExpr {
                 reason: IncompletenessReason::UnsupportedMemory,
                 description: "memory expression".into(),
@@ -659,10 +673,16 @@ mod tests {
     #[test]
     fn detects_unsupported_features() {
         let expr = Expr::Add(Box::new(Expr::Var("x".into())), Box::new(Expr::Int(1)));
-        assert_eq!(
-            expr.first_unsupported().unwrap().reason,
-            IncompletenessReason::UnsupportedArithmetic
-        );
+        let arithmetic = expr.first_unsupported();
+        if cfg!(feature = "solver-z3") {
+            // Arithmetic is translated to Z3 when the backend is compiled in.
+            assert!(arithmetic.is_none());
+        } else {
+            assert_eq!(
+                arithmetic.unwrap().reason,
+                IncompletenessReason::UnsupportedArithmetic
+            );
+        }
 
         let mem = Expr::Load(Box::new(Expr::Int(0)));
         assert_eq!(

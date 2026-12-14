@@ -49,7 +49,7 @@ This directory contains detailed implementation documents for each phase of the 
 | 3A | `03a-environment-models.md` | ✅ Done | `crates/codegraph-proof/src/lib.rs`, `kernel/claims.rs`, `crates/codegraph-mcp/src/tools.rs` |
 | 04 | `04-spec-ir-symbolic.md` | ✅ Done (2026-12-13) | `crates/codegraph-proof/src/spec.rs`, `symbolic.rs`, `vc.rs`, `ir.rs` (Marker/P0 fixes) |
 | 05 | `05-branches-loops-contracts.md` | ✅ Done (2026-12-13) | `crates/codegraph-proof/src/symbolic.rs`, `spec.rs`, `vc.rs` (`kernel/claims.rs` unchanged) |
-| 06 | `06-z3-constraint-layer.md` | ❌ Not started | `crates/codegraph-proof/src/solver/` |
+| 06 | `06-z3-constraint-layer.md` | ✅ Done (2026-12-14) | `crates/codegraph-proof/src/solver/` (`solver-z3` opt-in) |
 | 07 | `07-counterexample-replay.md` | ❌ Not started | `crates/codegraph-proof/src/replay.rs`, `crates/codegraph-sboxes/` |
 | 08 | `08-advanced-semantics.md` | ❌ Not started | (backlog) |
 | 09 | `09-review-skills.md` | ❌ Not started | `skills/` (5 files) |

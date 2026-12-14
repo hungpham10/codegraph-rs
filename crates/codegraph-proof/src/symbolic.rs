@@ -5,8 +5,9 @@
 //! predicates, and exceptions are derived from `build_regions` plus the
 //! extractor's `throw`/`catch` labels. Calls use explicit summaries.
 //!
-//! No solver exists until Phase 6, so every obligation is `Unknown` with
-//! `SolverUnavailable` or a specific unsupported reason.
+//! No solver runs here: every obligation is returned `Unknown` with
+//! `SolverUnavailable` or a specific unsupported reason. `ProofChecker`
+//! attaches the Phase 6 solver and replaces those outcomes.
 
 use crate::ir::{CFGNodeKind, IncompletenessReason, ProofIR};
 use crate::spec::{Expr, Sort, Spec};

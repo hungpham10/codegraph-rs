@@ -15,9 +15,7 @@ codegraph-graph = { path = "../codegraph-graph", features = ["sqlite"] }
 serde = { workspace = true, features = ["derive"] }
 
 # Optional Z3 SMT solver backend
-[dependencies.z3]
-version = "0.25"
-optional = true
+z3 = { version = "0.25", optional = true }
 
 # Test dependencies
 [dev-dependencies]
@@ -29,4 +27,6 @@ pretty_assertions = "1"
 [features]
 default = ["sqlite"]
 sqlite = ["codegraph-graph/sqlite"]
-solver-z3 = ["z3", "codegraph-graph/sqlite"]
+# Z3 backend, statically linked from a prebuilt release archive so binaries do
+# not depend on a system libz3 at build or run time.
+solver-z3 = ["z3", "z3/gh-release", "codegraph-graph/sqlite"]

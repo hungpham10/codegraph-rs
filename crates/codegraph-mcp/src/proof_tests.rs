@@ -267,3 +267,69 @@ async fn proof_spec_only_reports_unknown_and_forces_provenance() {
     // The tool overrides spec provenance: a model-authored spec is never a user contract.
     assert_eq!(out["spec"]["assumptions"][0]["source"], "llmInferredModel");
 }
+
+/// Write `[proof]` into the workspace config so the MCP tool can read it.
+fn write_proof_config(root: &Utf8Path, body: &str) {
+    let dir = root.join(".codegraph");
+    std::fs::create_dir_all(dir.as_std_path()).unwrap();
+    std::fs::write(dir.join("config.toml").as_std_path(), body).unwrap();
+}
+
+/// `x > 0` implies `x >= 1`; a solver proves it, the null backend does not.
+fn implication_spec_args() -> Value {
+    json!({
+        "claim": { "kind": "Spec", "data": { "entry_id": A } },
+        "spec": {
+            "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+            "pre": [{ "kind": "gt", "args": [
+                { "kind": "var", "args": "x" },
+                { "kind": "int", "args": 0 }
+            ] }],
+            "asserts": [{ "at": 4, "expr": { "kind": "ge", "args": [
+                { "kind": "var", "args": "x" },
+                { "kind": "int", "args": 1 }
+            ] } }]
+        }
+    })
+}
+
+#[tokio::test]
+async fn proof_config_solver_none_keeps_spec_unknown() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"none\"\n");
+    let out = proof_with(&api, &root, implication_spec_args()).await;
+    assert_eq!(out["spec"]["status"], "unknown");
+    assert_eq!(out["spec"]["outcomes"][0]["reason"], "solver_unavailable");
+}
+
+#[tokio::test]
+async fn proof_config_solver_z3_proves_when_available() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"z3\"\n");
+    let out = proof_with(&api, &root, implication_spec_args()).await;
+    if cfg!(feature = "solver-z3") {
+        assert_eq!(out["spec"]["status"], "proved");
+    } else {
+        // A requested backend that was not compiled in must stay explicitly unknown.
+        assert_eq!(out["spec"]["status"], "unknown");
+        assert_eq!(out["spec"]["outcomes"][0]["reason"], "solver_unavailable");
+    }
+}
+
+#[tokio::test]
+async fn proof_config_rejects_unknown_solver() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"cvc5\"\n");
+    let err = dispatch_with_api(
+        &api,
+        &root,
+        DetailLevel::Minimal,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_proof",
+        implication_spec_args(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("unsupported proof solver"));
+}

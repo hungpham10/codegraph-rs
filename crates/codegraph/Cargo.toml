@@ -40,6 +40,9 @@ default = ["rdbms"]
 rdbms = ["codegraph-graph/postgres", "codegraph-graph/mysql", "codegraph-mcp/rdbms"]
 # Embedding backend fastembed (semantic search) — OPT-IN, không bật mặc định.
 fastembed = ["codegraph-graph/fastembed"]
+# Z3 proof backend — OPT-IN, liên kết tĩnh (prebuilt archive, không cần libz3
+# trên máy chạy). Chọn bằng `[proof] solver = "z3"` trong config.toml.
+solver-z3 = ["codegraph-mcp/solver-z3"]
 # macOS-only: bật CoreML EP cho ONNX Runtime (embed trên Apple GPU/ANE). Chỉ có
 # nghĩa khi build trên macOS + `--features fastembed,apple-accel`. Non-macOS bật
 # feature này sẽ lỗi (ort coreml chỉ compile trên macOS). Metal EP chưa được

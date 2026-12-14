@@ -88,6 +88,9 @@ struct ConfigFile {
     #[cfg(feature = "binary")]
     #[serde(default)]
     binary: Option<codegraph_binary::BinaryConfig>,
+    /// Proof solver configuration — `[proof]`.
+    #[serde(default)]
+    proof: ProofConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -206,6 +209,89 @@ struct EmbeddingSection {
     /// qua (chạy CPU). Platform khác macOS luôn CPU.
     #[serde(default)]
     execution_provider: Option<String>,
+}
+
+/// Section `[proof]` — proof solver selection and limits.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProofConfig {
+    /// Which solver to use: "none" | "z3". Unknown values are rejected.
+    #[serde(default)]
+    pub solver: Option<String>,
+    /// Per-query timeout in milliseconds.
+    #[serde(default)]
+    pub solver_timeout_ms: Option<u64>,
+    /// Z3 resource limit (rlimit).
+    #[serde(default)]
+    pub solver_rlimit: Option<u64>,
+}
+
+/// Solver backend selection parsed from config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofSolver {
+    None,
+    Z3,
+}
+
+impl ProofSolver {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Ok(ProofSolver::None),
+            "z3" => Ok(ProofSolver::Z3),
+            other => Err(format!(
+                "unsupported proof solver {:?}; use \"none\" or \"z3\"",
+                other
+            )),
+        }
+    }
+}
+
+/// Default per-query proof solver timeout.
+pub const DEFAULT_PROOF_TIMEOUT_MS: u64 = 30_000;
+/// Default proof solver resource limit.
+pub const DEFAULT_PROOF_RLIMIT: u64 = 10_000_000;
+
+/// Resolved solver selection and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProofSettings {
+    pub solver: ProofSolver,
+    pub timeout_ms: u64,
+    pub rlimit: u64,
+}
+
+impl Default for ProofSettings {
+    fn default() -> Self {
+        Self {
+            solver: ProofSolver::None,
+            timeout_ms: DEFAULT_PROOF_TIMEOUT_MS,
+            rlimit: DEFAULT_PROOF_RLIMIT,
+        }
+    }
+}
+
+impl ProofConfig {
+    /// Resolve `[proof]` into typed settings.
+    ///
+    /// An absent table or field falls back to `solver = "none"`; an unknown
+    /// solver name or a zero limit is a configuration error.
+    pub fn resolve(&self) -> Result<ProofSettings, String> {
+        let solver = match self.solver.as_deref() {
+            Some(raw) => ProofSolver::parse(raw)?,
+            None => ProofSolver::None,
+        };
+        let timeout_ms = self.solver_timeout_ms.unwrap_or(DEFAULT_PROOF_TIMEOUT_MS);
+        let rlimit = self.solver_rlimit.unwrap_or(DEFAULT_PROOF_RLIMIT);
+        if timeout_ms == 0 {
+            return Err("proof.solver_timeout_ms must be greater than 0".into());
+        }
+        if rlimit == 0 {
+            return Err("proof.solver_rlimit must be greater than 0".into());
+        }
+        Ok(ProofSettings {
+            solver,
+            timeout_ms,
+            rlimit,
+        })
+    }
 }
 
 /// Section `[jev]` — rerank `codegraph_context` bằng Jev (TypeSafe SystemOne).
@@ -481,6 +567,8 @@ pub struct ExtractConfig {
     /// Cấu hình phân tích binary (radare2).
     #[cfg(feature = "binary")]
     pub binary: BinaryConfig,
+    /// Proof solver configuration — đọc từ `[proof]`.
+    pub proof: ProofConfig,
 }
 
 /// Storage backend đã parse từ `[storage]` trong config.
@@ -571,6 +659,7 @@ impl ExtractConfig {
             bingraph: file.bingraph,
             #[cfg(feature = "binary")]
             binary: file.binary.unwrap_or_default(),
+            proof: file.proof,
         }
     }
 
@@ -582,6 +671,10 @@ impl ExtractConfig {
     ///   - sqlite → `sqlite://<root>/.codegraph/db.sqlite`
     ///   - lmdb   → `lmdb://<root>/.codegraph/db.lmdb` (thư mục)
     ///   - redis  → phải có `dsn` (không có default hợp lý)
+    pub fn proof_settings(&self) -> Result<ProofSettings, String> {
+        self.proof.resolve()
+    }
+
     pub fn storage_dsn(&self, root: &Utf8Path) -> Option<String> {
         if let Some(dsn) = &self.storage.dsn {
             return Some(dsn.clone());
@@ -1009,6 +1102,15 @@ type = "sqlite"
 # pattern_base = 3_000_000_000        # base id mined pattern (mặc định 3e9)
 # bloom_cap = 64                      # bloom-filter cap cho doc search
 # aliases = [["instances", "replicas"]]  # chuẩn hoá key khi tra cứu
+
+# [proof]
+# Solver cho `codegraph_proof` spec obligations. Mặc định "none" (mọi
+# obligation trả `unknown` với reason `solver_unavailable`).
+# solver = "z3" cần binary build kèm feature `solver-z3` (native libz3);
+# thiếu feature → vẫn `unknown`, KHÔNG fallback sang solver khác.
+# solver = "none"
+# solver_timeout_ms = 30000      # timeout mỗi query (phải > 0)
+# solver_rlimit = 10000000       # Z3 resource limit (phải > 0)
 "#;
 
 /// Default `config.toml` section `[binary]` (ghi chú, thêm bởi `codegraph init`).
@@ -1587,5 +1689,62 @@ marker = "try_start"
 "#,
         );
         assert!(list_effect_rules(fx.root()).is_empty());
+    }
+
+    #[test]
+    fn proof_defaults_to_none_when_section_absent() {
+        let fx = CfgFixture::without_config();
+        let cfg = ExtractConfig::load(fx.root());
+        let settings = cfg.proof_settings().unwrap();
+        assert_eq!(settings.solver, ProofSolver::None);
+        assert_eq!(settings.timeout_ms, DEFAULT_PROOF_TIMEOUT_MS);
+        assert_eq!(settings.rlimit, DEFAULT_PROOF_RLIMIT);
+    }
+
+    #[test]
+    fn proof_reads_solver_and_limits() {
+        let fx = CfgFixture::with_config(
+            r#"
+[proof]
+solver = "z3"
+solver_timeout_ms = 1234
+solver_rlimit = 42
+"#,
+        );
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.solver, ProofSolver::Z3);
+        assert_eq!(settings.timeout_ms, 1234);
+        assert_eq!(settings.rlimit, 42);
+    }
+
+    #[test]
+    fn proof_rejects_unknown_solver_and_zero_limits() {
+        let unknown = ProofConfig {
+            solver: Some("cvc5".into()),
+            ..ProofConfig::default()
+        };
+        assert!(unknown.resolve().is_err());
+
+        let zero_timeout = ProofConfig {
+            solver: Some("z3".into()),
+            solver_timeout_ms: Some(0),
+            ..ProofConfig::default()
+        };
+        assert!(zero_timeout.resolve().is_err());
+
+        let zero_rlimit = ProofConfig {
+            solver: Some("z3".into()),
+            solver_rlimit: Some(0),
+            ..ProofConfig::default()
+        };
+        assert!(zero_rlimit.resolve().is_err());
+    }
+
+    #[test]
+    fn proof_solver_parse_is_case_insensitive() {
+        assert_eq!(ProofSolver::parse(" Z3 ").unwrap(), ProofSolver::Z3);
+        assert_eq!(ProofSolver::parse("NONE").unwrap(), ProofSolver::None);
+        assert_eq!(ProofSolver::parse("").unwrap(), ProofSolver::None);
+        assert!(ProofSolver::parse("bitwuzla").is_err());
     }
 }

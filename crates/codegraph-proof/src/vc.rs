@@ -147,6 +147,13 @@ pub struct VcOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<IncompletenessReason>,
     pub at: VcNodeRef,
+    /// Solver model for a refuted obligation (counterexample values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<crate::solver::Model>,
+    /// Index of the source obligation when this outcome is one conjunct of a
+    /// decomposed conjunction goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_of: Option<usize>,
 }
 
 impl VcOutcome {
@@ -156,6 +163,8 @@ impl VcOutcome {
             status: ProofStatus::Unknown,
             reason: Some(reason),
             at,
+            model: None,
+            child_of: None,
         }
     }
 
@@ -165,6 +174,8 @@ impl VcOutcome {
             status: ProofStatus::Unknown,
             reason: Some(IncompletenessReason::SolverUnavailable),
             at,
+            model: None,
+            child_of: None,
         }
     }
 }

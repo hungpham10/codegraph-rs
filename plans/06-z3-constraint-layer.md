@@ -285,4 +285,146 @@ is still required.
 
 ---
 
-**Status**: Not started. Depends on Phase 5 gate.
+**Status**: DONE (Phase 6) — implemented on 2026-12-14. See §12 for the shipped
+shape and verification evidence.
+
+---
+
+## 12. Implemented shape (as built)
+
+### 12.1 Solver interface
+
+`crates/codegraph-proof/src/solver/mod.rs` defines `SatResult`, `Model`,
+`ModelValue`, `SolverConfig`, `VcResult`, `SolverUnknownReason`, and the
+`Solver` trait. The trait has no `Send` bound: the Z3 0.25 crate uses a
+thread-local context and neither `Context` nor `Solver` is `Send`, so each
+proof worker owns its backend and no backend is shared across threads.
+`assert` takes the `SortEnv` and returns `Err(SolverUnknownReason)`, so a
+translation failure is explicit instead of silently dropping a constraint.
+
+### 12.2 Backends
+
+- `solver/null.rs`: `NullBackend` returns `Err(SolverUnavailable)` on
+  `assert`, `Unknown` on `check`, and no model. This is the default build.
+- `solver/z3_backend.rs`: `Z3Backend` translates Boolean logic, integer
+  arithmetic/comparison, unsigned bit-vector operations, `Ite`, and `Phi`
+  (right fold of `ite`s). Memory, quantifiers, `Unsupported`, and `Unknown`
+  expressions fail translation and yield `Unknown`. Variables are cached as
+  Z3 constants by name; `Bool`, `Int`, and `BV` use separate caches and
+  `BV` widths are stored for model reporting. Timeout and rlimit are applied
+  together because Z3 replaces the whole parameter set on `set_params`.
+
+### 12.3 Per-obligation checking and aggregation
+
+`check_verification_condition` pushes a scope, asserts every assumption,
+asserts `Not(goal)`, checks, captures the model on `Sat`, and pops on every
+path. `ProofChecker::check_with_flow` walks obligation VCs in order
+(`VcKind::is_obligation`), pairs them with the pre-built outcomes by
+obligation order, and updates status, reason, and model. Structural records
+(`PreCondition`, branch records, `SwitchCase`, `CallPost`) never reach the
+solver. `SpecProof.status` is derived only from obligation outcomes: all
+proved → proved, one refuted → refuted, otherwise unknown. The graph claim
+status stays separate.
+
+### 12.4 Conjunction decomposition
+
+`check_obligation` splits a top-level `Expr::And` into one query per conjunct,
+reusing the parent's assumptions and negating one conjunct per query. The
+parent is proved only when every child is proved, is refuted when a child is
+refuted (with that child's model), and stays unknown when a child is unknown.
+The split is capped at `MAX_DECOMPOSED_CHILDREN` (8); a larger conjunction
+stays unknown with `DecompositionCap` and no query. Child outcomes are
+appended with `child_of = Some(vc_index)`; parent outcomes keep the original
+VC location. Cut-point lemma chains and memoization remain follow-up work.
+
+### 12.5 Reasons and report fields
+
+`VcOutcome` gained `model: Option<Model>` and `child_of: Option<usize>`, both
+serde-defaulted. `IncompletenessReason` gained `SolverTimeout`,
+`SolverResourceLimit`, `SolverTranslationFailure`, and `DecompositionCap`.
+A translation failure keeps an earlier, more specific reason (for example
+`UnsupportedMemory`) when one is already recorded. `Expr::first_unsupported`
+treats arithmetic and bit-vectors as supported when `solver-z3` is enabled;
+memory and quantifiers stay unsupported in every configuration.
+
+### 12.6 Limitations found while implementing
+
+- Z3 0.25 has no `Solver::set_timeout`; timeout is a solver parameter.
+  Timeout behavior is plumbed but not exercised by a deterministic unit test,
+  because forcing a reliable timeout with a small formula is flaky.
+- Bit-vector comparisons and division are unsigned; `Sort` carries no
+  signedness, so signed BV semantics are deferred.
+- Integer parameters are modeled as mathematical integers (Z3 `Int`), not
+  fixed-width bit-vectors, matching Phase 4's documented gap.
+
+### 12.7 Runtime solver selection via `config.toml` (follow-up, 2026-12-14)
+
+The solver is no longer hard-wired. Two layers decide it:
+
+- **Compile time**: the `solver-z3` Cargo feature on `codegraph-proof` decides
+  whether the Z3 backend exists in the binary. It is forwarded as
+  `codegraph-mcp/solver-z3` and `codegraph` (CLI) `solver-z3`, and stays
+  opt-in; the default workspace build has no native Z3 dependency
+  (`cargo tree -e features -p codegraph | grep -c z3` → 0).
+- **Runtime**: `[proof]` in `.codegraph/config.toml` selects among compiled
+  backends. `solver = "none"` (the default when the table or field is absent)
+  never constructs a solver. `solver = "z3"` in a build without the feature
+  yields `Unknown`/`solver_unavailable`; there is no silent fallback.
+  `solver_timeout_ms` (default 30000) and `solver_rlimit` (default 10000000)
+  must be greater than zero. An unknown solver name or a zero limit is a
+  configuration error surfaced by the tool.
+
+API shape: `codegraph_proof::SolverSelection { None, Z3, Auto }` plus
+`ProofChecker::with_solver(selection, SolverConfig)`. `ProofChecker::new()`
+keeps the library default `Auto` (Z3 when compiled in) so direct callers keep
+their Phase 6 behavior; the MCP tool reads the config and always passes an
+explicit selection. `codegraph-extract` exposes `ProofConfig`,
+`ProofSolver`, `ProofSettings`, and `ExtractConfig::proof_settings()`; it does
+not depend on `codegraph-proof`, and the mapping happens in `codegraph-mcp`.
+Conjunction decomposition stays above the solver trait, so it is identical for
+every backend.
+
+Verification for this follow-up:
+
+| Gate | Result |
+|---|---|
+| `cargo test -p codegraph-extract` | 45 passed (config parse/validation) |
+| `cargo test -p codegraph-proof` | 99 passed |
+| `cargo test -p codegraph-mcp proof` | 10 passed (config none / z3 / invalid) |
+| `cargo test -p codegraph-mcp --features solver-z3 proof` | 10 passed |
+| Default `codegraph` dependency tree | no `z3` |
+| `codegraph --features solver-z3` dependency tree | `z3 v0.25.0` |
+| `dist build --target aarch64-apple-darwin` | release archive produced; `otool -L` shows no dynamic libz3 |
+| Shipped binary, `solver = "z3"` | assertion proved (`proved`) |
+| Shipped binary, `solver = "none"` | `unknown` with `solver_unavailable` |
+
+CI's `proof-z3` job also runs the MCP proof tests with the feature enabled.
+
+Release packaging: `solver-z3` statically links a prebuilt libz3 via
+`z3/gh-release`, so shipped binaries need no system Z3. `codegraph`,
+`codegraph-mcp`, and `codegraph-proof` forward the feature, and release
+artifacts enable it: `features = ["solver-z3"]` in `dist-workspace.toml`, plus
+`--features solver-z3` for the deb/rpm jobs and the Homebrew formula.
+`x86_64-unknown-linux-musl` was removed from the release matrix because the
+prebuilt archive is glibc-only; aarch64 Linux builds on `ubuntu-24.04-arm` so
+the static archive links against a real libstdc++. The AUR package now pulls
+the x86_64 gnu archive. Runtime opt-in via `[proof] solver = "z3"` is still
+required.
+
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all` | clean |
+| `cargo clippy -p codegraph-proof --all-targets -- -D warnings` | clean |
+| `cargo clippy -p codegraph-proof --all-targets --features solver-z3 -- -D warnings` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test -p codegraph-proof` | 99 passed (default) |
+| `cargo test -p codegraph-proof --features solver-z3` | 99 passed (static libz3) |
+| `cargo test -p codegraph-mcp --features solver-z3 proof` | 10 passed |
+| `cargo test -p codegraph-graph --test trace_flow_tests` | 22 passed |
+| `cargo test -p codegraph-mcp proof` | 7 passed |
+| `cargo test --workspace --no-fail-fast` | all pass except the 4 pre-existing `storage::redis::tests::*` failures without a Redis server; `codegraph-graph` alone passes 123 |
+
+Local Z3 build uses the static archive (`z3/gh-release`): no system Z3 and no
+`RUSTFLAGS` path override are needed. CI's `proof-z3` job installs nothing
+extra and runs both the proof and MCP proof tests with `solver-z3`.

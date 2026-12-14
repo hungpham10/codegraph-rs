@@ -295,6 +295,31 @@ Controls radare2 analysis of binaries found in the repo (requires `radare2` on `
 | `cfg_markers` | `bool` | `true` | Build IF/LOOP/SWITCH markers from each function's CFG (`pdfj`) |
 | `cache` | `bool` | `true` | Cache analysis by `(path, mtime, size)` to avoid re-running `aaa` |
 
+### `[proof]`
+
+Selects the solver used by `codegraph_proof` for specification obligations. The default is `none`, which reports every obligation `unknown` with `solver_unavailable`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `solver` | `"none"` \| `"z3"` | `"none"` | Backend selection. `"z3"` requires a binary built with the `solver-z3` feature; without it the result stays `unknown` |
+| `solver_timeout_ms` | `u64` | `30000` | Per-query timeout; must be greater than 0 |
+| `solver_rlimit` | `u64` | `10000000` | Z3 resource limit; must be greater than 0 |
+
+An unknown solver name or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
+
+```toml
+[proof]
+solver = "z3"
+solver_timeout_ms = 30000
+solver_rlimit = 10000000
+```
+
+**Release builds include Z3.** Official release archives, `.deb`/`.rpm`, AUR, and the Homebrew formula are built with `solver-z3`, which links a prebuilt libz3 statically — no system Z3 is needed on the build or user machine. Local builds keep Z3 out unless you pass the feature:
+
+- Local release: `cargo build --release --features solver-z3`.
+- cargo-dist: `features = ["solver-z3"]` under `[dist]` in `dist-workspace.toml` (already set). The musl target is excluded because the prebuilt Z3 archive is glibc-only.
+- With any build, `[proof] solver = "z3"` is still required at runtime; a compiled backend is never selected implicitly.
+
 ---
 
 ## `[[effect_rules]]`

@@ -764,8 +764,19 @@ pub async fn dispatch_with_api(
             }
             let input: codegraph_proof::ProofInput = serde_json::from_value(args)
                 .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
+            let settings = codegraph_extract::ExtractConfig::load(root)
+                .proof_settings()
+                .map_err(Error::Invalid)?;
+            let selection = match settings.solver {
+                codegraph_extract::ProofSolver::None => codegraph_proof::SolverSelection::None,
+                codegraph_extract::ProofSolver::Z3 => codegraph_proof::SolverSelection::Z3,
+            };
+            let solver_config = codegraph_proof::SolverConfig {
+                timeout_ms: Some(settings.timeout_ms),
+                rlimit: Some(settings.rlimit),
+            };
             let flow = api.flow(input.claim.entry_id()).await?;
-            let output = codegraph_proof::ProofChecker::new()
+            let output = codegraph_proof::ProofChecker::with_solver(selection, solver_config)
                 .check_with_flow(&input, &flow)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
             emit_value(
