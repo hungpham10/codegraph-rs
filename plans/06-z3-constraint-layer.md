@@ -225,4 +225,64 @@ fn check_vc(solver: &mut dyn Solver, vc: &VerificationCondition) -> VCResult {
 
 ---
 
+## 11. Amendments (alignment with the implemented Phase 5 shape)
+
+These items override §4–§6 where they differ from the code that Phase 5
+actually ships.
+
+### 11.1 The solver consumes `VerificationCondition`, not `path_cond`
+
+The live VC type is:
+
+```rust
+pub struct VerificationCondition {
+    pub kind: VcKind,
+    pub goal: Expr,
+    pub assumptions: Vec<Expr>,   // includes the path condition and contracts
+    pub at: VcNodeRef,
+    pub source: AssumptionSource,
+}
+```
+
+There is no `path_cond` field and no `Expr::negate`. Phase 6 adds negation or
+`Not(goal)` at the encoding boundary.
+
+### 11.2 Only `VcKind::is_obligation()` VCs are checked
+
+`PreCondition`, `BranchTrue`, `BranchFalse`, `BranchJoin`, `SwitchCase` and
+`CallPost` are structural records. They must never be asserted as
+`assumptions ⇒ goal`: entry preconditions are assumed, branch guards are path
+facts, and caller-side call postconditions are proved in the callee's own check.
+Aggregation ignores them.
+
+### 11.3 Per-VC query
+
+```rust
+solver.push();
+for assumption in &vc.assumptions { solver.assert(assumption); }
+solver.assert(&Expr::Not(Box::new(vc.goal.clone()))); // assumptions ∧ ¬goal
+match solver.check() { ... }
+```
+
+`Unsat` → proved, `Sat` → refuted with a model, `Unknown` → unknown. An
+unsupported or opaque expression (`Expr::Unsupported`, `Expr::Unknown`, an
+untranslatable `Sort`) yields unknown with its recorded reason; it is never an
+error and never `Proved`. `Expr::Phi` encodes as a chain of `Ite`s over its
+guard/value arms.
+
+### 11.4 Report fields
+
+`VcOutcome` currently carries `kind`, `status`, `reason`, `at`. Phase 6 must add
+the counterexample assignment (or emit it from `SpecProof`) so a `Refuted` VC
+can report values. `SpecProof.status` must be derived from obligations only:
+all proved → proved, one refuted → refuted, otherwise unknown.
+
+### 11.5 Feature state
+
+`solver-z3` and the optional `z3` dependency exist, but no `solver` module is
+implemented. Enabling the feature currently changes nothing; the work in §4–§5
+is still required.
+
+---
+
 **Status**: Not started. Depends on Phase 5 gate.

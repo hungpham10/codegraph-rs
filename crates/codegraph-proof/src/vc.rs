@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VcKind {
-    /// Caller-facing precondition obligation.
+    /// Declared function-entry precondition. Assumed for the body; recorded
+    /// here for reporting (see `is_obligation`).
     PreCondition,
     /// Function-exit postcondition obligation.
     PostCondition,
@@ -21,6 +22,8 @@ pub enum VcKind {
     Assertion,
     /// Callee precondition at a call site.
     CallPre,
+    /// Caller-side postcondition assumption from a callee summary (not a proof obligation at caller).
+    CallPost,
     /// Branch taken/not-taken obligation (Phase 5).
     BranchTrue,
     BranchFalse,
@@ -45,12 +48,31 @@ pub enum VcKind {
 }
 
 impl VcKind {
+    /// True when this kind is a solver proof obligation.
+    ///
+    /// Entry preconditions are assumed, branch guards and joins are structural
+    /// path facts, switch-case selection is a structural fact, and caller-side
+    /// call postconditions are assumptions proved in the callee's own check.
+    /// None of those are checked as `assumptions ⇒ goal`.
+    pub fn is_obligation(self) -> bool {
+        !matches!(
+            self,
+            Self::PreCondition
+                | Self::BranchTrue
+                | Self::BranchFalse
+                | Self::BranchJoin
+                | Self::SwitchCase
+                | Self::CallPost
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PreCondition => "pre_condition",
             Self::PostCondition => "post_condition",
             Self::Assertion => "assertion",
             Self::CallPre => "call_pre",
+            Self::CallPost => "call_post",
             Self::BranchTrue => "branch_true",
             Self::BranchFalse => "branch_false",
             Self::BranchJoin => "branch_join",

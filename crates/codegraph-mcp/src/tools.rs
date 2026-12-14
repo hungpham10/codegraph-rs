@@ -161,7 +161,7 @@ fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_proof",
-            "Check a graph-property claim against the indexed flow graph. Returns proved/refuted/unknown with evidence, counterexample and a completeness report. Claims use {kind, data}: GuardedReachability{entry_id,target_id,guard_ids}, NoUnauthorizedReach{entry_id,sensitive_ids,authorized_guard_ids}, Reachable{entry_id,target_id}, Unreachable{entry_id,target_id}, CallOrder{entry_id,target_id,required_order}.",
+            "Check a graph-property claim against the indexed flow graph, optionally with a functional specification. Returns proved/refuted/unknown with evidence, counterexample and a completeness report; a spec result is reported separately and stays unknown until the solver phase. Claims use {kind, data}: GuardedReachability{entry_id,target_id,guard_ids}, NoUnauthorizedReach{entry_id,sensitive_ids,authorized_guard_ids}, Reachable{entry_id,target_id}, Unreachable{entry_id,target_id}, CallOrder{entry_id,target_id,required_order}, Spec{entry_id}.",
             json!({ "type": "object", "properties": {
                 "claim": {
                     "type": "object",

@@ -36,11 +36,25 @@ pub fn verify(ir: &ProofIR, spec: &Spec) -> SpecProof {
         unsupported: Vec::new(),
         summary_assumptions: Vec::new(),
         states_examined: 0,
+        try_depth: 0,
+        pending_throws: Vec::new(),
     };
 
-    let state = State::default();
-    for expr in &spec.pre {
-        let goal = expr.substitute_vars(&state.env);
+    // Initialize state with function parameters as symbolic variables.
+    let mut state = State::default();
+    for param in &spec.params {
+        state
+            .env
+            .insert(param.name.clone(), Expr::Var(param.name.clone()));
+    }
+    // Add preconditions as assumptions for the function body.
+    for pre in &spec.pre {
+        state.assumptions.push(pre.substitute_vars(&state.env));
+    }
+    // Record the declared entry contract. These are assumptions for the body,
+    // not obligations to prove at the function entry.
+    for pre in &spec.pre {
+        let goal = pre.substitute_vars(&state.env);
         executor.emit(VcKind::PreCondition, goal, Vec::new(), VcNodeRef::at_pos(0));
     }
 
@@ -111,6 +125,16 @@ impl Flow {
     }
 }
 
+/// A modeled `may_throw` call whose exceptional edge must be routed through
+/// the enclosing try region.
+struct PendingThrow {
+    /// `try_depth` of the enclosing try body; a try drains `depth + 1`.
+    depth: usize,
+    state: State,
+    at: usize,
+    throw_type: Option<String>,
+}
+
 struct Executor<'a> {
     ir: &'a ProofIR,
     spec: &'a Spec,
@@ -120,6 +144,10 @@ struct Executor<'a> {
     unsupported: Vec<UnsupportedFeature>,
     summary_assumptions: Vec<(String, crate::AssumptionSource)>,
     states_examined: usize,
+    /// Nesting depth of try bodies currently being walked.
+    try_depth: usize,
+    /// Exceptional edges from `may_throw` calls awaiting their enclosing try.
+    pending_throws: Vec<PendingThrow>,
 }
 
 impl Executor<'_> {
@@ -329,29 +357,55 @@ impl Executor<'_> {
         }
         mapping.insert("$ret".into(), result.clone());
 
+        // Preconditions are checked in the caller's pre-call state.
         for pre in &summary.pre {
-            let goal = pre.substitute_vars(&mapping);
+            let goal = pre.substitute_vars(&mapping).substitute_vars(&state.env);
             self.emit(VcKind::CallPre, goal, state.assumptions.clone(), at);
         }
-        for post in &summary.post {
-            state.assumptions.push(post.substitute_vars(&mapping));
-        }
+        // Havoc the frame before assuming the postcondition, so `post` can
+        // constrain the values the callee may have written.
         for modified in &summary.modifies {
             state.env.insert(
                 modified.clone(),
                 Expr::Var(format!("$havoc@{chain_pos}:{modified}")),
             );
         }
+        for post in &summary.post {
+            let post_expr = post.substitute_vars(&mapping).substitute_vars(&state.env);
+            state.assumptions.push(post_expr.clone());
+            // Carry the assumed postcondition with its provenance. This is an
+            // assumption at the caller, never a caller obligation.
+            self.emit(VcKind::CallPost, post_expr, state.assumptions.clone(), at);
+        }
         if let Some(var) = &site.into_var {
             state.env.insert(var.clone(), result);
         }
 
         if summary.may_throw {
-            self.record(
-                IncompletenessReason::UnsupportedException,
-                format!("call to {callee} may throw"),
-                at,
-            );
+            // A declared exception type is usable for catch matching only when
+            // the contract names exactly one; an empty or multi-type `throws`
+            // stays indeterminate.
+            let throw_type = match summary.throws.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            };
+            if self.try_depth == 0 {
+                // No enclosing handler in this function: the exceptional edge
+                // escapes as a possible uncaught raise.
+                self.emit(
+                    VcKind::Uncaught,
+                    Expr::Bool(true),
+                    state.assumptions.clone(),
+                    at,
+                );
+            } else {
+                self.pending_throws.push(PendingThrow {
+                    depth: self.try_depth,
+                    state: state.clone(),
+                    at: chain_pos,
+                    throw_type,
+                });
+            }
         }
     }
 
@@ -401,6 +455,10 @@ impl Executor<'_> {
         let cond = self.branch_condition(pos);
         let at = self.node_ref(pos);
 
+        // Branch predicates are path guards. `BranchTrue`/`BranchFalse` record
+        // which predicate guards each arm; they are structural facts, not proof
+        // goals (see `VcKind::is_obligation`), so a split never asks the solver
+        // to prove both `c` and `¬c`.
         self.emit(
             VcKind::BranchTrue,
             cond.clone(),
@@ -432,6 +490,7 @@ impl Executor<'_> {
         let mut flows = vec![then_flow, else_flow];
         let flow = self.merge_flows(&mut flows, join_at);
         if let Flow::Normal(ref merged) = flow {
+            // BranchJoin is a structural marker; no solver goal needed.
             self.emit(
                 VcKind::BranchJoin,
                 Expr::Bool(true),
@@ -461,6 +520,7 @@ impl Executor<'_> {
             .find(|inv| inv.at as usize == pos)
             .cloned();
 
+        // Entry obligation: path_cond ⇒ invariant
         if let Some(inv) = &invariant {
             self.emit(
                 VcKind::LoopInvariantEntry,
@@ -475,6 +535,7 @@ impl Executor<'_> {
             body_state.assumptions.push(inv.invariant.clone());
         }
         body_state.assumptions.push(cond.clone());
+        let body_state_for_decreases = body_state.clone();
         let body_flow = self.walk(pos + 1, back, body_state);
 
         let mut exit_states = Vec::new();
@@ -484,6 +545,8 @@ impl Executor<'_> {
             Flow::Normal(s) | Flow::Continue(s) => {
                 had_normal_exit = true;
                 if let Some(inv) = &invariant {
+                    // Preservation: invariant ∧ cond ∧ body_effects ⇒ invariant'
+                    // The 'after' state has the body effects applied via apply_updates.
                     let after = self.apply_updates(inv, pos, s.clone());
                     let goal = inv.invariant.substitute_vars(&after.env);
                     self.emit(
@@ -492,8 +555,21 @@ impl Executor<'_> {
                         after.assumptions.clone(),
                         at,
                     );
+                    // Decreases: invariant ∧ cond ⇒ (decreases' < decreases ∧ decreases' ≥ 0)
+                    // We need the decreases expression in both pre and post body state.
                     if let Some(decreases) = &inv.decreases {
-                        let goal = decreases.substitute_vars(&after.env);
+                        // The 'decreases' expression in the pre-state (before body)
+                        let pre_decreases =
+                            decreases.substitute_vars(&body_state_for_decreases.env);
+                        // The 'decreases' expression in the post-state (after body/updates)
+                        let post_decreases = decreases.substitute_vars(&after.env);
+                        let goal = Expr::And(vec![
+                            Expr::Lt(
+                                Box::new(post_decreases.clone()),
+                                Box::new(pre_decreases.clone()),
+                            ),
+                            Expr::Ge(Box::new(post_decreases), Box::new(Expr::Int(0))),
+                        ]);
                         self.emit(VcKind::LoopDecreases, goal, after.assumptions.clone(), at);
                     }
                 }
@@ -526,6 +602,7 @@ impl Executor<'_> {
         }
         if let Some(inv) = &invariant {
             merged.assumptions.push(inv.invariant.clone());
+            // Loop exit obligation: invariant ∧ ¬cond ⇒ invariant (useful for postconditions)
             self.emit(
                 VcKind::LoopExit,
                 inv.invariant.clone(),
@@ -594,8 +671,7 @@ impl Executor<'_> {
             let mut case_state = state.clone();
             case_state.assumptions.extend(negated.clone());
             case_state.assumptions.push(cond.clone());
-            // Case selection is an obligation: earlier cases did not match and
-            // this case guard holds.
+            // SwitchCase obligations are structural markers for the case guard under prior exclusions.
             let case_at = self.node_ref(case);
             self.emit(
                 VcKind::SwitchCase,
@@ -658,7 +734,10 @@ impl Executor<'_> {
         };
 
         let try_end = region.body.1.min(end);
+        let depth = self.try_depth;
+        self.try_depth += 1;
         let body_flow = self.walk(pos + 1, try_end, state);
+        self.try_depth = depth;
 
         let body_flow = match body_flow {
             Flow::Normal(state) => match self.else_span(&region) {
@@ -668,20 +747,62 @@ impl Executor<'_> {
             other => other,
         };
 
-        let next = region.span_end.min(end);
-        match body_flow {
+        // Route definite throws from the body through the handlers.
+        let mut flow = match body_flow {
             Flow::Throw(throw_state, throw_at) => {
-                let (flow, handled) = self.handle_catches(&region, throw_state, throw_at);
+                let throw_type = self.throw_type_from_label(throw_at);
+                let (flow, handled) =
+                    self.handle_catches(&region, throw_state, throw_at, throw_type.as_deref());
                 if handled {
-                    return (next, self.run_finally(&region, flow));
+                    flow
+                } else {
+                    Flow::Throw(flow.state().clone(), throw_at)
                 }
-                (
-                    next,
-                    self.run_finally(&region, Flow::Throw(flow.state().clone(), throw_at)),
-                )
             }
-            other => (next, self.run_finally(&region, other)),
+            other => other,
+        };
+
+        // Route modeled exceptional edges from `may_throw` calls whose
+        // exception would unwind into this try. Inner tries drain their own.
+        let mut remaining = Vec::new();
+        let mut pending = std::mem::take(&mut self.pending_throws);
+        for throw in pending.drain(..) {
+            if throw.depth != depth + 1 {
+                remaining.push(throw);
+                continue;
+            }
+            let (handler_flow, handled) =
+                self.handle_catches(&region, throw.state, throw.at, throw.throw_type.as_deref());
+            if handled {
+                if let (Flow::Normal(current), Flow::Normal(handler)) = (&flow, &handler_flow) {
+                    flow = Flow::Normal(self.merge_states(vec![current.clone(), handler.clone()]));
+                }
+            } else {
+                // The exceptional edge escapes this try: a possible uncaught
+                // raise after the finally block.
+                let state = handler_flow.state().clone();
+                self.emit(
+                    VcKind::Uncaught,
+                    Expr::Bool(true),
+                    state.assumptions,
+                    self.node_ref(throw.at),
+                );
+            }
         }
+        self.pending_throws = remaining;
+
+        let next = region.span_end.min(end);
+        (next, self.run_finally(&region, flow))
+    }
+
+    /// Throw type named by the label at a `THROW` marker.
+    fn throw_type_from_label(&self, throw_at: usize) -> Option<String> {
+        let throw_label = self.ir.label_at(throw_at).unwrap_or("");
+        throw_label
+            .strip_prefix("throw")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
     }
 
     fn handle_catches(
@@ -689,13 +810,8 @@ impl Executor<'_> {
         region: &TryRegion,
         throw_state: State,
         throw_at: usize,
+        throw_type: Option<&str>,
     ) -> (Flow, bool) {
-        let throw_label = self.ir.label_at(throw_at).unwrap_or("");
-        let throw_type = throw_label
-            .strip_prefix("throw")
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-
         let mut matching: Vec<&codegraph_graph::CatchRegion> = Vec::new();
         for catch in &region.catches {
             let types = self
@@ -912,12 +1028,18 @@ impl Executor<'_> {
 
         match feature {
             Some(feature) => {
-                self.outcomes
-                    .push(VcOutcome::unsupported(kind, at, feature.reason));
+                if kind.is_obligation() {
+                    self.outcomes
+                        .push(VcOutcome::unsupported(kind, at, feature.reason));
+                }
                 self.unsupported
                     .push(UnsupportedFeature::from_expr(feature, at));
             }
-            None => self.outcomes.push(VcOutcome::pending_solver(kind, at)),
+            None => {
+                if kind.is_obligation() {
+                    self.outcomes.push(VcOutcome::pending_solver(kind, at));
+                }
+            }
         }
     }
 }
@@ -957,6 +1079,7 @@ mod tests {
         name: &'static str,
         to_id: Option<u64>,
         into_var: Option<&'static str>,
+        args: Vec<&'static str>,
     }
 
     fn call(pos: usize, name: &'static str, to_id: Option<u64>) -> CallSpec {
@@ -965,6 +1088,7 @@ mod tests {
             name,
             to_id,
             into_var: None,
+            args: Vec::new(),
         }
     }
 
@@ -979,6 +1103,7 @@ mod tests {
             name,
             to_id,
             into_var: Some(into_var),
+            args: Vec::new(),
         }
     }
 
@@ -1019,7 +1144,7 @@ mod tests {
                     into_var: spec.into_var.map(str::to_string),
                     effect: EffectType::None,
                     effect_desc: None,
-                    args: vec![],
+                    args: spec.args.iter().map(|arg| arg.to_string()).collect(),
                     is_new_var: false,
                     resolved_via: ResolutionKind::Exact,
                     candidate_names: vec![],
@@ -1542,6 +1667,304 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn preconditions_flow_into_body_obligations() {
+        let flow = flow(vec![100, 0, MARKER_RETURN], vec![], vec![]);
+        let spec = Spec {
+            pre: vec![Expr::Not(Box::new(var("c")))],
+            post: vec![var("c")],
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let post = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::PostCondition)
+            .expect("postcondition");
+        assert!(
+            post.assumptions.contains(&Expr::Not(Box::new(var("c")))),
+            "function precondition must be an entry assumption, got {:?}",
+            post.assumptions
+        );
+        let pre = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::PreCondition)
+            .expect("declared precondition record");
+        assert_eq!(pre.goal, Expr::Not(Box::new(var("c"))));
+        assert!(
+            !VcKind::PreCondition.is_obligation(),
+            "entry preconditions are assumed, not proved"
+        );
+    }
+
+    #[test]
+    fn call_arguments_bind_to_caller_variables() {
+        // CALL_ENTER; callee(x); CALL_EXIT; RETURN
+        let flow = flow(
+            vec![100, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+            vec![],
+            vec![CallSpec {
+                pos: 2,
+                name: "callee",
+                to_id: Some(300),
+                into_var: None,
+                args: vec!["x"],
+            }],
+        );
+        let spec = Spec {
+            calls: BTreeMap::from([(
+                "callee".to_string(),
+                CallSummary {
+                    params: vec![Param {
+                        name: "a".into(),
+                        sort: Sort::Int(32),
+                    }],
+                    pre: vec![Expr::Eq(Box::new(var("a")), Box::new(Expr::Int(1)))],
+                    ..CallSummary::default()
+                },
+            )]),
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let pre = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::CallPre)
+            .expect("call precondition");
+        assert_eq!(
+            pre.goal,
+            Expr::Eq(Box::new(var("x")), Box::new(Expr::Int(1)))
+        );
+    }
+
+    #[test]
+    fn call_postcondition_constrains_havoced_frame() {
+        let flow = flow(
+            vec![100, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+            vec![],
+            vec![call(2, "callee", Some(300))],
+        );
+        let spec = Spec {
+            calls: BTreeMap::from([(
+                "callee".to_string(),
+                CallSummary {
+                    post: vec![Expr::Eq(Box::new(var("m")), Box::new(Expr::Int(1)))],
+                    modifies: vec!["m".into()],
+                    ..CallSummary::default()
+                },
+            )]),
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let post_vc = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::CallPost)
+            .expect("call post assumption");
+        assert_eq!(
+            post_vc.goal,
+            Expr::Eq(
+                Box::new(Expr::Var("$havoc@2:m".into())),
+                Box::new(Expr::Int(1))
+            ),
+            "postconditions constrain the havocked frame"
+        );
+    }
+
+    #[test]
+    fn call_postcondition_is_recorded_as_assumption_not_obligation() {
+        let flow = flow(
+            vec![100, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+            vec![],
+            vec![call(2, "callee", Some(300))],
+        );
+        let spec = Spec {
+            calls: BTreeMap::from([(
+                "callee".to_string(),
+                CallSummary {
+                    post: vec![var("d")],
+                    ..CallSummary::default()
+                },
+            )]),
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let post_vc = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::CallPost)
+            .expect("call post assumption");
+        assert_eq!(post_vc.goal, var("d"));
+        assert!(!VcKind::CallPost.is_obligation());
+        assert!(VcKind::PostCondition.is_obligation());
+        assert!(!VcKind::BranchTrue.is_obligation());
+        assert!(
+            proof
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.kind.is_obligation()),
+            "structural VCs must not produce solver outcomes"
+        );
+    }
+
+    #[test]
+    fn loop_preservation_and_decreases_use_pre_and_post_states() {
+        let flow = flow(
+            vec![100, MARKER_LOOP, 0, MARKER_LOOP_BACK, MARKER_RETURN],
+            vec![],
+            vec![],
+        );
+        let spec = loop_spec(var("c"));
+        let mut spec = spec;
+        spec.loops[0].decreases = Some(var("c"));
+        spec.loops[0].updates = vec![("c".into(), Expr::Bool(true))];
+        let proof = verify_flow(&flow, spec);
+        let preserved = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::LoopInvariantPreserved)
+            .expect("preservation");
+        assert_eq!(
+            preserved.goal,
+            Expr::Bool(true),
+            "invariant is evaluated over the post-body state"
+        );
+        let decreases = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::LoopDecreases)
+            .expect("decreases");
+        match &decreases.goal {
+            Expr::And(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(parts[0], Expr::Lt(..)));
+                assert!(matches!(parts[1], Expr::Ge(..)));
+            }
+            other => panic!("decreases must be a conjunction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loop_havocs_modified_variables_without_updates() {
+        let flow = flow(
+            vec![100, MARKER_LOOP, 0, MARKER_LOOP_BACK, MARKER_RETURN],
+            vec![],
+            vec![],
+        );
+        let mut spec = loop_spec(var("m"));
+        spec.loops[0].modified = vec!["m".into()];
+        let proof = verify_flow(&flow, spec);
+        let preserved = proof
+            .vcs
+            .iter()
+            .find(|vc| vc.kind == VcKind::LoopInvariantPreserved)
+            .expect("preservation");
+        assert_eq!(preserved.goal, Expr::Var("$havoc@loop1:m".into()));
+    }
+
+    #[test]
+    fn may_throw_call_routes_through_catch_and_finally() {
+        // TRY_START; call(risky); TRY_END; CATCH_START; stmt; BRANCH_END;
+        // FINALLY_START; stmt; FINALLY_END; RETURN
+        let flow = flow(
+            vec![
+                100,
+                MARKER_TRY_START,
+                0,
+                MARKER_TRY_END,
+                MARKER_CATCH_START,
+                0,
+                MARKER_BRANCH_END,
+                MARKER_FINALLY_START,
+                0,
+                MARKER_FINALLY_END,
+                MARKER_RETURN,
+            ],
+            vec![(4, "except")],
+            vec![call(2, "risky", Some(300))],
+        );
+        let spec = Spec {
+            post: vec![var("c")],
+            calls: BTreeMap::from([(
+                "risky".to_string(),
+                CallSummary {
+                    may_throw: true,
+                    throws: vec!["Boom".into()],
+                    ..CallSummary::default()
+                },
+            )]),
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let kinds = kinds(&proof);
+        assert!(kinds.contains(&VcKind::ThrowHandler));
+        assert!(kinds.contains(&VcKind::FinallyEnter));
+        assert!(kinds.contains(&VcKind::FinallyExit));
+        assert!(kinds.contains(&VcKind::PostCondition));
+        assert!(
+            !kinds.contains(&VcKind::Uncaught),
+            "a catch-all handler consumes the modeled throw"
+        );
+    }
+
+    #[test]
+    fn may_throw_call_without_handler_is_a_possible_uncaught() {
+        let flow = flow(
+            vec![100, MARKER_CALL_ENTER, 0, MARKER_CALL_EXIT, MARKER_RETURN],
+            vec![],
+            vec![call(2, "risky", Some(300))],
+        );
+        let spec = Spec {
+            calls: BTreeMap::from([(
+                "risky".to_string(),
+                CallSummary {
+                    may_throw: true,
+                    throws: vec!["Boom".into()],
+                    ..CallSummary::default()
+                },
+            )]),
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        assert!(kinds(&proof).contains(&VcKind::Uncaught));
+    }
+
+    #[test]
+    fn declared_throw_type_selects_matching_catch() {
+        let flow = flow(
+            vec![
+                100,
+                MARKER_TRY_START,
+                0,
+                MARKER_TRY_END,
+                MARKER_CATCH_START,
+                0,
+                MARKER_BRANCH_END,
+                MARKER_RETURN,
+            ],
+            vec![(4, "except ValueError")],
+            vec![call(2, "risky", Some(300))],
+        );
+        let spec = Spec {
+            calls: BTreeMap::from([(
+                "risky".to_string(),
+                CallSummary {
+                    may_throw: true,
+                    throws: vec!["ValueError".into()],
+                    ..CallSummary::default()
+                },
+            )]),
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        assert!(kinds(&proof).contains(&VcKind::ThrowHandler));
+        assert!(proof
+            .unsupported
+            .iter()
+            .all(|u| u.reason != IncompletenessReason::IndeterminateHandler));
     }
 
     #[test]

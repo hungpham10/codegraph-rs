@@ -324,9 +324,40 @@ bypass, equal/differing merge, valid/invalid invariant, nested loops,
 decreases, loop-cap unknown, handled/unhandled/indeterminate exceptions,
 finally on each exit kind, recursive summary, missing contract.
 
+### 11.7 Obligation versus structural VCs (post-review fixes)
+
+`VcKind::is_obligation` separates what Phase 6 must discharge from what is
+recorded for reporting:
+
+- **Structural, never solver goals**: `PreCondition` (declared entry contract,
+  assumed for the body), `BranchTrue`/`BranchFalse` (path guards for each arm),
+  `BranchJoin`, `SwitchCase`, and `CallPost` (callee postcondition assumed at
+  the caller and proved in the callee's own check). A branch never asks the
+  solver to prove both `c` and `¬c`.
+- **Obligations**: `PostCondition`, `Assertion`, `CallPre`, the loop kinds,
+  `ThrowHandler`, `Uncaught`, and `FinallyEnter`/`FinallyExit`.
+
+Function-entry state is initialized from `Spec.params` (each parameter bound to
+itself as a stable symbol) and every declared `pre` is added to the body
+assumptions. Call handling substitutes actual arguments, havocs the declared
+`modifies` frame **before** assuming the summary postcondition so the post can
+constrain the havocked values, records `CallPost`, then binds `into_var`.
+
+A summary with `may_throw` records a pending exceptional edge tagged with the
+enclosing try depth. The owning try drains it through its catches (and then
+finally); a typed catch matches when `throws` names exactly one type, while an
+empty or multi-type `throws` stays indeterminate. A `may_throw` call with no
+enclosing handler emits a possible `Uncaught` instead of silently continuing.
+
+Loop preservation evaluates the invariant over the post-body state (after
+`updates` or havoc). `LoopDecreases` is the conjunction
+`decreases' < decreases ∧ decreases' ≥ 0`; a loop cap still proves neither
+induction nor termination.
+
 ---
 
-**Status**: DONE (Phase 5) — implemented with §11 amendments on 2026-12-13.
+**Status**: DONE (Phase 5) — implemented with §11 amendments on 2026-12-13;
+post-review fixes for §11.7 landed on 2026-12-14.
 
 ### Verification (Phase 5)
 
@@ -337,22 +368,27 @@ Commands run from the workspace root:
 | `cargo fmt --all` | clean |
 | `cargo clippy -p codegraph-proof --all-targets -- -D warnings` | clean |
 | `cargo clippy -p codegraph-proof --all-targets --features solver-z3 -- -D warnings` | clean |
-| `cargo test -p codegraph-proof` | 73 passed (default) |
-| `cargo test -p codegraph-proof --features solver-z3` | 73 passed |
+| `cargo test -p codegraph-proof` | 82 passed (default) |
+| `cargo test -p codegraph-proof --features solver-z3` | 82 passed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `cargo test --workspace --no-fail-fast` | all pass except the 4 pre-existing `storage::redis::tests::*` failures (no Redis server) |
 | `cargo test -p codegraph-mcp proof` | 7 passed |
 
 Implemented in `symbolic.rs`: structural `Flow` states (`Normal`/`Return`/`Break`/
-`Continue`/`Throw`); branch split with spec predicates and `BranchJoin` plus
-guarded `Phi` merges; switch routing on `SWITCH_CASE` guards with `SwitchCase`
-obligations and a `NoPredicate` no-match path when no `default` exists; loops with
-`LoopInvariantEntry`/`LoopInvariantPreserved`/`LoopExit`/`LoopDecreases`, spec
-`updates` or havoc, `break` exit obligations at the break position, and nested
-loops; try/catch/finally via `build_regions`, throw typing from labels, catch-all
-and typed matching, `IndeterminateHandler` on ambiguity, `ThrowHandler`, python
-`else` spans, `FinallyEnter`/`FinallyExit` on every exit kind, and top-level
-`Uncaught`; call contracts with `CallPre`, assumed postconditions, `modifies`
-havoc and `into_var` binding. Every status stays `Unknown`
-(`SolverUnavailable` or a specific reason); `kernel/claims.rs` semantics are
-unchanged for graph claims.
+`Continue`/`Throw`); entry state built from `Spec.params` with preconditions
+assumed for the body; branch split with spec predicates and `BranchJoin` plus
+guarded `Phi` merges (`BranchTrue`/`BranchFalse`/`BranchJoin` are structural,
+not obligations); switch routing on `SWITCH_CASE` guards with `SwitchCase`
+records and a `NoPredicate` no-match path when no `default` exists; loops with
+`LoopInvariantEntry`/`LoopInvariantPreserved`/`LoopExit`/`LoopDecreases`
+(post-state preservation and `decreases' < decreases ∧ decreases' ≥ 0`), spec
+`updates` or havoc, `break`/`continue` exit obligations, and nested loops;
+try/catch/finally via `build_regions`, throw typing from labels and from a
+summary's single `throws` type, catch-all and typed matching,
+`IndeterminateHandler` on ambiguity, `ThrowHandler`, python `else` spans,
+`FinallyEnter`/`FinallyExit` on every exit kind, top-level `Uncaught`, and
+`may_throw` edges routed through the owning try or reported as possible
+`Uncaught` when no handler exists; call contracts with argument substitution,
+`CallPre`, frame havoc before the assumed postcondition, `CallPost` records and
+`into_var` binding. Every status stays `Unknown` (`SolverUnavailable` or a
+specific reason); `kernel/claims.rs` semantics are unchanged for graph claims.
