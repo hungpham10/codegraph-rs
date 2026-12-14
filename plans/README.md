@@ -26,16 +26,17 @@ This directory contains detailed implementation documents for each phase of the 
 05 — Branches, Joins, Loops, Contracts
    |
    v
-06 — Z3 Constraint Layer
+06 — Z3 Constraint Layer (DONE)
    |
-   v
-07 — Counterexample Replay & UX
-   |
-   v
+   +-------------------+
+   |                   |
+   v                   v
+07 — Counterexample   09 — Review-Lifecycle
+   Replay & UX         Skills (DONE)
+   (next)               (depends on 03)
+
 08 — Advanced Semantics & Optimization
-   |
-   v
-09 — Review-Lifecycle Skills (depends on 03)
+   (backlog, non-blocking; each item reviewed independently)
 ```
 
 ## Status Table
@@ -51,8 +52,8 @@ This directory contains detailed implementation documents for each phase of the 
 | 05 | `05-branches-loops-contracts.md` | ✅ Done (2026-12-13) | `crates/codegraph-proof/src/symbolic.rs`, `spec.rs`, `vc.rs` (`kernel/claims.rs` unchanged) |
 | 06 | `06-z3-constraint-layer.md` | ✅ Done (2026-12-14) | `crates/codegraph-proof/src/solver/` (`solver-z3` opt-in) |
 | 07 | `07-counterexample-replay.md` | ❌ Not started | `crates/codegraph-proof/src/replay.rs`, `crates/codegraph-sboxes/` |
-| 08 | `08-advanced-semantics.md` | ❌ Not started | (backlog) |
-| 09 | `09-review-skills.md` | ❌ Not started | `skills/` (5 files) |
+| 08 | `08-advanced-semantics.md` | 📋 Backlog (non-blocking) | `crates/codegraph-proof/`, `crates/codegraph-sboxes/` |
+| 09 | `09-review-skills.md` | ✅ Done (2026-12-14) | `skills/`, `docs/codegraph.md`, `crates/codegraph-mcp/src/response_tests.rs` |
 
 ## Gate Checklist (per phase)
 
@@ -62,7 +63,7 @@ Every phase must pass these gates before the next begins:
 2. **clippy** — `cargo clippy --workspace --all-targets -- -D warnings`
 3. **workspace tests** — `cargo test --workspace` (4 Redis failures expected without server; confirm standalone)
 4. **focused tests** — `cargo test -p codegraph-proof`, `cargo test -p codegraph-proof --features solver-z3`, `cargo test -p codegraph-graph --test trace_flow_tests`, and `cargo test -p codegraph-mcp proof`
-5. **algorithm review** — before Phase 4, Phase 6, Phase 8
+5. **algorithm review** — before Phase 4, Phase 6, Phase 8 (per backlog item)
 6. **MCP contract review** — before Phase 3
 
 ## Key Repository Paths (verified)

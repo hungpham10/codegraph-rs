@@ -8,8 +8,8 @@ A backlog of advanced features that each require their own design review before 
 
 ## 2. Prerequisites
 
-- Phase 7 gate passed (replay and UX complete).
-- All earlier phases' gates are green.
+- Phases 6 and 9 gates passed (Z3 constraint layer complete; review-lifecycle skills integrated).
+- Phase 7 is independent and may proceed in parallel or later; backlog items may depend on Phase 7 replay stability where noted.
 - No item here is implemented without a separate design review.
 
 ## 3. Catalog
