@@ -109,7 +109,9 @@ reachability). `auto` tries `policy` first and falls back to `guided` only on
 mixed branch polarities, never on missing mocks. Paths crossing loops, switch,
 or try/catch are never `validated`, and **fixed-width arithmetic is not
 verified in any mode** (the Z3 model is unbounded-int; the sandbox ABI is i64).
-Cite `policy`/`unsteered` when a verdict will be used as runtime evidence;
+The mode can be overridden per call with the `replay_mode` argument of
+`codegraph_proof` (the config value applies when absent). Cite
+`policy`/`unsteered` when a verdict will be used as runtime evidence;
 treat `guided` as a lowering check. Each replay costs one JIT compile
 (measured ≈40 ms on a mid-size entry), so keep the mode `off` for bulk calls.
 

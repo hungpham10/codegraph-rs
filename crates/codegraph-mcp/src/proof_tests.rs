@@ -78,6 +78,49 @@ async fn api_with_call() -> (GraphApi, tempfile::TempDir, Utf8PathBuf) {
     (api, dir, root)
 }
 
+/// Like `api_with_call`, but the entry chain has no trailing self element
+/// (`A, CALL_ENTER, B, CALL_EXIT, RETURN`) — the shape real extractors emit.
+/// Sandbox replay mock-dispatches every self element, so the trailing-self
+/// fixture would add a spurious observed `"entry"` call.
+#[cfg(feature = "solver-z3")]
+async fn api_with_simple_call_chain() -> (GraphApi, tempfile::TempDir, Utf8PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(dir.path()).unwrap().to_path_buf();
+    let dsn = format!("sqlite://{}", root.join("index.db"));
+    let mut idx = GraphIndex::open(&dsn).await.unwrap();
+    idx.ingest(
+        &[ParseResult {
+            path: "a.rs".into(),
+            language: "rust".into(),
+            bytes: 0,
+            lines: 1,
+            symbols: vec![symbol(A, "entry"), symbol(B, "target")],
+            chains: HashMap::from([
+                (
+                    A,
+                    vec![
+                        A,
+                        codegraph_core::MARKER_CALL_ENTER,
+                        B,
+                        codegraph_core::MARKER_CALL_EXIT,
+                        codegraph_core::MARKER_RETURN,
+                    ],
+                ),
+                (B, vec![B, codegraph_core::MARKER_RETURN]),
+            ]),
+            calls: vec![call_record(A, "target", 2)],
+            fn_ptr_assigns: Vec::new(),
+            file_deps: None,
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    drop(idx);
+    let api = GraphApi::new_with_index(Arc::new(SharedGraphIndex::open(Some(dsn)).await.unwrap()));
+    (api, dir, root)
+}
+
 async fn proof(api: &GraphApi, root: &Utf8Path, claim: Value) -> Value {
     proof_with(api, root, json!({ "claim": claim })).await
 }
@@ -872,4 +915,75 @@ async fn replay_eligible_outcomes_no_warning() {
 
     assert_eq!(replay_of(&out).status, ReplayStatus::Validated);
     assert!(out.spec.as_ref().unwrap().assumptions.is_empty());
+}
+
+/// Per-call `replay_mode` overrides the config value for that call only:
+/// config off + per-call "guided" → sandbox replay runs and validates.
+#[cfg(feature = "solver-z3")]
+#[tokio::test]
+async fn proof_replay_mode_per_call_overrides_config_off() {
+    let (api, _dir, root) = api_with_simple_call_chain().await;
+    write_proof_config(&root, "[proof]\nsolver = \"z3\"\n");
+    let mut args = refuted_spec_args();
+    args["replay_mode"] = json!("guided");
+    let out = proof_with(&api, &root, args).await;
+    let refuted = out["spec"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["status"] == "refuted")
+        .expect("refuted outcome");
+    assert_eq!(
+        refuted["replay"]["status"], "validated",
+        "{}",
+        refuted["replay"]
+    );
+    assert_eq!(refuted["replay"]["evidence"], "guided");
+}
+
+/// Per-call "off" wins over a config that enables replay.
+#[cfg(feature = "solver-z3")]
+#[tokio::test]
+async fn proof_replay_mode_per_call_off_overrides_config() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(
+        &root,
+        "[proof]\nsolver = \"z3\"\nreplay_mode = \"guided\"\n",
+    );
+    let mut args = refuted_spec_args();
+    args["replay_mode"] = json!("off");
+    let out = proof_with(&api, &root, args).await;
+    let refuted = out["spec"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["status"] == "refuted")
+        .expect("refuted outcome");
+    assert_eq!(refuted["replay"]["status"], "structural_only");
+    assert!(refuted["replay"].get("evidence").is_none());
+}
+
+/// An unknown per-call replay_mode is a call error, not a silent fallback.
+#[cfg(feature = "solver-z3")]
+#[tokio::test]
+async fn proof_replay_mode_unknown_value_is_error() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"z3\"\n");
+    let mut args = refuted_spec_args();
+    args["replay_mode"] = json!("sometimes");
+    let err = dispatch_with_api(
+        &api,
+        &root,
+        DetailLevel::Minimal,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_proof",
+        args,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported proof replay_mode"),
+        "{err}"
+    );
 }

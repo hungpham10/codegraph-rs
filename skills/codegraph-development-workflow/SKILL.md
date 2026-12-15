@@ -43,7 +43,7 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 12. codegraph_flow / codegraph_search_flow              # verify control flow after the edit
 ```
 
-> **Note**: `codegraph_proof` and both simulate tools never mutate the index. Re-index after your edits if you need fresh results. A pass covers the index snapshot, the claim's budget, and the modeled structure — not values or arithmetic.
+> **Note**: `codegraph_proof` and both simulate tools never mutate the index. Re-index after your edits if you need fresh results. A pass covers the index snapshot, the claim's budget, and the modeled structure — not values or arithmetic. Sandbox replay for refuted spec obligations is enabled by `[proof] replay_mode` in config or overridden per call via the `replay_mode` argument (see the proof-and-sandbox skill).
 
 ### Which tool answers which verification question
 
