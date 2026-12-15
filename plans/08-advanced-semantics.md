@@ -1,11 +1,14 @@
 # Phase 8 — Advanced semantics and optimization
 
-**Status block.** Design complete, execution deferred. Phase 8 remains **parked**
-per `decisions.tsv` 2026-12-15 (Phase 9 had better value per effort). This file is a
-proposal — design + proposed order — and authorizes no work by itself. Nothing here
-is implemented, and PR 0 (including the Step 0 benchmark) does not run until an
-explicit reversal decision, with its reason, is recorded in `decisions.tsv`.
-`[proof] replay_mode` does not exist in the shipped config.
+**Status block.** Phase 8 remains **parked** per `decisions.tsv` 2026-12-15
+(Phase 9 had better value per effort), with one exception: **8.7 was unparked
+separately** (`7b-unpark`, Step 0 ≈39 ms < 100 ms threshold) and is implemented
+on branch `feat/phase7b-sandbox-replay`, pending PR merge — so `[proof]
+replay_mode` exists on that branch but not yet on `main`. The P1 replay-usability
+bundle (eligible=0 warning, `doctor` proof lines, mock scaffolding) rides the
+same branch as a continuation of the approved 7b. Everything else in this file
+is proposal only and authorizes no work until its own unpark decision, with
+reason, is recorded in `decisions.tsv`.
 
 **Proposed execution order if/when unparked** (dependency-driven):
 
@@ -24,7 +27,7 @@ PR 0 (prep + Step 0 measurement)
 
 | Item | Catalog precondition | State in tree | Verdict |
 |---|---|---|---|
-| 8.7 | Phase 7 gate passed | 7a shipped (`#73`, `GraphReplayer` in `crates/codegraph-proof/src/replay.rs`); **7b parked** by `decisions.tsv` 2026-12-15 ("Phase 9 has better value per effort") | ⚠️ Parked — reversal requires an explicit decision with reason recorded in `decisions.tsv` before PR 0 |
+| 8.7 | Phase 7 gate passed | 7a shipped (`#73`); 7b unparked separately (`decisions.tsv` `7b-unpark`) and implemented on `feat/phase7b-sandbox-replay` | ✅ Implemented on branch — PR merge pending (GitHub blocked `createPullRequest` at implementation time) |
 | 8.4 | Graph hashing deterministic | `index_version: u64` on `SharedGraphIndex` (`crates/codegraph-graph/src/lib.rs:435,502`), bumped per ingest — usable as the graph component of the cache key without new hashing | ✅ key exists |
 | 8.6 | Solver thread-safe | Obligations solved in an independent loop (`crates/codegraph-proof/src/lib.rs:390`); `rayon` is a workspace dependency but not yet linked into `codegraph-proof`; Z3-per-thread audit still owed | ❓ design review |
 | 8.2 | Z3 quantifier support verified | `Expr::Forall/Exists` already parse (`crates/codegraph-proof/src/spec.rs:110-115`) but are rejected as unsupported (`spec.rs:285`) — remaining work is solver translation + capability negotiation, not syntax | ⚠️ smaller than catalog implies |
@@ -36,7 +39,7 @@ PR 0 (prep + Step 0 measurement)
 
 | ID | Title | Implementation order | Depends on | Status |
 |---|---|---|---|---|
-| 8.7 | Sandbox replay modes (policy / guided / auto) | 1 | PR 0 | **Full design below** |
+| 8.7 | Sandbox replay modes (policy / guided / auto) | 1 | PR 0 | **Implemented on branch (pending merge)**; full design below |
 | 8.4 | Incremental proof caching | 2 (or 0.5, see Step 0) | 8.7 measurement | Design-review brief below |
 | 8.6 | Parallel obligation solving | 3 | — | Design-review brief below |
 | 8.2 | Quantifiers + solver capability negotiation | 4 | — | Design-review brief below |
@@ -67,7 +70,11 @@ PR 0 (prep + Step 0 measurement)
 > entry-level structural path. Step 0 measured ≈39 ms compile+run (debug), so
 > no 8.4 cache was introduced.
 
-### Today (2026-12-15)
+### Today (2026-12-15) — historical snapshot from design time
+
+> Superseded by the implementation note above (`Validated` is now constructed
+> by `crates/codegraph-mcp/src/proof_replay.rs`; `[proof] replay_mode` exists
+> on the implementation branch).
 
 - `ReplayStatus::{NotAttempted, StructuralOnly, Mismatch}` are returned by `GraphReplayer` (`crates/codegraph-proof/src/replay.rs:372-435`). `Validated` is declared (`replay.rs:48-53`) and never constructed anywhere in the workspace.
 - `crates/codegraph-proof/Cargo.toml` has no `codegraph-sboxes` dependency.
@@ -327,6 +334,26 @@ model; may-alias store → `Unknown` with alias reason (never a guessed verdict)
 struct field load/store round-trip.
 
 ---
+
+## Replay usability backlog (post-7b)
+
+Usability follow-ups for effective replay use, split by cost. P0 and P1 shipped
+with 7b; P2 items need their own design review when unparked.
+
+- **P0 (shipped with 7b):** `return_compared` per outcome + `Replay:` counts in
+  the report; troubleshooting order in `docs/codegraph.md`; mock_dirs
+  cross-link in `docs/configuration.md`; skill worked example + evidence gate
+  recipe.
+- **P1 (shipped on the same branch):** eligible=0 warning assumption when
+  `replay_mode` is on but no outcome is replayable; `codegraph doctor` prints
+  resolved solver + replay mode and warns when the binary lacks `solver-z3`;
+  `codegraph sandbox <entry> --scaffold-mocks` writes stub mocks for missing
+  callees (never overwrites).
+- **P2 (design pending):** group compilation with caller-tagged trace events
+  (today replay compiles the entry alone, so owned callees must be mocked);
+  bounded loop/switch replay (today never validated); `SandboxModule` cache
+  keyed `(entry, index_version)` (= 8.4 minimal); CLI `codegraph prove` for
+  non-MCP/CI use.
 
 ## Per-item gate (all items)
 
