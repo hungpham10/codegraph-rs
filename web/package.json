@@ -32,6 +32,6 @@
 	"dependencies": {
 		"graphql-request": "^7.4.0",
 		"marked": "^18.1.0",
-		"mermaid": "^12.1.0"
+		"mermaid": "^12.4.1"
 	}
 }
