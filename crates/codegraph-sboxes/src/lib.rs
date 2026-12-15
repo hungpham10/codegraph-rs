@@ -27,7 +27,7 @@ pub mod trace;
 pub use config::{SboxConfig, SboxConfigError};
 pub use group::{load_group, GroupFunc};
 pub use rhai::{MockError, MockResult, RhaiMockLib};
-pub use runtime::{BranchPolicy, RunContext, SandboxModule};
+pub use runtime::{BranchPolicy, CondSite, RunContext, SandboxModule};
 pub use trace::{CondEvent, CondKind, MockEvent, Trace, TraceEvent};
 
 use codegraph_core::Result;

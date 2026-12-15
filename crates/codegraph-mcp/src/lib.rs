@@ -13,6 +13,7 @@
 mod docgraph;
 #[cfg(feature = "http")]
 pub mod http;
+mod proof_replay;
 #[cfg(test)]
 mod response_tests;
 mod session;

@@ -20,7 +20,7 @@
 
 use crate::abi;
 use crate::group::{group_ids, GroupFunc};
-use crate::runtime::{create_jit_module, SandboxModule};
+use crate::runtime::{create_jit_module, CondSite, SandboxModule};
 use codegraph_core::{
     is_marker, Error, FlowResult, Result, SymbolId, MARKER_BRANCH_END, MARKER_BREAK,
     MARKER_CONTINUE, MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_LOOP, MARKER_LOOP_BACK,
@@ -90,7 +90,10 @@ struct Lower<'a> {
     name_table: &'a mut Vec<String>,
     name_idx: &'a mut HashMap<String, u64>,
     cond_table: &'a mut Vec<CondKind>,
+    cond_sites: &'a mut Vec<CondSite>,
     cond_counter: &'a mut u64,
+    /// Owning function's symbol id; recorded on every `CondSite` emitted here.
+    func_id: SymbolId,
     ctx_val: Value,
     /// Function-signature parameter, bound by the ABI. Not read in the body
     /// (args are consumed via the arena pointer) but part of the contract.
@@ -123,7 +126,9 @@ impl<'a> Lower<'a> {
         name_table: &'a mut Vec<String>,
         name_idx: &'a mut HashMap<String, u64>,
         cond_table: &'a mut Vec<CondKind>,
+        cond_sites: &'a mut Vec<CondSite>,
         cond_counter: &'a mut u64,
+        func_id: SymbolId,
         items: Vec<Item>,
     ) -> Self {
         let entry = fb.create_block();
@@ -147,7 +152,9 @@ impl<'a> Lower<'a> {
             name_table,
             name_idx,
             cond_table,
+            cond_sites,
             cond_counter,
+            func_id,
             ctx_val,
             nargs_val,
             args_val,
@@ -173,12 +180,12 @@ impl<'a> Lower<'a> {
             self.maybe_close_switch(is_case);
             match &items[i].tag {
                 ItemTag::Marker(m) => match *m {
-                    MARKER_IF_TRUE => self.emit_if_true(),
+                    MARKER_IF_TRUE => self.emit_if_true(items[i].pos),
                     MARKER_IF_FALSE => self.emit_if_false(),
                     MARKER_BRANCH_END => self.emit_branch_end(),
-                    MARKER_LOOP => self.emit_loop(),
+                    MARKER_LOOP => self.emit_loop(items[i].pos),
                     MARKER_LOOP_BACK => self.emit_loop_back(),
-                    MARKER_SWITCH_CASE => self.emit_switch_case(),
+                    MARKER_SWITCH_CASE => self.emit_switch_case(items[i].pos),
                     MARKER_SWITCH_END => self.emit_switch_end(),
                     MARKER_BREAK => self.emit_break(),
                     MARKER_CONTINUE => self.emit_continue(),
@@ -248,10 +255,15 @@ impl<'a> Lower<'a> {
         self.jump(self.epilogue);
     }
 
-    fn eval_condition(&mut self, kind: CondKind) -> (u64, Value) {
+    fn eval_condition(&mut self, kind: CondKind, pos: usize) -> (u64, Value) {
         let idx = *self.cond_counter;
         *self.cond_counter += 1;
         self.cond_table.push(kind);
+        self.cond_sites.push(CondSite {
+            kind,
+            func: self.func_id,
+            chain_pos: pos,
+        });
         let idx_v = self.iconst(idx as i64);
         let depth_v = self.iconst(0);
         let inst = self
@@ -286,13 +298,13 @@ impl<'a> Lower<'a> {
 
     // ---- control flow ----
 
-    fn emit_if_true(&mut self) {
+    fn emit_if_true(&mut self, pos: usize) {
         self.ensure_alive();
         let then_b = self.fb.create_block();
         let else_b = self.fb.create_block();
         let merge_b = self.fb.create_block();
         self.all_blocks.extend([then_b, else_b, merge_b]);
-        let (_idx, c) = self.eval_condition(CondKind::If);
+        let (_idx, c) = self.eval_condition(CondKind::If, pos);
         self.fb.ins().brif(c, then_b, &[], else_b, &[]);
         self.terminated_blocks.insert(self.current);
         self.terminated = true;
@@ -346,7 +358,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn emit_loop(&mut self) {
+    fn emit_loop(&mut self, pos: usize) {
         self.ensure_alive();
         let header = self.fb.create_block();
         let body = self.fb.create_block();
@@ -354,7 +366,7 @@ impl<'a> Lower<'a> {
         self.all_blocks.extend([header, body, exit]);
         self.jump(header);
         self.begin_block(header);
-        let (_idx, c) = self.eval_condition(CondKind::Loop);
+        let (_idx, c) = self.eval_condition(CondKind::Loop, pos);
         self.fb.ins().brif(c, body, &[], exit, &[]);
         self.terminated_blocks.insert(self.current);
         self.terminated = true;
@@ -375,7 +387,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn emit_switch_case(&mut self) {
+    fn emit_switch_case(&mut self, pos: usize) {
         self.ensure_alive();
         let has_open_switch = matches!(self.frames.last(), Some(Frame::Switch { .. }));
         if has_open_switch {
@@ -402,7 +414,7 @@ impl<'a> Lower<'a> {
             let case_b = self.fb.create_block();
             let next_b = self.fb.create_block();
             self.all_blocks.extend([exit, case_b, next_b]);
-            let (key, c) = self.eval_condition(CondKind::Switch);
+            let (key, c) = self.eval_condition(CondKind::Switch, pos);
             self.fb.ins().brif(c, case_b, &[], next_b, &[]);
             self.terminated_blocks.insert(self.current);
             self.terminated = true;
@@ -601,6 +613,7 @@ pub fn compile_group(
     let mut name_table = Vec::new();
     let mut name_idx = HashMap::new();
     let mut cond_table = Vec::new();
+    let mut cond_sites = Vec::new();
     let mut cond_counter = 0u64;
     let mut entry = None;
 
@@ -638,7 +651,9 @@ pub fn compile_group(
                 &mut name_table,
                 &mut name_idx,
                 &mut cond_table,
+                &mut cond_sites,
                 &mut cond_counter,
+                f.id,
                 items,
             );
             lower.build()?;
@@ -662,6 +677,8 @@ pub fn compile_group(
         entry: entry.expect("group must not be empty"),
         name_table,
         cond_table,
+        cond_sites,
+        decisions: HashMap::new(),
         mocks,
         policy: config.branch_policy,
         loop_cap: config.loop_cap,

@@ -52,6 +52,20 @@ pub enum ReplayStatus {
     Mismatch { detail: String },
 }
 
+/// How a `Validated` replay status was established (Phase 7b).
+///
+/// Consumers must gate on this label, not on prose: `Unsteered` means branch
+/// polarity was chosen by the uniform branch policy under the model's args
+/// (independent of the recorded assumptions); `Guided` means each recorded
+/// branch arm was forced, so it only establishes that the lowered CFG realizes
+/// the path and call order — never runtime reachability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayEvidence {
+    Unsteered,
+    Guided,
+}
+
 /// Replay evidence attached to a refuted `VcOutcome`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecCounterexample {
@@ -65,6 +79,16 @@ pub struct SpecCounterexample {
     /// or the path could not be determined.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<PathStep>,
+    /// `(chain_pos, taken_then)` for each `IfTrue` crossed on the structural
+    /// path; computed in `attach_to_spec_proof` while IR/VC/spec are in scope
+    /// (callers such as MCP no longer have them after `check_with_flow`).
+    /// Empty when the structural walk did not reach the VC target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_decisions: Vec<(usize, bool)>,
+    /// How a `Validated` status was established; `None` until sandbox replay
+    /// runs (Phase 7b). Absent in pre-7b JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ReplayEvidence>,
 }
 
 /// Convert a solver model into concrete arguments for the given spec.
@@ -365,6 +389,95 @@ fn branch_step(
     }
 }
 
+/// The recorded arm for one `IfTrue` at `chain_pos`, if the VC's assumptions
+/// determine exactly one polarity.
+fn branch_decision(vc: &VerificationCondition, spec: &Spec, chain_pos: usize) -> Option<bool> {
+    let pred = branch_predicate(spec, chain_pos)?;
+    let has_true = assumption_contains_predicate(vc, pred);
+    let has_false = assumption_contains_predicate(vc, &Expr::Not(Box::new(pred.clone())));
+    match (has_true, has_false) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Walk the IR exactly like `GraphReplayer::replay`, collecting
+/// `(chain_pos, taken_then)` for each `IfTrue` crossed. Stops (returning what
+/// was collected) wherever the structural walk cannot proceed: undetermined
+/// branch, loop exit, switch/try selection, cycle, or exhausted budget.
+pub fn branch_decisions(
+    ir: &ProofIR,
+    vc: &VerificationCondition,
+    spec: &Spec,
+) -> Vec<(usize, bool)> {
+    let mut decisions = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut current = match ir.node_at(0) {
+        Some(n) => n,
+        None => return decisions,
+    };
+    let max_steps = ir.chain.len() + 1;
+    let mut steps_taken = 0;
+
+    loop {
+        if steps_taken > max_steps {
+            break;
+        }
+        steps_taken += 1;
+
+        let node = &ir.nodes[current];
+        let chain_pos = node.chain_pos;
+
+        if chain_pos == vc.at.chain_pos {
+            break;
+        }
+        if !visited.insert(current) {
+            break;
+        }
+        let outgoing = ir.outgoing(current);
+        if outgoing.is_empty() {
+            break;
+        }
+
+        let next: Option<usize> = match &node.kind {
+            CFGNodeKind::Marker(Marker::IfTrue) => match branch_decision(vc, spec, chain_pos) {
+                Some(taken) => {
+                    decisions.push((chain_pos, taken));
+                    let kind = if taken {
+                        CFGEdgeKind::BranchTrue
+                    } else {
+                        CFGEdgeKind::BranchFalse
+                    };
+                    outgoing.iter().find(|e| e.kind == kind).map(|e| e.to)
+                }
+                None => None,
+            },
+            CFGNodeKind::Marker(Marker::Loop) => {
+                Some(edge_or_first(&outgoing, CFGEdgeKind::LoopEnter))
+            }
+            CFGNodeKind::Marker(Marker::LoopBack) => outgoing
+                .iter()
+                .find(|e| matches!(e.kind, CFGEdgeKind::LoopExit))
+                .map(|e| e.to),
+            CFGNodeKind::Marker(
+                Marker::SwitchStart
+                | Marker::SwitchCase
+                | Marker::TryStart
+                | Marker::CatchStart
+                | Marker::FinallyStart,
+            ) => None,
+            _ => Some(edge_or_first(&outgoing, CFGEdgeKind::Sequential)),
+        };
+
+        match next {
+            Some(node_index) => current = node_index,
+            None => break,
+        }
+    }
+    decisions
+}
+
 /// Attach replay results to a spec proof.
 ///
 /// Called after the solver loop when `ProofInput.spec` is present.
@@ -392,6 +505,8 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
                     reason: "no solver model".into(),
                 },
                 path: Vec::new(),
+                branch_decisions: Vec::new(),
+                evidence: None,
             });
             continue;
         };
@@ -404,6 +519,8 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
                     args: None,
                     status: ReplayStatus::NotAttempted { reason: e.reason },
                     path: Vec::new(),
+                    branch_decisions: Vec::new(),
+                    evidence: None,
                 });
                 continue;
             }
@@ -424,6 +541,8 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
                     reason: "vc not found".into(),
                 },
                 path: Vec::new(),
+                branch_decisions: Vec::new(),
+                evidence: None,
             });
             continue;
         };
@@ -431,7 +550,22 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
         // Run structural replay
         let (status, path) = replayer.replay(ir, vc, spec, file);
 
-        outcome.replay = Some(SpecCounterexample { args, status, path });
+        // Phase 7b steering data: only a walk that reached the VC target
+        // describes the full obligation path, so decisions are recorded only
+        // for `StructuralOnly` outcomes.
+        let branch_decisions = if status == ReplayStatus::StructuralOnly {
+            branch_decisions(ir, vc, spec)
+        } else {
+            Vec::new()
+        };
+
+        outcome.replay = Some(SpecCounterexample {
+            args,
+            status,
+            path,
+            branch_decisions,
+            evidence: None,
+        });
     }
 }
 
@@ -508,6 +642,9 @@ pub fn format_proof_report(output: &ProofOutput, file: &str) -> String {
                     }
                 }
                 s.push_str(&format!("    Replay status: {:?}\n", replay.status));
+                if let Some(evidence) = replay.evidence {
+                    s.push_str(&format!("    Replay evidence: {:?}\n", evidence));
+                }
                 s.push_str(&format!("    Replay path: {} steps\n", replay.path.len()));
                 for step in &replay.path {
                     s.push_str(&format!(
@@ -539,6 +676,13 @@ pub fn format_proof_report(output: &ProofOutput, file: &str) -> String {
     s.push_str("This report describes structural evidence from the indexed control-flow graph.\n");
     s.push_str("`structural_only` replay validates the graph path against recorded assumptions;\n");
     s.push_str("it does not execute code, check arithmetic, or imply whole-function safety.\n");
+    s.push_str("`validated` means a sandbox run reproduced the path: `unsteered` evidence\n");
+    s.push_str("(uniform branch policy, configured mocks only) is independent of the recorded\n");
+    s.push_str("assumptions; `guided` evidence forces each recorded branch arm and only\n");
+    s.push_str("establishes that the lowered CFG realizes the path and call order — not\n");
+    s.push_str("runtime reachability. Paths crossing loops, switch, or try/catch are never\n");
+    s.push_str("`validated` by sandbox replay, and fixed-width arithmetic is not verified\n");
+    s.push_str("in any mode.\n");
     s.push_str("`not_attempted` means the path was underdetermined by the assumptions;\n");
     s.push_str("`mismatch` means the observed path contradicted the VC's recorded facts.\n");
 
@@ -856,6 +1000,8 @@ mod tests {
             args: Some(vec![ConvertedArg::Int(42)]),
             status: ReplayStatus::StructuralOnly,
             path: vec![],
+            branch_decisions: vec![],
+            evidence: None,
         };
         let json = serde_json::to_value(&ce).unwrap();
         // Flattened: status tag at top level, no "status" field wrapping
@@ -870,6 +1016,8 @@ mod tests {
                 reason: "missing assignment for `x`".into(),
             },
             path: vec![],
+            branch_decisions: vec![],
+            evidence: None,
         };
         let json2 = serde_json::to_value(&ce2).unwrap();
         assert_eq!(json2["status"], "not_attempted");
@@ -884,8 +1032,41 @@ mod tests {
                 detail: "branch diverged".into(),
             },
             path: vec![],
+            branch_decisions: vec![],
+            evidence: None,
         };
         let json = serde_json::to_value(&ce).unwrap();
+        let back: SpecCounterexample = serde_json::from_value(json).unwrap();
+        assert_eq!(back, ce);
+    }
+
+    #[test]
+    fn serde_pre_7b_json_without_evidence_still_decodes() {
+        // JSON produced before Phase 7b has neither `evidence` nor
+        // `branch_decisions`; both must default rather than fail.
+        let old = serde_json::json!({
+            "status": "structural_only",
+            "args": [{ "kind": "int", "value": 7 }]
+        });
+        let ce: SpecCounterexample = serde_json::from_value(old).unwrap();
+        assert_eq!(ce.status, ReplayStatus::StructuralOnly);
+        assert!(ce.branch_decisions.is_empty());
+        assert_eq!(ce.evidence, None);
+    }
+
+    #[test]
+    fn serde_validated_evidence_labels() {
+        let ce = SpecCounterexample {
+            args: None,
+            status: ReplayStatus::Validated,
+            path: vec![],
+            branch_decisions: vec![(1, true)],
+            evidence: Some(ReplayEvidence::Unsteered),
+        };
+        let json = serde_json::to_value(&ce).unwrap();
+        assert_eq!(json["status"], "validated");
+        assert_eq!(json["evidence"], "unsteered");
+        assert_eq!(json["branch_decisions"], serde_json::json!([[1, true]]));
         let back: SpecCounterexample = serde_json::from_value(json).unwrap();
         assert_eq!(back, ce);
     }

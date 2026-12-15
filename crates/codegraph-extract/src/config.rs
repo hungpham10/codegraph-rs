@@ -223,6 +223,10 @@ pub struct ProofConfig {
     /// Z3 resource limit (rlimit).
     #[serde(default)]
     pub solver_rlimit: Option<u64>,
+    /// Sandbox replay mode for refuted spec obligations (Phase 7b):
+    /// "off" | "policy" | "guided" | "auto". Absent = "off".
+    #[serde(default)]
+    pub replay_mode: Option<String>,
 }
 
 /// Solver backend selection parsed from config.
@@ -245,6 +249,37 @@ impl ProofSolver {
     }
 }
 
+/// Sandbox replay mode for refuted spec obligations (Phase 7b), parsed from
+/// `[proof] replay_mode`. Default `Off` keeps replay output structural-only,
+/// byte-identical to pre-7b behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayMode {
+    #[default]
+    Off,
+    Policy,
+    Guided,
+    Auto,
+}
+
+impl ReplayMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "" => Ok(ReplayMode::Off),
+            "policy" => Ok(ReplayMode::Policy),
+            "guided" => Ok(ReplayMode::Guided),
+            "auto" => Ok(ReplayMode::Auto),
+            other => Err(format!(
+                "unsupported proof replay_mode {:?}; use \"off\", \"policy\", \"guided\" or \"auto\"",
+                other
+            )),
+        }
+    }
+
+    pub fn is_off(self) -> bool {
+        matches!(self, ReplayMode::Off)
+    }
+}
+
 /// Default per-query proof solver timeout.
 pub const DEFAULT_PROOF_TIMEOUT_MS: u64 = 30_000;
 /// Default proof solver resource limit.
@@ -256,6 +291,7 @@ pub struct ProofSettings {
     pub solver: ProofSolver,
     pub timeout_ms: u64,
     pub rlimit: u64,
+    pub replay_mode: ReplayMode,
 }
 
 impl Default for ProofSettings {
@@ -264,6 +300,7 @@ impl Default for ProofSettings {
             solver: ProofSolver::None,
             timeout_ms: DEFAULT_PROOF_TIMEOUT_MS,
             rlimit: DEFAULT_PROOF_RLIMIT,
+            replay_mode: ReplayMode::Off,
         }
     }
 }
@@ -286,10 +323,15 @@ impl ProofConfig {
         if rlimit == 0 {
             return Err("proof.solver_rlimit must be greater than 0".into());
         }
+        let replay_mode = match self.replay_mode.as_deref() {
+            Some(raw) => ReplayMode::parse(raw)?,
+            None => ReplayMode::Off,
+        };
         Ok(ProofSettings {
             solver,
             timeout_ms,
             rlimit,
+            replay_mode,
         })
     }
 }
@@ -1111,6 +1153,12 @@ type = "sqlite"
 # solver = "none"
 # solver_timeout_ms = 30000      # timeout mỗi query (phải > 0)
 # solver_rlimit = 10000000       # Z3 resource limit (phải > 0)
+# replay_mode = "off"            # sandbox replay cho obligation bị refuted:
+#   "off" (mặc định, structural_only như trước) | "policy" (chạy unsteered với
+#   BranchPolicy + mock đã cấu hình) | "guided" (ép từng arm đã ghi, tự tổng hợp
+#   mock 0 khi thiếu) | "auto" (policy trước, guided chỉ khi mixed polarity).
+#   validated kèm evidence "unsteered"/"guided"; loop/switch/try không bao giờ
+#   được validated. Mỗi replay tốn một lần JIT compile (~tens of ms).
 "#;
 
 /// Default `config.toml` section `[binary]` (ghi chú, thêm bởi `codegraph init`).
@@ -1715,6 +1763,28 @@ solver_rlimit = 42
         assert_eq!(settings.solver, ProofSolver::Z3);
         assert_eq!(settings.timeout_ms, 1234);
         assert_eq!(settings.rlimit, 42);
+        assert_eq!(settings.replay_mode, ReplayMode::Off);
+    }
+
+    #[test]
+    fn proof_replay_mode_parses_and_rejects_unknown() {
+        for (raw, expected) in [
+            ("off", ReplayMode::Off),
+            ("policy", ReplayMode::Policy),
+            ("Guided", ReplayMode::Guided),
+            ("auto", ReplayMode::Auto),
+        ] {
+            let cfg = ProofConfig {
+                replay_mode: Some(raw.into()),
+                ..ProofConfig::default()
+            };
+            assert_eq!(cfg.resolve().unwrap().replay_mode, expected, "{raw}");
+        }
+        let bad = ProofConfig {
+            replay_mode: Some("sometimes".into()),
+            ..ProofConfig::default()
+        };
+        assert!(bad.resolve().is_err());
     }
 
     #[test]

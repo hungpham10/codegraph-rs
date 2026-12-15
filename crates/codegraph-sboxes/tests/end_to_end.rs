@@ -7,7 +7,7 @@ use codegraph_core::{
     MARKER_IF_FALSE, MARKER_IF_TRUE, MARKER_SWITCH_CASE, MARKER_SWITCH_END, SYMBOL_BASE,
 };
 use codegraph_graph::GraphIndex;
-use codegraph_sboxes::{compile, compile_with_mocks, BranchPolicy, SboxConfig};
+use codegraph_sboxes::{compile, compile_with_mocks, BranchPolicy, CondKind, CondSite, SboxConfig};
 use std::collections::HashMap;
 
 fn sym(id: u64, name: &str) -> Symbol {
@@ -274,4 +274,94 @@ async fn inline_mocks_satisfy_link_and_run() {
     assert_eq!(trace.count("compute_sku"), 1);
     assert_eq!(result, 77);
     assert!(trace.missing.is_empty());
+}
+
+/// Phase 7b: every compiled condition records its owning function and chain
+/// position in `cond_sites`, aligned 1:1 with `cond_table`.
+#[tokio::test]
+async fn cond_sites_match_if_true_positions() {
+    const PREPARE: u64 = SYMBOL_BASE;
+
+    let chains = HashMap::from([(
+        PREPARE,
+        vec![
+            PREPARE,
+            MARKER_IF_TRUE, // 1
+            0,              // 2 send_email
+            MARKER_IF_FALSE,
+            0, // 4 log_skip
+            MARKER_BRANCH_END,
+            0, // 6 insert_order
+        ],
+    )]);
+    let calls = vec![
+        rec(PREPARE, 2, "send_email", 0),
+        rec(PREPARE, 4, "log_skip", 0),
+        rec(PREPARE, 6, "insert_order", 0),
+    ];
+    let r = result(
+        "order.ts",
+        vec![sym(PREPARE, "prepare_order")],
+        chains,
+        calls,
+    );
+    let mut idx = GraphIndex::in_memory();
+    idx.ingest(&[r], None).await.unwrap();
+
+    let module = compile(&idx, &[PREPARE], &test_config()).await.unwrap();
+    assert_eq!(module.cond_table.len(), module.cond_sites.len());
+    assert_eq!(
+        module.cond_sites,
+        vec![CondSite {
+            kind: CondKind::If,
+            func: PREPARE,
+            chain_pos: 1,
+        }]
+    );
+}
+
+/// Phase 7b guided steering: a per-site decision override wins over the
+/// configured uniform policy for that `If` (and only that site).
+#[tokio::test]
+async fn decision_override_forces_opposite_arm() {
+    const PREPARE: u64 = SYMBOL_BASE;
+
+    let chains = HashMap::from([(
+        PREPARE,
+        vec![
+            PREPARE,
+            MARKER_IF_TRUE, // 1
+            0,              // 2 send_email
+            MARKER_IF_FALSE,
+            0, // 4 log_skip
+            MARKER_BRANCH_END,
+            0, // 6 insert_order
+        ],
+    )]);
+    let calls = vec![
+        rec(PREPARE, 2, "send_email", 0),
+        rec(PREPARE, 4, "log_skip", 0),
+        rec(PREPARE, 6, "insert_order", 0),
+    ];
+    let r = result(
+        "order.ts",
+        vec![sym(PREPARE, "prepare_order")],
+        chains,
+        calls,
+    );
+    let mut idx = GraphIndex::in_memory();
+    idx.ingest(&[r], None).await.unwrap();
+
+    // Policy says else-branch; the override for (PREPARE, 1) forces then.
+    let cfg = SboxConfig {
+        branch_policy: BranchPolicy::IfFalse,
+        ..test_config()
+    };
+    let mut module = compile(&idx, &[PREPARE], &cfg).await.unwrap();
+    module.decisions.insert((PREPARE, 1), true);
+    let (_, trace) = module.run(&[]);
+
+    assert_eq!(trace.count("send_email"), 1);
+    assert_eq!(trace.count("log_skip"), 0);
+    assert_eq!(trace.count("insert_order"), 1);
 }

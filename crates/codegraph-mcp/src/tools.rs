@@ -776,9 +776,24 @@ pub async fn dispatch_with_api(
                 rlimit: Some(settings.rlimit),
             };
             let flow = api.flow(input.claim.entry_id()).await?;
-            let output = codegraph_proof::ProofChecker::with_solver(selection, solver_config)
+            let mut output = codegraph_proof::ProofChecker::with_solver(selection, solver_config)
                 .check_with_flow(&input, &flow)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+            // Phase 7b: sandbox-backed replay of refuted spec outcomes.
+            if !settings.replay_mode.is_off() {
+                let file = input.file.clone().unwrap_or_default();
+                let entry_id = input.claim.entry_id();
+                let index = api.index().await;
+                crate::proof_replay::apply_sandbox_replay(
+                    &mut output,
+                    &index,
+                    root,
+                    entry_id,
+                    settings.replay_mode,
+                    &file,
+                )
+                .await;
+            }
             emit_value(
                 root.as_str(),
                 serde_json::to_value(&output).unwrap_or(Value::Null),
