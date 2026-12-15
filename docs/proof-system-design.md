@@ -3,7 +3,7 @@
 > **Status**: Design proposal (original). Implemented phases are tracked in `plans/README.md`.
 > **Based on**: Exploration of `codegraph-sboxes` (JIT symbolic execution sandbox) and `codegraph-core` chain IR.
 >
-> **Implementation status (2026-12)**: Phases 0, 1, 2, 3 and 3A of the `plans/` series are done — `crates/codegraph-proof` (graph kernel, `check_with_flow`, environment models), flow completeness metadata, and the `codegraph_proof` MCP tool. Phases 4–5 are **amended and ready to implement** (see the Amendments sections in `plans/04-spec-ir-symbolic.md` §11 and `plans/05-branches-loops-contracts.md` §11): `codegraph_core::Marker` is the single source of truth for control markers, spec-supplied branch/loop predicates and updates make obligations sound, and spec verdicts stay `Unknown` until the Phase 6 Z3 layer. The week-based outline in §8 below is the original proposal timeline, not the current plan.
+> **Implementation status (2026-12)**: Phases 0, 1, 2, 3 and 3A of the `plans/` series are done — `crates/codegraph-proof` (graph kernel, `check_with_flow`, environment models), flow completeness metadata, and the `codegraph_proof` MCP tool. Phases 4–5 are **amended and ready to implement** (see the Amendments sections in `plans/04-spec-ir-symbolic.md` §11 and `plans/05-branches-loops-contracts.md` §11, referenced from `plans/README.md` which records their absence in this tree): `codegraph_core::Marker` is the single source of truth for control markers, spec-supplied branch/loop predicates and updates make obligations sound, and spec verdicts stay `Unknown` until the Phase 6 Z3 layer. The week-based outline in §8 below is the original proposal timeline, not the current plan. Phase 7a (structural replay) is shipped; Phase 7b (sandbox replay) is parked — design in `plans/08-advanced-semantics.md` §8.7. Phase 8 is design only.
 
 ---
 
@@ -283,6 +283,12 @@ This **closes the loop**: SMT finds a counterexample → replay in JIT sandbox w
 
 ---
 
+### 7.1 Sandbox replay modes — design only, not scheduled (2026-12-15)
+
+Phase 7b (sandbox-backed counterexample replay) is parked. The mode design lives in `plans/08-advanced-semantics.md` §8.7. The shipped status is unchanged: `GraphReplayer` returns `structural_only`, `not_attempted`, or `mismatch`; `ReplayStatus::Validated` is declared but never constructed; `crates/codegraph-proof` has no `codegraph-sboxes` dependency. See `plans/README.md` for the catalog of all parked designs.
+
+---
+
 ## 8. Implementation Plan
 
 ### Phase 1: Foundation (Week 1-2)
@@ -335,7 +341,7 @@ smt_solver = "z3"           # z3 | cvc5 | bitwuzla
 timeout_ms = 30000          # per VC
 memory_mb = 4096
 incremental = true
-replay_counterexamples = true
+replay_mode = "off"   # off | policy | guided | auto — design only
 ```
 
 ---

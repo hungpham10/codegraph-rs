@@ -758,11 +758,12 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "codegraph"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "camino",
  "clap",
+ "codegraph-api",
  "codegraph-docs",
  "codegraph-extract",
  "codegraph-graph",
@@ -781,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-api"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -800,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-bench"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "camino",
@@ -819,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-binary"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "camino",
  "codegraph-core",
@@ -836,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-context"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "async-trait",
  "camino",
@@ -853,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-core"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "async-graphql",
  "camino",
@@ -864,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-docs"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "codegraph-core",
@@ -882,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-extract"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "camino",
  "codegraph-binary",
@@ -923,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-graph"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "async-trait",
  "bincode",
@@ -953,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-graphql"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -979,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-installer"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "camino",
@@ -995,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-mcp"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "axum",
@@ -1020,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-proof"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "codegraph-core",
  "codegraph-graph",
@@ -1033,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-sboxes"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "camino",
  "codegraph-core",
@@ -1055,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-source"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "async-trait",
  "camino",
@@ -1068,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph-web"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "axum",
  "mime_guess",
@@ -1079,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "codesmell"
-version = "2.2.18"
+version = "2.2.19"
 dependencies = [
  "anyhow",
  "camino",

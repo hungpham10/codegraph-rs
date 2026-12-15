@@ -86,6 +86,21 @@ enum Cmd {
     /// Diagnose the environment: OS, codegraph version, whether the workspace is
     /// initialized, index stats, and external tools (git/tar) on PATH.
     Doctor,
+    /// Write stub Rhai mocks (`fn <name>(args) { 0 }` + TODO) for callees of an
+    /// entry that have no mock configured yet, into the first `[sandbox]
+    /// mock_dirs` entry (default `sandbox/mocks/`). Existing files are never
+    /// overwritten. Sandbox *runs* go through the MCP
+    /// `codegraph_graphcode_sandbox` tool.
+    Sandbox {
+        /// Entry symbol id or name substring.
+        entry: String,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Write stub mocks for missing callees"
+        )]
+        scaffold_mocks: bool,
+    },
     /// Pre-download an embedding model into the global cache (so semantic search
     /// works offline). Model is cached under `[embedding].cache_dir` (default
     /// `~/.cache/codegraph/embeddings`). Requires the `fastembed` feature.
@@ -202,6 +217,10 @@ async fn main() -> Result<()> {
         Cmd::Deinit => cmd_deinit(&root),
         Cmd::Clean => cmd_clean(&root),
         Cmd::Doctor => cmd_doctor(&root).await,
+        Cmd::Sandbox {
+            entry,
+            scaffold_mocks,
+        } => cmd_sandbox_scaffold(&root, &entry, scaffold_mocks).await,
         Cmd::Install {
             target,
             global,
@@ -426,6 +445,35 @@ fn cmd_clean(root: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
+/// `codegraph sandbox <entry> --scaffold-mocks`: write stub Rhai mocks for
+/// every callee of the entry that has none configured yet.
+async fn cmd_sandbox_scaffold(root: &Utf8Path, entry: &str, scaffold_mocks: bool) -> Result<()> {
+    if !scaffold_mocks {
+        anyhow::bail!(
+            "only --scaffold-mocks is supported on the CLI; run sandboxes via the MCP `codegraph_graphcode_sandbox` tool"
+        );
+    }
+    let idx = open_index(root).await?;
+    let report = codegraph_api::tools::scaffold_mocks(root, &idx, entry)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    println!("Entry: {} ({})", report.entry, report.entry_id);
+    if report.created.is_empty() && report.already_present.is_empty() && report.skipped.is_empty() {
+        println!("No missing mocks — the entry compiles against the configured mocks.");
+        return Ok(());
+    }
+    for name in &report.created {
+        println!("created stub {name}.rhai — replace the `0` with faithful behavior before trusting verdicts");
+    }
+    for name in &report.already_present {
+        println!("already present (kept): {name}.rhai");
+    }
+    for name in &report.skipped {
+        println!("skipped (not a valid Rhai identifier): {name}");
+    }
+    Ok(())
+}
+
 /// `codegraph doctor`: in báo cáo chẩn đoán môi trường để người dùng (và agent)
 /// biết trạng thái hiện tại — đặc biệt hữu ích sau khi merge hỗ trợ Windows, vì
 /// codegraph giờ chạy cross-platform và có thể register cho nhiều agent (Claude,
@@ -461,6 +509,30 @@ async fn cmd_doctor(root: &Utf8Path) -> Result<()> {
             }
             Err(e) => println!("Index stats  : <unavailable: {e}>"),
         }
+    }
+
+    // Proof config: which solver `codegraph_proof` specs resolve to and
+    // whether this binary was built with the Z3 backend at all. A common
+    // silent failure is replay_mode/solver=z3 set in config on a binary
+    // built without the feature — every obligation then stays `unknown`.
+    match codegraph_extract::ExtractConfig::load(root).proof_settings() {
+        Ok(settings) => {
+            let solver = match settings.solver {
+                codegraph_extract::ProofSolver::Z3 if cfg!(feature = "solver-z3") => "z3",
+                codegraph_extract::ProofSolver::Z3 => {
+                    "z3 (binary built WITHOUT solver-z3 — obligations stay unknown; rebuild with --features solver-z3)"
+                }
+                codegraph_extract::ProofSolver::None => "none",
+            };
+            let replay = match settings.replay_mode {
+                codegraph_extract::ReplayMode::Off => "off",
+                codegraph_extract::ReplayMode::Policy => "policy",
+                codegraph_extract::ReplayMode::Guided => "guided",
+                codegraph_extract::ReplayMode::Auto => "auto",
+            };
+            println!("Proof solver   : {solver} (replay: {replay})");
+        }
+        Err(e) => println!("Proof solver   : <config error: {e}>"),
     }
 
     // External tools codegraph relies on. On Windows, native package managers

@@ -17,7 +17,10 @@ use codegraph_graph::FlowStepKind;
 use serde::{Deserialize, Serialize};
 
 pub use ir::{ExplorationBudget, IncompletenessReason};
-pub use replay::{ConversionError, ConvertedArg, ReplayStatus, SpecCounterexample};
+pub use replay::{
+    branch_decisions, format_proof_report, ConversionError, ConvertedArg, ReplayEvidence,
+    ReplayStatus, SpecCounterexample,
+};
 pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
 pub use vc::{SpecProof, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome, VerificationCondition};
@@ -1499,6 +1502,33 @@ mod tests {
         let positions: Vec<usize> = path.iter().map(|step| step.chain_pos).collect();
         assert!(positions.contains(&2), "then arm visited: {positions:?}");
         assert!(!positions.contains(&4), "else arm skipped: {positions:?}");
+    }
+
+    #[test]
+    fn branch_decisions_then_arm() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(vec![var("c")], 6);
+        assert_eq!(replay::branch_decisions(&ir, &vc, &spec), vec![(1, true)]);
+    }
+
+    #[test]
+    fn branch_decisions_else_arm() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(vec![Expr::Not(Box::new(var("c")))], 6);
+        assert_eq!(replay::branch_decisions(&ir, &vc, &spec), vec![(1, false)]);
+    }
+
+    #[test]
+    fn branch_decisions_undetermined_stops_without_recording() {
+        let flow = if_else_flow();
+        let ir = ir::normalize_flow_result(&flow);
+        let spec = branch_spec(Some(1));
+        let vc = replay_vc(Vec::new(), 6);
+        assert!(replay::branch_decisions(&ir, &vc, &spec).is_empty());
     }
 
     #[test]

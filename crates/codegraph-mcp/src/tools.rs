@@ -161,7 +161,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ),
         tool(
             "codegraph_proof",
-            "Check a graph-property claim against the indexed flow graph, optionally with a functional specification. Returns proved/refuted/unknown with evidence, counterexample and a completeness report; a spec result is reported separately and stays unknown until the solver phase. Claims use {kind, data}: GuardedReachability{entry_id,target_id,guard_ids}, NoUnauthorizedReach{entry_id,sensitive_ids,authorized_guard_ids}, Reachable{entry_id,target_id}, Unreachable{entry_id,target_id}, CallOrder{entry_id,target_id,required_order}, Spec{entry_id}.",
+            "Check a graph-property claim against the indexed flow graph, optionally with a functional specification. Returns proved/refuted/unknown with evidence, counterexample and a completeness report; a spec result is reported separately and stays unknown until the solver phase. Claims use {kind, data}: GuardedReachability{entry_id,target_id,guard_ids}, NoUnauthorizedReach{entry_id,sensitive_ids,authorized_guard_ids}, Reachable{entry_id,target_id}, Unreachable{entry_id,target_id}, CallOrder{entry_id,target_id,required_order}, Spec{entry_id}. Optional replay_mode (off|policy|guided|auto) overrides the configured sandbox replay mode for this call only.",
             json!({ "type": "object", "properties": {
                 "claim": {
                     "type": "object",
@@ -185,6 +185,11 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "max_loop_iter": { "type": "integer" }
                 }},
                 "file": { "type": "string", "description": "File label used in evidence paths" },
+                "replay_mode": {
+                    "type": "string",
+                    "enum": ["off", "policy", "guided", "auto"],
+                    "description": "Sandbox replay mode for refuted spec outcomes (Phase 7b). Overrides [proof] replay_mode from .codegraph/config.toml for this call only. policy requires configured Rhai mocks ([sandbox] mock_dirs); guided synthesizes zero mocks for missing callees; auto = policy first, guided on mixed polarity. Absent = config value (default off = structural_only)."
+                },
                 "environment_models": {
                     "type": "array",
                     "description": "Abstract models for unresolved/external calls. Models are untrusted assumptions: a claim that depends on one returns unknown with the assumption listed.",
@@ -762,11 +767,22 @@ pub async fn dispatch_with_api(
                     }
                 }
             }
-            let input: codegraph_proof::ProofInput = serde_json::from_value(args)
-                .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
             let settings = codegraph_extract::ExtractConfig::load(root)
                 .proof_settings()
                 .map_err(Error::Invalid)?;
+            // Per-call replay_mode overrides the configured [proof] mode for
+            // this call only; absent means the config value applies.
+            let replay_mode = match args.get("replay_mode") {
+                None => settings.replay_mode,
+                Some(value) => {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| Error::Invalid("replay_mode must be a string".into()))?;
+                    codegraph_extract::ReplayMode::parse(raw).map_err(Error::Invalid)?
+                }
+            };
+            let input: codegraph_proof::ProofInput = serde_json::from_value(args)
+                .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
             let selection = match settings.solver {
                 codegraph_extract::ProofSolver::None => codegraph_proof::SolverSelection::None,
                 codegraph_extract::ProofSolver::Z3 => codegraph_proof::SolverSelection::Z3,
@@ -776,9 +792,24 @@ pub async fn dispatch_with_api(
                 rlimit: Some(settings.rlimit),
             };
             let flow = api.flow(input.claim.entry_id()).await?;
-            let output = codegraph_proof::ProofChecker::with_solver(selection, solver_config)
+            let mut output = codegraph_proof::ProofChecker::with_solver(selection, solver_config)
                 .check_with_flow(&input, &flow)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+            // Phase 7b: sandbox-backed replay of refuted spec outcomes.
+            if !replay_mode.is_off() {
+                let file = input.file.clone().unwrap_or_default();
+                let entry_id = input.claim.entry_id();
+                let index = api.index().await;
+                crate::proof_replay::apply_sandbox_replay(
+                    &mut output,
+                    &index,
+                    root,
+                    entry_id,
+                    replay_mode,
+                    &file,
+                )
+                .await;
+            }
             emit_value(
                 root.as_str(),
                 serde_json::to_value(&output).unwrap_or(Value::Null),

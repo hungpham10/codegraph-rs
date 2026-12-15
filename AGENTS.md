@@ -23,6 +23,9 @@ Trước khi grep/read để hiểu code, gọi MCP:
 - Grep/read vẫn đúng cho: text literal, `docs/`, `config.toml`, file ngoài index.
 - Search lớn: `timeout_ms` + retry đúng args kèm `resume`.
 - Đừng tin số liệu trong docs (tool count, version, language count) — đọc source.
+- Skill cho agent nằm trong [`skills/`](skills/README.md): workflow, proof + sandbox, code review,
+  security review, reverse binary, Figma → frontend. Chúng ghép với bộ principle của pstack
+  (`principle-query-the-graph-first`, `blast-radius`, `principle-prove-it-works`, …).
 
 ## Build & verify
 

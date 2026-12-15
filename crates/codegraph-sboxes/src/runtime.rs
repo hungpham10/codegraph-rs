@@ -9,7 +9,7 @@
 
 use crate::rhai::{MockError, RhaiMockLib};
 use crate::trace::{CondEvent, CondKind, MockEvent, Trace, TraceEvent};
-use codegraph_core::{Error, Result};
+use codegraph_core::{Error, Result, SymbolId};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId};
@@ -29,12 +29,30 @@ pub enum BranchPolicy {
 /// Scratch arena size (i64 slots). Bounded — nested calls reuse slots.
 pub const ARENA_SLOTS: usize = 4096;
 
+/// One condition site in the compiled group, aligned 1:1 with `cond_table`
+/// (index = `cond_idx` embedded in the generated code). Records which function
+/// and chain position emitted the condition so a run's decisions can be mapped
+/// back to structural chain positions (Phase 7b replay) and so guided steering
+/// can override a specific site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CondSite {
+    pub kind: CondKind,
+    pub func: SymbolId,
+    pub chain_pos: usize,
+}
+
 /// Everything the two trampolines need for one run. Mutable through the raw
 /// `ctx` pointer; never shared between threads for a single run.
 pub struct RunContext {
     pub mocks: RhaiMockLib,
     pub name_table: Vec<String>,
     pub cond_table: Vec<CondKind>,
+    /// Aligned with `cond_table`; resolves a `cond_idx` to its owning function
+    /// and chain position for guided overrides.
+    pub cond_sites: Vec<CondSite>,
+    /// Guided steering (Phase 7b): per-site `If` decisions keyed by
+    /// `(func, chain_pos)`. An entry here wins over `policy` for that site only.
+    pub decisions: HashMap<(SymbolId, usize), bool>,
     pub policy: BranchPolicy,
     pub loop_cap: usize,
     pub trace: RefCell<Trace>,
@@ -47,10 +65,19 @@ pub struct RunContext {
 impl RunContext {
     fn decide(&mut self, kind: CondKind, idx: u64) -> bool {
         match kind {
-            CondKind::If => match self.policy {
-                BranchPolicy::IfTrue => true,
-                BranchPolicy::IfFalse => false,
-            },
+            CondKind::If => {
+                // Guided override (Phase 7b) wins over the uniform policy for
+                // this exact site; loops and switches are never overridden.
+                if let Some(site) = self.cond_sites.get(idx as usize) {
+                    if let Some(&taken) = self.decisions.get(&(site.func, site.chain_pos)) {
+                        return taken;
+                    }
+                }
+                match self.policy {
+                    BranchPolicy::IfTrue => true,
+                    BranchPolicy::IfFalse => false,
+                }
+            }
             CondKind::Loop => {
                 let n = self.loop_hits.entry(idx).or_insert(0);
                 *n += 1;
@@ -79,6 +106,11 @@ pub struct SandboxModule {
     pub name_table: Vec<String>,
     /// `cond_idx` (embedded in code) → condition kind.
     pub cond_table: Vec<CondKind>,
+    /// `cond_idx` → owning function + chain position (aligned with `cond_table`).
+    pub cond_sites: Vec<CondSite>,
+    /// Guided per-site `If` overrides for the next run; cleared by the caller
+    /// between modes. Empty = pure policy steering.
+    pub decisions: HashMap<(SymbolId, usize), bool>,
     pub mocks: RhaiMockLib,
     pub policy: BranchPolicy,
     pub loop_cap: usize,
@@ -105,6 +137,8 @@ impl SandboxModule {
             mocks: std::mem::take(&mut self.mocks),
             name_table: self.name_table.clone(),
             cond_table: self.cond_table.clone(),
+            cond_sites: self.cond_sites.clone(),
+            decisions: self.decisions.clone(),
             policy: self.policy,
             loop_cap: self.loop_cap,
             trace: RefCell::new(Trace::default()),
