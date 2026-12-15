@@ -1,4 +1,4 @@
-use crate::config::{self, ExtractConfig, HeaderLanguage};
+use crate::config::{self, ExtractConfig, HeaderLanguage, SourceSettings};
 use crate::LangParser;
 use camino::{Utf8Path, Utf8PathBuf};
 use codegraph_source::{DiskSource, SourceConfig, SourceEntry, SourceKind};
@@ -58,6 +58,44 @@ pub fn walk_options<'a>(
     }
 }
 
+/// Dựng `(root quét, SourceConfig)` từ `[source.<name>]`.
+///
+/// Default của `SourceConfig::for_kind` được giữ nguyên cho mọi field không
+/// khai báo trong config, nên project không có `[source.*]` chạy y hệt trước.
+/// `root` được join vào project root; root không tồn tại → cảnh báo + fallback
+/// về project root (không âm thầm index sai chỗ).
+pub fn source_config(root: &Utf8Path, settings: &SourceSettings) -> (Utf8PathBuf, SourceConfig) {
+    let scan_root = match settings.root.as_deref() {
+        Some(rel) => {
+            let candidate = root.join(rel);
+            if candidate.is_dir() {
+                candidate
+            } else {
+                tracing::warn!(
+                    "[source] root `{rel}` không phải thư mục trong {} — dùng project root",
+                    root
+                );
+                root.to_path_buf()
+            }
+        }
+        None => root.to_path_buf(),
+    };
+
+    let mut config = SourceConfig::for_kind(SourceKind::Code, scan_root.clone());
+    config.include = settings.include.clone();
+    config.exclude = settings.exclude.clone();
+    if let Some(v) = settings.respect_ignore {
+        config.respect_ignore = v;
+    }
+    if let Some(v) = settings.skip_hidden {
+        config.skip_hidden = v;
+    }
+    if let Some(v) = &settings.ignore_filename {
+        config.ignore_filename = v.clone();
+    }
+    (scan_root, config)
+}
+
 /// Traversal dùng chung policy ignore của `codegraph-source` — trước đây
 /// `WalkBuilder` bị copy y hệt ở đây và `config::detect_project_header_hint`.
 pub fn walk(
@@ -66,7 +104,8 @@ pub fn walk(
     config: &ExtractConfig,
 ) -> Vec<FileMatch> {
     let ext_map = build_ext_map(parsers);
-    let source = DiskSource::new(SourceConfig::for_kind(SourceKind::Code, root.to_path_buf()));
+    let (scan_root, source_config) = source_config(root, &config.source);
+    let source = DiskSource::new(source_config);
     // `list_blocking` đã lọc file + stat; ta chỉ cần extension để chọn parser.
     let Ok(entries) = source.list_blocking() else {
         return Vec::new();
@@ -78,7 +117,7 @@ pub fn walk(
         let Some(ext) = entry.path.extension() else {
             continue;
         };
-        let path = root.join(&entry.path);
+        let path = scan_root.join(&entry.path);
         let parser = if ext == "h" {
             resolve_header_parser(&entry, &opts)
         } else {
@@ -289,5 +328,76 @@ mod tests {
             header_looks_like_cpp(&entry, &src),
             "đọc 8KB đầu vẫn phải thấy marker ở đầu file"
         );
+    }
+
+    /// `[source.repo]` phải thực sự lọc walk: `include` là extension whitelist,
+    /// `exclude` là glob — trước đây cả hai bị serde bỏ qua im lặng.
+    #[test]
+    fn source_settings_filter_by_include_and_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        write_file(&root, "main.go", "package main\nfunc main() {}\n");
+        write_file(&root, "general_test.go", "package main\n");
+        write_file(&root, "sub/helper_test.go", "package sub\n");
+        write_file(&root, "main.rs", "fn main() {}\n");
+        write_file(&root, "vendor/v.go", "package v\n");
+        write_file(&root, "lua/thing.lua", "return 1\n");
+
+        let parsers = registry();
+        let config = ExtractConfig {
+            source: SourceSettings {
+                include: vec!["go".to_string()],
+                exclude: vec!["**/*_test.go".to_string(), "vendor/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut names: Vec<String> = walk(&root, &parsers, &config)
+            .iter()
+            .filter_map(|m| m.path.file_name().map(str::to_string))
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["main.go"], "chỉ còn main.go");
+    }
+
+    /// `root` trong `[source.<name>]` đổi gốc quét; path trả về vẫn tuyệt đối
+    /// dưới project root để index/tool relativize bình thường.
+    #[test]
+    fn source_settings_root_scans_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        write_file(&root, "top.go", "package top\n");
+        write_file(&root, "svc/app.go", "package svc\n");
+
+        let parsers = registry();
+        let config = ExtractConfig {
+            source: SourceSettings {
+                root: Some("svc".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let matches = walk(&root, &parsers, &config);
+        assert_eq!(matches.len(), 1, "top.go ngoài root phải bị bỏ");
+        assert_eq!(matches[0].path, root.join("svc/app.go"));
+    }
+
+    /// Root không tồn tại → cảnh báo + fallback project root, không index rỗng.
+    #[test]
+    fn source_settings_missing_root_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        write_file(&root, "app.go", "package app\n");
+
+        let config = ExtractConfig {
+            source: SourceSettings {
+                root: Some("does-not-exist".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let matches = walk(&root, &registry(), &config);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, root.join("app.go"));
     }
 }

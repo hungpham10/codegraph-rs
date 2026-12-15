@@ -36,17 +36,19 @@ astro = true
 # C/C++ header handling
 # headers = "auto"   # "auto" (default), "c", or "cpp"
 
-# Walker filters (gitignore syntax)
-[walker]
-include = ["**/*"]
+# File-source filters (one table per source; the code indexer uses kind = "code")
+[source.repo]
+kind = "code"
+root = "."
+include = ["rs", "go"]          # kind=code: extension whitelist (no dots)
 exclude = [
-  ".git/**",
-  ".codegraph/**",
-  "target/**",
-  "node_modules/**",
-  "*.min.js",
-  "*.lock"
+  "**/*_test.go",
+  "vendor/**",
+  "*.min.js"
 ]
+respect_ignore = true           # honor .gitignore / .git/info/exclude
+skip_hidden = true              # skip dotfiles/dotdirs
+ignore_filename = ".codegraphignore"
 
 # Storage backend
 [storage]
@@ -135,16 +137,31 @@ Enable/disable individual language extractors. All 14 are enabled by default.
 - `"c"`: Force all `.h` as C
 - `"cpp"`: Force all `.h` as C++
 
-### `[walker]`
+### `[source.<name>]`
 
-Controls which files are indexed. Uses `ignore::WalkBuilder` (same syntax as `.gitignore`).
+Controls which files the indexer walks. One table per source; the code indexer
+uses the section whose `kind` is `"code"` (`kind` defaults to `code`). If several
+sections declare `kind = "code"`, the first one by table name wins and a warning
+is logged.
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `include` | `Vec<String>` | Patterns to include (default `["**/*"]`) |
-| `exclude` | `Vec<String>` | Patterns to exclude (default excludes `.git`, `.codegraph`, `target`, `node_modules`, `*.min.js`, `*.lock`) |
+| `kind` | String | `"code"` (default), `"document"`, or `"binary"`. Only `code` affects the code index today |
+| `root` | String | Directory to scan, relative to the project root (default `"."`). `.codegraphignore` is looked up from this root |
+| `include` | `Vec<String>` | `kind = "code"`: extension whitelist without dots (default `[]` = every known extension) |
+| `exclude` | `Vec<String>` | `glob` patterns matched against the path relative to `root` (empty = no excludes) |
+| `respect_ignore` | bool | Honor `.gitignore` / `.git/info/exclude` (default `true`) |
+| `skip_hidden` | bool | Skip dotfiles and dot-directories (default `true`) |
+| `ignore_filename` | String | Custom ignore filename, gitignore syntax (default `.codegraphignore`) |
 
-**Note**: Walker filters apply *before* language detection. Excluded files are never parsed.
+`include` and `exclude` apply *before* language detection: excluded files are
+never parsed. `.codegraphignore` is still honored independently and is the right
+place for per-developer exclusions. Invalid `exclude` globs are ignored; an
+unknown `kind` or a missing `root` logs a warning and falls back to the defaults
+(project root, no filters).
+
+> The old `[walker]` table documented in earlier versions was never read by the
+> indexer. Use `[source.<name>]`.
 
 ### `[storage]`
 
