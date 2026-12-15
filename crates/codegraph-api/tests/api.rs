@@ -923,3 +923,75 @@ async fn search_symbol_reranked_tắt_jev_thì_fail_open() {
     assert_eq!(out.symbols.len(), 2);
     assert!(out.symbols.iter().all(|(_, p)| p.is_none()));
 }
+
+/// P1: scaffold_mocks writes stub `.rhai` files for callees without mocks,
+/// never overwrites existing files, and a second run finds nothing missing.
+#[tokio::test]
+async fn scaffold_mocks_writes_stubs_and_never_overwrites() {
+    let a = SYMBOL_BASE;
+    let mut idx = GraphIndex::in_memory();
+    let rec = |pos: usize, name: &str| CallRecord {
+        caller_id: a,
+        call_name: name.to_string(),
+        position: pos,
+        ..Default::default()
+    };
+    idx.ingest(
+        &[ParseResult {
+            path: "src/a.ts".into(),
+            language: "typescript".into(),
+            bytes: 0,
+            lines: 1,
+            symbols: vec![sym(a, "entry_fn")],
+            chains: HashMap::from([(a, vec![a, 0, 0, codegraph_core::MARKER_RETURN])]),
+            calls: vec![rec(1, "ext_one"), rec(2, "ext_two")],
+            fn_ptr_assigns: Vec::new(),
+            file_deps: None,
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("cg-scaffold-test-{}-{}", std::process::id(), a));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+    let report = codegraph_api::tools::scaffold_mocks(&root, &idx, "entry_fn")
+        .await
+        .unwrap();
+    assert_eq!(report.entry, "entry_fn");
+    assert_eq!(
+        report.created,
+        vec!["ext_one".to_string(), "ext_two".to_string()]
+    );
+    let ext_one = dir.join("sandbox/mocks/ext_one.rhai");
+    let ext_one_content = std::fs::read_to_string(&ext_one).unwrap();
+    assert!(
+        ext_one_content.contains("fn ext_one(args) { 0 }"),
+        "{ext_one_content}"
+    );
+    assert!(dir.join("sandbox/mocks/ext_two.rhai").exists());
+
+    // Second run: both stubs now satisfy the link check.
+    let report2 = codegraph_api::tools::scaffold_mocks(&root, &idx, "entry_fn")
+        .await
+        .unwrap();
+    assert!(report2.created.is_empty(), "{report2:?}");
+
+    // Replace one stub with real behavior and delete the other: the next
+    // scaffold recreates only the missing one and keeps the edited file.
+    std::fs::write(&ext_one, "fn ext_one(args) { 99 }\n").unwrap();
+    std::fs::remove_file(dir.join("sandbox/mocks/ext_two.rhai")).unwrap();
+    let report3 = codegraph_api::tools::scaffold_mocks(&root, &idx, "entry_fn")
+        .await
+        .unwrap();
+    assert_eq!(report3.created, vec!["ext_two".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(&ext_one).unwrap(),
+        "fn ext_one(args) { 99 }\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -833,3 +833,43 @@ async fn proof_replay_mode_absent_stays_structural_only() {
     assert_eq!(refuted["replay"]["status"], "structural_only");
     assert!(refuted["replay"].get("evidence").is_none());
 }
+
+#[tokio::test]
+async fn replay_no_eligible_outcomes_warns() {
+    let (chain, calls, path) = straight_chain();
+    let idx = replay_index(chain, calls).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(dir.path()).unwrap().to_path_buf();
+
+    // No refuted outcome carries replayable evidence (e.g. solver="none"
+    // leaves every obligation `unknown`): mode on, but nothing to attempt.
+    let mut out = refuted_output(path, vec![], &[], vec![ConvertedArg::Int(5)]);
+    out.spec.as_mut().unwrap().outcomes[0].status = ProofStatus::Unknown;
+    out.spec.as_mut().unwrap().outcomes[0].replay = None;
+    apply_replay(&mut out, &idx, &root, ReplayMode::Policy).await;
+
+    let assumptions = &out.spec.as_ref().unwrap().assumptions;
+    assert_eq!(assumptions.len(), 1, "{assumptions:?}");
+    assert!(
+        assumptions[0]
+            .description
+            .contains("0 eligible refuted outcomes"),
+        "{}",
+        assumptions[0].description
+    );
+    assert!(!assumptions[0].affects_proof);
+}
+
+#[tokio::test]
+async fn replay_eligible_outcomes_no_warning() {
+    let (chain, calls, path) = straight_chain();
+    let idx = replay_index(chain, calls).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(dir.path()).unwrap().to_path_buf();
+
+    let mut out = refuted_output(path, vec![], &[], vec![ConvertedArg::Int(5)]);
+    apply_replay(&mut out, &idx, &root, ReplayMode::Guided).await;
+
+    assert_eq!(replay_of(&out).status, ReplayStatus::Validated);
+    assert!(out.spec.as_ref().unwrap().assumptions.is_empty());
+}

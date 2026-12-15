@@ -17,8 +17,8 @@ use codegraph_extract::ReplayMode;
 use codegraph_graph::GraphIndex;
 use codegraph_proof::solver::ModelValue;
 use codegraph_proof::{
-    format_proof_report, ConvertedArg, ProofOutput, ProofStatus, ProofStepKind, ReplayEvidence,
-    ReplayStatus,
+    format_proof_report, Assumption, AssumptionSource, ConvertedArg, ProofOutput, ProofStatus,
+    ProofStepKind, ReplayEvidence, ReplayStatus,
 };
 use codegraph_sboxes::{
     compile_with_mocks, BranchPolicy, CondKind, SandboxModule, SboxConfig, Trace,
@@ -36,6 +36,15 @@ const NON_REPLAYABLE_MARKERS: [&str; 7] = [
 ];
 
 type BranchPolarities = Vec<(usize, bool)>;
+
+fn replay_mode_label(mode: ReplayMode) -> &'static str {
+    match mode {
+        ReplayMode::Off => "off",
+        ReplayMode::Policy => "policy",
+        ReplayMode::Guided => "guided",
+        ReplayMode::Auto => "auto",
+    }
+}
 
 /// Apply sandbox replay to every eligible refuted outcome in `output`, then
 /// regenerate the human-readable report so JSON and text agree.
@@ -60,6 +69,7 @@ pub async fn apply_sandbox_replay(
     let Some(spec) = output.spec.as_mut() else {
         return;
     };
+    let mut attempted = 0usize;
     for outcome in spec.outcomes.iter_mut() {
         if outcome.status != ProofStatus::Refuted {
             continue;
@@ -126,6 +136,7 @@ pub async fn apply_sandbox_replay(
             }
         };
 
+        attempted += 1;
         let attempt = match mode {
             ReplayMode::Policy => {
                 policy_attempt(
@@ -194,6 +205,21 @@ pub async fn apply_sandbox_replay(
         replay.status = attempt.status;
         replay.evidence = attempt.evidence;
         replay.return_compared = attempt.return_compared;
+    }
+
+    // P1 observability: replay_mode on but nothing eligible must not fail
+    // silently — the usual causes are solver="none" (no refuted outcomes) or
+    // a graph-only claim. Surface it as a non-affecting assumption so both
+    // JSON consumers and the regenerated report show it.
+    if attempted == 0 {
+        spec.assumptions.push(Assumption {
+            source: AssumptionSource::MissingSemantics,
+            description: format!(
+                "replay_mode={}: 0 eligible refuted outcomes; sandbox replay not attempted",
+                replay_mode_label(mode)
+            ),
+            affects_proof: false,
+        });
     }
 
     if output.report.is_some() {

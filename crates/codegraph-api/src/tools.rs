@@ -261,6 +261,120 @@ pub async fn dispatch_sandbox(
     )
 }
 
+/// Outcome of [`scaffold_mocks`]: which stub mock files were written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScaffoldReport {
+    pub entry: String,
+    pub entry_id: u64,
+    /// Callee names for which a stub `<name>.rhai` was created.
+    pub created: Vec<String>,
+    /// Callee names whose mock file already existed (never overwritten).
+    pub already_present: Vec<String>,
+    /// Callee names skipped because they are not valid Rhai identifiers.
+    pub skipped: Vec<String>,
+}
+
+/// Write stub Rhai mocks (`fn <name>(args) { 0 }` with a TODO note) for every
+/// callee of `entry_query` (symbol id or name substring) that has no mock
+/// configured, into the first `[sandbox] mock_dirs` entry under `root`
+/// (default `sandbox/mocks/`). Existing files are never overwritten. This is
+/// the write-side companion to the sandbox/proof "missing mocks" errors: a
+/// stub makes runs link, but its `0` behavior must be replaced with faithful
+/// semantics before any verdict is trusted.
+pub async fn scaffold_mocks(
+    root: &Utf8Path,
+    idx: &GraphIndex,
+    entry_query: &str,
+) -> Result<ScaffoldReport> {
+    let entry_id = if let Ok(id) = entry_query.trim().parse::<u64>() {
+        id
+    } else {
+        let hits = idx
+            .search_symbol_paged_resumable(
+                entry_query,
+                None,
+                SymbolMatch::Contains,
+                codegraph_graph::Pagination {
+                    limit: 20,
+                    offset: 0,
+                },
+                None,
+                None,
+            )
+            .await?
+            .page;
+        hits.into_iter()
+            .find(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|s| s.id)
+            .ok_or_else(|| Error::Invalid(format!("no function matching `{entry_query}`")))?
+    };
+
+    // Same group shape as `dispatch_sandbox`.
+    let flow = idx.flow(entry_id).await?;
+    let mut ids = vec![entry_id];
+    let mut seen = std::collections::HashSet::from([entry_id]);
+    for &e in &flow.chain {
+        if is_marker(e) {
+            continue;
+        }
+        if e != entry_id && idx.symbol_by_id(e).is_some() && seen.insert(e) {
+            ids.push(e);
+        }
+    }
+    ids.sort_unstable();
+
+    let config = SboxConfig::load(root).unwrap_or_default();
+    let mut report = ScaffoldReport {
+        entry: flow.symbol.name.clone(),
+        entry_id,
+        created: Vec::new(),
+        already_present: Vec::new(),
+        skipped: Vec::new(),
+    };
+    match compile_with_mocks(idx, &ids, &config, &[]).await {
+        Ok(_) => Ok(report),
+        Err(Error::MissingMocks(names)) => {
+            let dir_rel = config
+                .mock_dirs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "sandbox/mocks".to_string());
+            let dir = root.join(&dir_rel);
+            std::fs::create_dir_all(dir.as_std_path())
+                .map_err(|e| Error::Other(format!("create {}: {e}", dir.as_str())))?;
+            for name in names {
+                if !is_valid_mock_name(&name) {
+                    report.skipped.push(name);
+                    continue;
+                }
+                let path = dir.join(format!("{name}.rhai"));
+                if path.exists() {
+                    report.already_present.push(name);
+                    continue;
+                }
+                let content = format!(
+                    "// TODO: stub mock for `{name}` — replace the `0` with faithful behavior\n// before trusting sandbox or policy-replay verdicts that dispatch here.\nfn {name}(args) {{ 0 }}\n"
+                );
+                std::fs::write(path.as_std_path(), content)
+                    .map_err(|e| Error::Other(format!("write {}: {e}", path.as_str())))?;
+                report.created.push(name);
+            }
+            Ok(report)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Conservative Rhai identifier check for stub file/function generation.
+fn is_valid_mock_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Phân tích unified diff (MR / patch / `git diff`) thành bản DRAFT tác động
 /// lên graph. Read-only.
 pub async fn dispatch_diff(
