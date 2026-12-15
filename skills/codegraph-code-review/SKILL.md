@@ -16,7 +16,7 @@ Use CodeGraph to turn a raw diff into a structural review: which symbols changed
 4. codegraph_flow {node: <changed function>}                  # branches/guards around the change
 5. codegraph_mermaid {node, kind: "impact"|"callers"}         # render a diagram for the review comment
 6. **Verify with proof tool** — If the change is supposed to satisfy a graph property
-   (e.g., "every path to `auth_check` passes through `validate_token"`),
+   (e.g., "every path to `auth_check` passes through `validate_token`"),
    formulate the claim and run:
 
    ```json
@@ -24,7 +24,8 @@ Use CodeGraph to turn a raw diff into a structural review: which symbols changed
      "claim": {
        "kind": "GuardedReachability",
        "data": { "entry_id": 100, "target_id": 200, "guard_ids": [150] }
-     }
+     },
+     "budget": { "max_loop_iter": 1 }
    }
    ```
 
@@ -38,7 +39,18 @@ Use CodeGraph to turn a raw diff into a structural review: which symbols changed
 
    **Do not** treat `unknown` as `proved`. If the author intended a guarantee,
    the gap must be resolved before merge.
-7. Report findings, citing file:line from the diff report
+
+7. **Compare modeled behavior** when the diff changes a call sequence, a branch,
+   or an error path:
+
+   ```json
+   codegraph_graphcode_diff_simulate { "diff": "<diff>", "entry": "<changed function>" }
+   ```
+
+   `delta.sequence_added/removed` is the evidence. A pure arithmetic change does
+   not appear; do not claim a behavior delta from it.
+
+8. Report findings, citing file:line from the diff report
 ```
 
 ### What `codegraph_graphcode_diff` reports
@@ -48,6 +60,18 @@ Use CodeGraph to turn a raw diff into a structural review: which symbols changed
 - **Which flows call the touched functions** — the caller-side blast radius.
 
 Pass the full multi-file diff; added/removed/renamed files and `\ No newline at end of file` are handled.
+
+### Claim catalogue for review
+
+| The author claims | Claim kind |
+|---|---|
+| Every path to the sensitive call goes through the guard | `GuardedReachability` |
+| No path reaches the sensitive call without an authorized guard | `NoUnauthorizedReach` |
+| The new path is/ is not reachable | `Reachable` / `Unreachable` |
+| Every path to the target calls `a` then `b` | `CallOrder` |
+| A functional spec holds | `Spec` — separately reported, `unknown` until the solver phase |
+
+Claim data takes **symbol ids**, not names. Resolve them with `codegraph_search_symbol` first. `environment_models` are untrusted assumptions; a claim that depends on one comes back `unknown` with the assumption listed. `Spec` is never a pass in the current build.
 
 ## Guidelines
 
@@ -60,7 +84,9 @@ Pass the full multi-file diff; added/removed/renamed files and `\ No newline at 
   2. Hidden dependents (`codegraph_impact`) the author may not have considered.
   3. Control-flow placement: does the change run on every loop iteration / only in the error branch?
   4. **Proof check**: does the change satisfy the intended graph property? (`codegraph_proof`)
-  5. Contract-sensitive edits: marker ids and serialized types must not be renumbered (check the repo's conventions doc if present).
+  5. **Behavior check**: did the modeled call/branch sequence change? (`codegraph_graphcode_diff_simulate`)
+  6. Contract-sensitive edits: marker ids and serialized types must not be renumbered (check the repo's conventions doc if present).
+- State the verification level: `proved`/`refuted`/`unknown`, plus the budget and index snapshot. A graph pass says nothing about arithmetic, rendering, or runtime values.
 - Cite findings as `file:line` from the diff and the touched-symbol list, not from memory.
 
 ### Example calls
@@ -79,5 +105,18 @@ Review implications:
 - If a diff adds a call to an external system (DB, HTTP, exec), check the diff report's flow window for the **expected effect** on that call site. A missing or wrong effect usually means the classifier needs a new `[[effect_rules]]` entry (matcher `exact`/`prefix` preferred over `contains`) — not a code change.
 - If a diff edits control flow, check marker placement: markers must not be inserted between `CALL_ENTER` and `CALL_EXIT`, and existing marker ids must never be renumbered (serialized contract — `crates/codegraph-core/src/semgraph.rs`).
 - Flag rule edits in the diff that change effect semantics of existing call patterns; those silently alter `codegraph_search_flow` results downstream.
+
+## Compose with pstack principles
+
+Read the leaf skill for each principle you apply.
+
+| pstack skill | Composition |
+|---|---|
+| `blast-radius` | This workflow produces the caller closure plus the one proven safety fact. Report which evidence step you reached: cited line, proof, or real run. |
+| `principle-prove-it-works` | Proof/sandbox are structural evidence. A claim about values or user-visible behavior still needs the real app or test run. |
+| `principle-query-the-graph-first` | Answer "who calls this?" and "what breaks?" from `codegraph_impact` / `codegraph_explore_flow`, not a grep sweep. |
+| `principle-fix-root-causes` | A `refuted` claim is a root-cause pointer. Follow `counterexample.path` to the first missing guard or wrong order. |
+| `make-pr-easy-to-review` | Put the blast-radius summary, proof verdict, and trace delta in the PR body or review comment. |
+| `no-comments` | Review the code, not the author. Drop style nits the repo's tooling already enforces. |
 
 Note: `codegraph_graphcode_diff` returns a **draft** — it does not apply anything. Combine with reading the actual files before approving a change.

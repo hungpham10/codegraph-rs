@@ -41,6 +41,14 @@ codegraph_status {}                                 # overview: what got indexed
 3. From an entrypoint symbol, switch to the source-side tools (`codegraph_flow`, `codegraph_callers`) when the binary was built from indexed sources — the shared symbol space lets you trace chains across both datasets.
 4. `codegraph_graphbin_list {"addr": ...}` to resolve any address you encounter.
 
+## Compose with pstack principles
+
+| pstack skill | Composition |
+|---|---|
+| `principle-query-the-graph-first` | Anchor at binary symbols before grepping strings. `codegraph_graphbin_list {flag: "entrypoint"}` is the first call. |
+| `why` / `how` | Use `codegraph_graphbin_addr` to name an address before writing the explanation; mark binary semantics the graph does not model as inferences. |
+| `principle-prove-it-works` | A binary symbol lookup names code. It does not prove runtime behavior; run the binary or a disassembler on the exact address for that. |
+
 ## Notes
 
 - Requires `radare2` on PATH for extraction.

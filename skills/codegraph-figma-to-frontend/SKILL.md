@@ -62,6 +62,15 @@ For each component to implement:
 - Reference exported assets by their project-relative paths.
 - After editing source, `codegraph_index {}` before any further graph queries about the edited code (index is a snapshot).
 
+## Compose with pstack principles
+
+| pstack skill | Composition |
+|---|---|
+| `principle-query-the-graph-first` | Query `design.json` through the document graph and the existing components through the code index before opening files. |
+| `blast-radius` | Before changing an existing component, call `codegraph_impact` and `codegraph_flow`; record which callers and branches the edit reaches. |
+| `principle-prove-it-works` | The document graph proves what the design says, not what the page renders. Verify the implemented UI in the real app or browser. |
+| `principle-experience-first` | Use the design tokens and extracted values as the source of truth; do not substitute approximate values from a screenshot. |
+
 ## Gotchas
 
 - The document graph and code graph are separate datasets — the `codegraph_graphdoc_*` tool family never sees source code, `codegraph_search_symbol` never sees the design.

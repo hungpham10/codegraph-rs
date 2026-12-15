@@ -36,7 +36,7 @@ serde_json = { workspace = true }
 # `cargo build --features fastembed` (hoặc set `[embedding] backend = "fastembed"`
 # trong config khi chạy với bản đã compile sẵn fastembed). Tắt để build
 # nhẹ: `cargo build --no-default-features`.
-default = ["rdbms"]
+default = ["rdbms", "solver-z3"]
 rdbms = ["codegraph-graph/postgres", "codegraph-graph/mysql", "codegraph-mcp/rdbms"]
 # Embedding backend fastembed (semantic search) — OPT-IN, không bật mặc định.
 fastembed = ["codegraph-graph/fastembed"]

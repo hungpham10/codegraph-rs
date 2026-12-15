@@ -1,6 +1,6 @@
 ---
 name: codegraph-development-workflow
-description: CodeGraph-first development workflow — use before grep/read when locating symbols, tracing call chains, or estimating change impact in a workspace indexed by CodeGraph MCP.
+description: CodeGraph-first development workflow — use before grep/read when locating symbols, tracing call chains, estimating change impact, or proving a structural claim in a workspace indexed by CodeGraph MCP.
 ---
 
 # CodeGraph-First Development Workflow
@@ -14,27 +14,48 @@ CodeGraph answers **structural** questions (where is this symbol, who calls it, 
 2. codegraph_context   {query: "..."}                    # symbol + callers + callees in one call
 3. codegraph_search_symbol / codegraph_symbol           # locate + signature
 4. codegraph_callers / codegraph_callees / codegraph_impact   # upstream / downstream / blast radius
+5. codegraph_explore_flow {target_id, max_paths: 20}     # every caller→target path, with completeness
 
-5. **Formulate** the claim the change should satisfy:
-   - "Every path to X passes through Y"
-   - "No path reaches Z without A"
+6. **Formulate** the claim the change should satisfy:
+   - "Every path to X passes through Y"          → GuardedReachability
+   - "No path reaches Z without A"               → NoUnauthorizedReach
+   - "X is/is not reachable from here"           → Reachable / Unreachable
+   - "Every path to X calls A then B"            → CallOrder
 
-6. **Prove** it:
-   `codegraph_proof { "claim": { ... } }`
-   - `proved` → you're good to edit
-   - `refuted` → your mental model is wrong; re-inspect
-   - `unknown` → you're missing a contract or hit a budget; fix or accept
+7. **Capture the baseline trace** (when call order or branch choice matters):
+   `codegraph_graphcode_sandbox { node, args, mocks, branch_policy }`
+   Record `mocks`, `conds`, and `sequence` before you edit.
 
-7. ... edit code ...
+8. **Prove** the claim:
+   `codegraph_proof { "claim": { ... }, "budget": { ... } }`
+   - `proved` → the structural fact holds for every explored path; edit
+   - `refuted` → your mental model is wrong; `counterexample.path` is the bypass
+   - `unknown` → a missing contract or budget gap; never read it as a pass
 
-8. codegraph_index {}                                    # re-index only when you need fresh data
+9. ... edit code ...
 
-9. **Re-prove** to confirm the property still holds.
+10. codegraph_index {}                                   # re-index only when you need fresh data
 
-10. codegraph_flow / codegraph_search_flow               # verify control flow after the edit
+11. **Re-prove** the same claim, then compare behavior:
+    `codegraph_graphcode_diff_simulate { diff, entry }`  # or origin_simulate for uncommitted work
+    A changed call/branch shows up in `delta.sequence_added/removed`; arithmetic does not.
+
+12. codegraph_flow / codegraph_search_flow              # verify control flow after the edit
 ```
 
-> **Note**: The proof tool never mutates the index. It only reads. Re-index after your edits if you need fresh results.
+> **Note**: `codegraph_proof` and both simulate tools never mutate the index. Re-index after your edits if you need fresh results. A pass covers the index snapshot, the claim's budget, and the modeled structure — not values or arithmetic.
+
+### Which tool answers which verification question
+
+| Question | Tool |
+|---|---|
+| Is there a path at all, and where does it go? | `codegraph_explore_flow` |
+| Does every path pass through the guard? | `codegraph_proof` (`GuardedReachability`, `NoUnauthorizedReach`) |
+| Does every path call things in the required order? | `codegraph_proof` (`CallOrder`) |
+| Which calls and branches run for this input shape? | `codegraph_graphcode_sandbox` |
+| Did a diff change the modeled trace? | `codegraph_graphcode_diff_simulate` |
+| Did my uncommitted edits change it? | `codegraph_graphcode_origin_simulate` |
+| Are the real values correct? | Run the real code and its tests — not these tools |
 
 ### Tool cheatsheet
 
@@ -90,6 +111,21 @@ Flow output annotates each call site with an **effect** (semantic class such as 
 3. **Large indexes:** search tools take `timeout_ms` (default 20000). On timeout the error returns a `resume` id — retry the SAME call with the SAME arguments plus `resume`, instead of re-scanning from scratch.
 4. **Unbound session:** if tools report the session has no root, call `codegraph_init` with an absolute path. Never substitute a filesystem scan.
 5. Symbol ids are per-index. After re-indexing, do not reuse ids from a previous snapshot — re-resolve by name via `codegraph_search_symbol` or `codegraph_symbol`.
+
+## Compose with pstack principles
+
+When the harness loads the pstack skills, run this workflow inside them. Read the leaf skill for each principle you apply.
+
+| pstack skill | Composition |
+|---|---|
+| `principle-query-the-graph-first` | This workflow is the concrete tool order. Start with `codegraph_context`; use `codegraph_explore_flow` for paths, not grep. |
+| `blast-radius` | `codegraph_impact` gives the caller closure; `codegraph_proof` proves the one safety fact; `diff_simulate` shows the trace delta. State which evidence step you reached. |
+| `principle-prove-it-works` | Proof and sandbox are **structural proxies**. Values and user-visible behavior still need a real run. |
+| `principle-sequence-verifiable-units` | End each unit with a re-index, a re-prove, and a sandbox/diff trace check before starting the next. |
+| `create-formal-verification-skill` / `maintain-formal-verification-skill` | Promote a repeated graph claim into a project-local verify skill. Keep its sync commit in step with `codegraph_index`. |
+| `principle-make-operations-idempotent` | Re-running `codegraph_index`, `codegraph_proof`, and the simulate tools must be safe and converge to the same answer for the same snapshot. |
+
+For claim syntax, verdict semantics, mock contract, and scope limits, see the `codegraph-proof-and-sandbox` skill.
 
 ## Hygiene
 
