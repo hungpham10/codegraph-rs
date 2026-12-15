@@ -6,6 +6,7 @@ Agent-facing skills that teach a coding agent when and how to use CodeGraph's MC
 |---|---|
 | [`codegraph-development-workflow`](codegraph-development-workflow/SKILL.md) | Before grep/read: locate symbols, trace calls, estimate impact, prove a claim, verify an edit. |
 | [`codegraph-proof-and-sandbox`](codegraph-proof-and-sandbox/SKILL.md) | A claim depends on reachability, guards, call order, branch choice, or a before/after trace. |
+| [`codegraph-proof-verdicts`](codegraph-proof-verdicts/SKILL.md) | Interpreting a `codegraph_proof` result: evidence, completeness reasons, assumptions, unused models, vacuous proofs. |
 | [`codegraph-document-graph`](codegraph-document-graph/SKILL.md) | The answer lives in YAML/JSON/TOML/HCL/nginx/Markdown: config, manifests, Terraform, exported Figma JSON. |
 | [`codegraph-code-review`](codegraph-code-review/SKILL.md) | Reviewing a diff, MR/PR, or uncommitted change. |
 | [`codegraph-security-review`](codegraph-security-review/SKILL.md) | Hunting unguarded paths, panic/error paths, or simulating a security-sensitive flow. |

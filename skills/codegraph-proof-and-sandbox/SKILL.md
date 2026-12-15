@@ -254,6 +254,26 @@ codegraph_graphcode_diff_simulate { "diff": "<unified diff>", "entry": "process_
 
 `delta.sequence_added` / `delta.sequence_removed` is the behavioral evidence. A pure arithmetic edit produces no delta, so do not claim a behavior change from an empty delta.
 
+## Common Pitfall: Test Files Polluting the Flow Graph
+
+**Symptom:** `codegraph_proof` returns `unknown` with `completeness.reasons: ["missing_symbol"]` even though the symbols exist in the index.
+
+**Cause:** Test files (`*_test.go`, `*_test.rs`, etc.) are indexed and contain mock implementations of interfaces. The extractor resolves interface calls to these mocks instead of the real implementations. The proof IR only sees the mock symbols, so the real symbol IDs are "missing" from the flow graph.
+
+**Fix:** Add a `.codegraphignore` file to the project root:
+
+```bash
+echo "*_test.go" > .codegraphignore
+# Or for Rust:
+echo "*_test.rs" > .codegraphignore
+```
+
+Then re-index: `codegraph_index {}`
+
+This excludes test files from the flow graph so the proof tool sees the real implementations.
+
+---
+
 ## 6. Compose with pstack principles
 
 Read the leaf skill for every principle you apply.
