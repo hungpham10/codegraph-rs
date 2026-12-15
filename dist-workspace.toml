@@ -24,7 +24,6 @@ features = ["solver-z3"]
 # is glibc-only and does not link into a musl binary. Re-add it only as a
 # separate no-Z3 artifact set.
 targets = [
-    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
