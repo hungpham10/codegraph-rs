@@ -89,6 +89,13 @@ pub struct SpecCounterexample {
     /// runs (Phase 7b). Absent in pre-7b JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<ReplayEvidence>,
+    /// Whether the sandbox run's return value was compared against the model's
+    /// `$ret`: `Some(true)` compared, `Some(false)` skipped because mock
+    /// events were present, `None` when no `$ret` was assigned or no sandbox
+    /// run happened. Recorded so a `Validated` verdict never silently hides
+    /// an unchecked return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_compared: Option<bool>,
 }
 
 /// Convert a solver model into concrete arguments for the given spec.
@@ -507,6 +514,7 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
                 path: Vec::new(),
                 branch_decisions: Vec::new(),
                 evidence: None,
+                return_compared: None,
             });
             continue;
         };
@@ -521,6 +529,7 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
                     path: Vec::new(),
                     branch_decisions: Vec::new(),
                     evidence: None,
+                    return_compared: None,
                 });
                 continue;
             }
@@ -543,6 +552,7 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
                 path: Vec::new(),
                 branch_decisions: Vec::new(),
                 evidence: None,
+                return_compared: None,
             });
             continue;
         };
@@ -565,6 +575,7 @@ pub fn attach_to_spec_proof(proof: &mut SpecProof, spec: &Spec, ir: &ProofIR, fi
             path,
             branch_decisions,
             evidence: None,
+            return_compared: None,
         });
     }
 }
@@ -609,6 +620,35 @@ pub fn format_proof_report(output: &ProofOutput, file: &str) -> String {
     if let Some(ref spec_proof) = output.spec {
         s.push_str(&format!("\nSpec proof status: {:?}\n", spec_proof.status));
         s.push_str(&format!("Spec VC count: {}\n", spec_proof.vcs.len()));
+        let replay_counts = |want: &ReplayStatus| {
+            spec_proof
+                .outcomes
+                .iter()
+                .filter(|o| {
+                    o.replay.as_ref().is_some_and(|r| {
+                        std::mem::discriminant(&r.status) == std::mem::discriminant(want)
+                    })
+                })
+                .count()
+        };
+        let replay_total = spec_proof
+            .outcomes
+            .iter()
+            .filter(|o| o.replay.is_some())
+            .count();
+        if replay_total > 0 {
+            s.push_str(&format!(
+                "Replay: validated={}, mismatch={}, not_attempted={}, structural_only={}\n",
+                replay_counts(&ReplayStatus::Validated),
+                replay_counts(&ReplayStatus::Mismatch {
+                    detail: String::new()
+                }),
+                replay_counts(&ReplayStatus::NotAttempted {
+                    reason: String::new()
+                }),
+                replay_counts(&ReplayStatus::StructuralOnly),
+            ));
+        }
 
         for (i, outcome) in spec_proof.outcomes.iter().enumerate() {
             let kind_str = format!("{:?}", outcome.kind);
@@ -644,6 +684,11 @@ pub fn format_proof_report(output: &ProofOutput, file: &str) -> String {
                 s.push_str(&format!("    Replay status: {:?}\n", replay.status));
                 if let Some(evidence) = replay.evidence {
                     s.push_str(&format!("    Replay evidence: {:?}\n", evidence));
+                }
+                match replay.return_compared {
+                    Some(true) => s.push_str("    Replay return: compared to $ret\n"),
+                    Some(false) => s.push_str("    Replay return: skipped (mock events present)\n"),
+                    None => {}
                 }
                 s.push_str(&format!("    Replay path: {} steps\n", replay.path.len()));
                 for step in &replay.path {
@@ -1002,6 +1047,7 @@ mod tests {
             path: vec![],
             branch_decisions: vec![],
             evidence: None,
+            return_compared: None,
         };
         let json = serde_json::to_value(&ce).unwrap();
         // Flattened: status tag at top level, no "status" field wrapping
@@ -1018,6 +1064,7 @@ mod tests {
             path: vec![],
             branch_decisions: vec![],
             evidence: None,
+            return_compared: None,
         };
         let json2 = serde_json::to_value(&ce2).unwrap();
         assert_eq!(json2["status"], "not_attempted");
@@ -1034,6 +1081,7 @@ mod tests {
             path: vec![],
             branch_decisions: vec![],
             evidence: None,
+            return_compared: None,
         };
         let json = serde_json::to_value(&ce).unwrap();
         let back: SpecCounterexample = serde_json::from_value(json).unwrap();
@@ -1062,6 +1110,7 @@ mod tests {
             path: vec![],
             branch_decisions: vec![(1, true)],
             evidence: Some(ReplayEvidence::Unsteered),
+            return_compared: None,
         };
         let json = serde_json::to_value(&ce).unwrap();
         assert_eq!(json["status"], "validated");

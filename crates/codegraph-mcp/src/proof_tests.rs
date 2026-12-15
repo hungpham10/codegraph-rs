@@ -481,6 +481,7 @@ fn refuted_output(
                     path,
                     branch_decisions: decisions,
                     evidence: None,
+                    return_compared: None,
                 }),
             }],
             unsupported: vec![],
@@ -763,6 +764,16 @@ async fn replay_ret_compared_only_without_mock_events() {
         replay_of(&out).status,
         ReplayStatus::Mismatch { .. }
     ));
+    assert_eq!(replay_of(&out).return_compared, Some(true));
+    let report = out.report.as_ref().expect("report regenerated");
+    assert!(
+        report.contains("Replay return: compared to $ret"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Replay: validated=0, mismatch=1"),
+        "{report}"
+    );
 
     // With a mock event the return comparison is skipped (mock results are
     // not the real callees), so the same $ret no longer blocks validation.
@@ -778,6 +789,16 @@ async fn replay_ret_compared_only_without_mock_events() {
     let replay = replay_of(&out);
     assert_eq!(replay.status, ReplayStatus::Validated);
     assert_eq!(replay.evidence, Some(ReplayEvidence::Guided));
+    assert_eq!(replay.return_compared, Some(false));
+    let report = out.report.as_ref().expect("report regenerated");
+    assert!(
+        report.contains("Replay return: skipped (mock events present)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Replay: validated=1, mismatch=0"),
+        "{report}"
+    );
 }
 
 #[tokio::test]

@@ -126,7 +126,7 @@ pub async fn apply_sandbox_replay(
             }
         };
 
-        let (status, evidence) = match mode {
+        let attempt = match mode {
             ReplayMode::Policy => {
                 policy_attempt(
                     index,
@@ -169,7 +169,7 @@ pub async fn apply_sandbox_replay(
                 )
                 .await;
                 let mixed_polarity = matches!(
-                    &outcome.0,
+                    &outcome.status,
                     ReplayStatus::NotAttempted { reason } if reason == "path mixes branch polarities"
                 );
                 if mixed_polarity {
@@ -191,13 +191,27 @@ pub async fn apply_sandbox_replay(
             }
             ReplayMode::Off => continue,
         };
-        replay.status = status;
-        replay.evidence = evidence;
+        replay.status = attempt.status;
+        replay.evidence = attempt.evidence;
+        replay.return_compared = attempt.return_compared;
     }
 
     if output.report.is_some() {
         output.report = Some(format_proof_report(output, file));
     }
+}
+
+/// Outcome of one sandbox attempt (policy or guided) for one obligation.
+struct AttemptOutcome {
+    status: ReplayStatus,
+    evidence: Option<ReplayEvidence>,
+    /// `Some(true)` = return compared against `$ret`; `Some(false)` = skipped
+    /// because mock events were present; `None` = no `$ret` or no run.
+    return_compared: Option<bool>,
+}
+
+fn return_flag(ret_expected: Option<i64>, trace: &Trace) -> Option<bool> {
+    ret_expected.map(|_| trace.mocks.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,10 +225,16 @@ async fn policy_attempt(
     ret_expected: Option<i64>,
     module: &mut Option<SandboxModule>,
     failure: &mut Option<String>,
-) -> (ReplayStatus, Option<ReplayEvidence>) {
+) -> AttemptOutcome {
     let module = match ensure_policy_module(index, config, entry_id, module, failure).await {
         Ok(module) => module,
-        Err(reason) => return (ReplayStatus::NotAttempted { reason }, None),
+        Err(reason) => {
+            return AttemptOutcome {
+                status: ReplayStatus::NotAttempted { reason },
+                evidence: None,
+                return_compared: None,
+            }
+        }
     };
 
     let runs = [BranchPolicy::IfTrue, BranchPolicy::IfFalse].map(|policy| {
@@ -222,7 +242,7 @@ async fn policy_attempt(
         module.decisions.clear();
         module.run(call_args)
     });
-    let matches = runs.iter().any(|(ret, trace)| {
+    let matching = runs.iter().position(|(ret, trace)| {
         run_matches(
             *ret,
             trace,
@@ -232,8 +252,12 @@ async fn policy_attempt(
             ret_expected,
         )
     });
-    if matches {
-        return (ReplayStatus::Validated, Some(ReplayEvidence::Unsteered));
+    if let Some(i) = matching {
+        return AttemptOutcome {
+            status: ReplayStatus::Validated,
+            evidence: Some(ReplayEvidence::Unsteered),
+            return_compared: return_flag(ret_expected, &runs[i].1),
+        };
     }
     if uniform_polarities(expected_polarities) {
         let detail = first_divergence(
@@ -242,17 +266,19 @@ async fn policy_attempt(
             &observed_polarities(&runs[0].1, &module.cond_sites),
             &runs[0].1,
         );
-        (
-            ReplayStatus::Mismatch { detail },
-            Some(ReplayEvidence::Unsteered),
-        )
+        AttemptOutcome {
+            status: ReplayStatus::Mismatch { detail },
+            evidence: Some(ReplayEvidence::Unsteered),
+            return_compared: return_flag(ret_expected, &runs[0].1),
+        }
     } else {
-        (
-            ReplayStatus::NotAttempted {
+        AttemptOutcome {
+            status: ReplayStatus::NotAttempted {
                 reason: "path mixes branch polarities".into(),
             },
-            None,
-        )
+            evidence: None,
+            return_compared: None,
+        }
     }
 }
 
@@ -267,10 +293,16 @@ async fn guided_attempt(
     ret_expected: Option<i64>,
     module: &mut Option<SandboxModule>,
     failure: &mut Option<String>,
-) -> (ReplayStatus, Option<ReplayEvidence>) {
+) -> AttemptOutcome {
     let module = match ensure_guided_module(index, config, entry_id, module, failure).await {
         Ok(module) => module,
-        Err(reason) => return (ReplayStatus::NotAttempted { reason }, None),
+        Err(reason) => {
+            return AttemptOutcome {
+                status: ReplayStatus::NotAttempted { reason },
+                evidence: None,
+                return_compared: None,
+            }
+        }
     };
 
     module.policy = BranchPolicy::IfTrue;
@@ -279,6 +311,7 @@ async fn guided_attempt(
         .map(|&(pos, taken)| ((entry_id, pos), taken))
         .collect();
     let (ret, trace) = module.run(call_args);
+    let return_compared = return_flag(ret_expected, &trace);
     if run_matches(
         ret,
         &trace,
@@ -287,7 +320,11 @@ async fn guided_attempt(
         expected_mocks,
         ret_expected,
     ) {
-        (ReplayStatus::Validated, Some(ReplayEvidence::Guided))
+        AttemptOutcome {
+            status: ReplayStatus::Validated,
+            evidence: Some(ReplayEvidence::Guided),
+            return_compared,
+        }
     } else {
         let detail = first_divergence(
             expected_polarities,
@@ -295,10 +332,11 @@ async fn guided_attempt(
             &observed_polarities(&trace, &module.cond_sites),
             &trace,
         );
-        (
-            ReplayStatus::Mismatch { detail },
-            Some(ReplayEvidence::Guided),
-        )
+        AttemptOutcome {
+            status: ReplayStatus::Mismatch { detail },
+            evidence: Some(ReplayEvidence::Guided),
+            return_compared,
+        }
     }
 }
 

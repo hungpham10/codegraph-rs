@@ -125,6 +125,10 @@ A `Spec` result is reported separately from the graph claim. With `solver = "non
 
 **Sandbox replay (Phase 7b).** With `[proof] replay_mode` set to `"policy"`, `"guided"`, or `"auto"` (default `"off"`), a refuted obligation with a model is executed in the JIT sandbox and its trace compared against the structural path; the replay `status` can become `validated` or `mismatch`. Always read the `evidence` label: `"unsteered"` (`policy`: uniform branch policy, configured mocks only) is independent runtime-structure evidence — cite it when a verdict backs a claim; `"guided"` (recorded arms forced, missing callees zero-mocked) only proves the lowered CFG realizes the path, never runtime reachability — do not promote it to a pass. `auto` falls back from policy to guided only on mixed branch polarities, never on missing mocks. Paths crossing **loops, switch, or try/catch are never `validated`** by replay, and fixed-width arithmetic is not verified in any mode.
 
+**Worked replay example.** Config: `[proof] solver = "z3"`, `replay_mode = "policy"`, plus a mock at `sandbox/mocks/charge_payment.rhai` containing `fn charge_payment(args) { 1 }`. A refuted spec outcome whose path crosses one uniform-polarity branch and calls `charge_payment` returns `replay.status = "validated"`, `replay.evidence = "unsteered"`; the report header counts outcomes (`Replay: validated=1, ...`) and each outcome records `return_compared` (`true`/`false` when `$ret` was assigned and mocks did/didn't run). If the mock file is missing, the same call returns `not_attempted` with reason `missing mocks: charge_payment` — add the file and re-run; do not switch to `guided` to paper over it.
+
+**Gate recipe.** Fail a check only on outcomes you intend to gate: require `replay.status == "validated" && replay.evidence == "unsteered"` for those outcomes (e.g. `jq -e` over the tool JSON). A `not_attempted` on a loop-crossing path is an expected coverage gap, not a code failure — report it as such, never as a pass.
+
 ## 4. Run the modeled trace
 
 ```json

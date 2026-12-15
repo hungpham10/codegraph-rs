@@ -113,6 +113,18 @@ Cite `policy`/`unsteered` when a verdict will be used as runtime evidence;
 treat `guided` as a lowering check. Each replay costs one JIT compile
 (measured ≈40 ms on a mid-size entry), so keep the mode `off` for bulk calls.
 
+**If `replay_mode` is set but nothing validates**, check in order: (1) the binary
+was built with `solver-z3` and `[proof] solver = "z3"` — with `solver = "none"`
+every obligation is `unknown` and replay never runs; (2) the outcome is
+`Refuted` with a model (only refuted spec outcomes carry replay); (3) the
+structural walk reached the VC target (`structural_only` before replay — a
+partial walk is not attempted); (4) the path crosses no `LOOP`/`SWITCH`/`TRY`
+marker; (5) under `policy`/`auto`, every callee has a mock in `[sandbox]
+mock_dirs` (default `sandbox/mocks/`) — the `NotAttempted` reason lists the
+missing names; (6) mixed branch polarities need `guided` or `auto`. The
+report's `Replay:` line counts outcomes by status, and each replayed outcome
+records whether its return was compared to `$ret` (`return_compared`).
+
 ## Document & binary graphs
 Document tools are `codegraph_graphdoc_*` (ingest file/dir, search, search_value,
 search_struct, hydrate, list, patterns, remove). `codegraph_graphdoc_ingest`
