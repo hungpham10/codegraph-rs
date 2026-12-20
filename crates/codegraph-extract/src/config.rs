@@ -275,6 +275,10 @@ pub struct ProofConfig {
     /// where `<expr>` uses the `{kind, args}` spec expression shape.
     #[serde(default)]
     pub theory_defs: Option<Vec<toml::Value>>,
+    /// `.theory` files parsed for definitions, relative to the project root.
+    /// The file syntax is `def name(params) = expression`.
+    #[serde(default)]
+    pub theory_files: Option<Vec<String>>,
 }
 
 /// Solver backend selection parsed from config.
@@ -345,6 +349,7 @@ pub struct ProofSettings {
     pub replay_mode: ReplayMode,
     pub theories: Vec<String>,
     pub theory_defs: Vec<toml::Value>,
+    pub theory_files: Vec<String>,
 }
 
 impl Default for ProofSettings {
@@ -359,6 +364,7 @@ impl Default for ProofSettings {
                 .map(|s| s.to_string())
                 .collect(),
             theory_defs: Vec::new(),
+            theory_files: Vec::new(),
         }
     }
 }
@@ -399,6 +405,7 @@ impl ProofConfig {
             replay_mode,
             theories,
             theory_defs: self.theory_defs.clone().unwrap_or_default(),
+            theory_files: self.theory_files.clone().unwrap_or_default(),
         })
     }
 }
@@ -1973,6 +1980,18 @@ marker = "try_start"
         let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
         assert_eq!(settings.theories, vec!["math", "physics"]);
         assert!(settings.theory_defs.is_empty());
+    }
+
+    #[test]
+    fn proof_reads_theory_files() {
+        let fx = CfgFixture::with_config(
+            r#"
+[proof]
+theory_files = ["theories/custom.theory"]
+"#,
+        );
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.theory_files, vec!["theories/custom.theory"]);
     }
 
     #[test]

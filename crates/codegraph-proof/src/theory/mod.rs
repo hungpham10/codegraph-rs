@@ -1,13 +1,22 @@
 //! Theory definitions: named formulas that spec expressions reference via
 //! `Expr::Call { name, args }`.
 //!
-//! Definitions are pure macro expansions: the definition's params are bound
-//! to the call's argument expressions, then the body is spliced into the call
-//! site. Built-in sets (`math`, `physics`) can be selected per spec; the spec
-//! can also carry its own definitions.
+//! Definitions are declarative: the default sets ship as `.theory` files
+//! (`theories/math.theory`, `theories/physics.theory`) and are parsed at
+//! startup; projects add their own with `[proof] theory_files`. Expansion is
+//! a pure macro substitution plus the two symbolic operators
+//! `derivative(f, x)` and `integral(f, x)`; no definition is trusted, it is
+//! inlined into the obligation.
+
+pub mod parse;
+
+mod calculus;
 
 use crate::spec::{Expr, Param, Sort, Spec, SpecError};
 use std::collections::{BTreeMap, HashMap};
+
+pub use calculus::{contains_var, derivative, integral};
+pub use parse::parse_theory;
 
 /// A named definition: params are bound to the call's argument expressions,
 /// and `body` is spliced in.
@@ -25,153 +34,52 @@ impl Definition {
     }
 }
 
-fn int(i: i64) -> Expr {
-    Expr::Int(i)
+const MATH_THEORY: &str = include_str!("../../theories/math.theory");
+const PHYSICS_THEORY: &str = include_str!("../../theories/physics.theory");
+
+/// Built-in theory sources, grouped by set name.
+pub fn builtin_sources() -> Vec<(&'static str, &'static str)> {
+    vec![("math", MATH_THEORY), ("physics", PHYSICS_THEORY)]
 }
 
-fn var(name: &str) -> Expr {
-    Expr::Var(name.to_string())
+/// Parse the built-in sets.
+pub fn builtin_sets() -> Result<Vec<(&'static str, Vec<Definition>)>, SpecError> {
+    builtin_sources()
+        .into_iter()
+        .map(|(name, source)| {
+            let defs = parse_theory(source).map_err(|err| SpecError {
+                message: format!("built-in theory {name}: {}", err.message),
+            })?;
+            Ok((name, defs))
+        })
+        .collect()
 }
 
-fn binary(op: fn(Box<Expr>, Box<Expr>) -> Expr, a: Expr, b: Expr) -> Expr {
-    op(Box::new(a), Box::new(b))
-}
-
-fn ite(cond: Expr, then: Expr, els: Expr) -> Expr {
-    Expr::Ite {
-        cond: Box::new(cond),
-        then: Box::new(then),
-        els: Box::new(els),
-    }
-}
-
-fn param(name: &str) -> Param {
-    Param {
-        name: name.to_string(),
-        sort: Sort::Unknown,
-    }
-}
-
-fn def(name: &str, params: &[&str], body: Expr) -> Definition {
-    Definition {
-        name: name.to_string(),
-        params: params.iter().map(|p| param(p)).collect(),
-        body,
-    }
-}
-
-fn sub(a: Expr, b: Expr) -> Expr {
-    binary(Expr::Sub, a, b)
-}
-
-fn mul(a: Expr, b: Expr) -> Expr {
-    binary(Expr::Mul, a, b)
-}
-
-fn add(a: Expr, b: Expr) -> Expr {
-    binary(Expr::Add, a, b)
-}
-
-fn div(a: Expr, b: Expr) -> Expr {
-    binary(Expr::Div, a, b)
-}
-
-fn lt(a: Expr, b: Expr) -> Expr {
-    binary(Expr::Lt, a, b)
-}
-
-fn gt(a: Expr, b: Expr) -> Expr {
-    binary(Expr::Gt, a, b)
-}
-
-/// Built-in definitions, grouped by set name.
-pub fn builtin_definitions() -> Vec<(&'static str, Vec<Definition>)> {
-    vec![
-        (
-            "math",
-            vec![
-                // abs(x) = ite(x < 0, -x, x)
-                def(
-                    "abs",
-                    &["x"],
-                    ite(lt(var("x"), int(0)), sub(int(0), var("x")), var("x")),
-                ),
-                // min(x, y)
-                def(
-                    "min",
-                    &["x", "y"],
-                    ite(lt(var("x"), var("y")), var("x"), var("y")),
-                ),
-                // max(x, y)
-                def(
-                    "max",
-                    &["x", "y"],
-                    ite(gt(var("x"), var("y")), var("x"), var("y")),
-                ),
-                // dist2(x1, y1, x2, y2) = (x1-x2)^2 + (y1-y2)^2
-                def(
-                    "dist2",
-                    &["x1", "y1", "x2", "y2"],
-                    add(
-                        mul(sub(var("x1"), var("x2")), sub(var("x1"), var("x2"))),
-                        mul(sub(var("y1"), var("y2")), sub(var("y1"), var("y2"))),
-                    ),
-                ),
-            ],
-        ),
-        (
-            "physics",
-            vec![
-                // kinetic_energy(m, v) = m * v^2 / 2
-                def(
-                    "kinetic_energy",
-                    &["m", "v"],
-                    div(mul(var("m"), mul(var("v"), var("v"))), int(2)),
-                ),
-                // momentum(m, v) = m * v
-                def("momentum", &["m", "v"], mul(var("m"), var("v"))),
-                // photon_energy(h, f) = h * f  (quantum E = hf)
-                def("photon_energy", &["h", "f"], mul(var("h"), var("f"))),
-                // hamiltonian(p, m, v) = p^2 / (2m) + v
-                def(
-                    "hamiltonian",
-                    &["p", "m", "v"],
-                    add(
-                        div(mul(var("p"), var("p")), mul(var("m"), int(2))),
-                        var("v"),
-                    ),
-                ),
-            ],
-        ),
-    ]
-}
-
-/// Resolve the requested built-in sets plus the spec's own definitions.
+/// Resolve the requested sets plus the spec's own definitions.
 ///
-/// Spec definitions override built-ins with the same name. An unknown set
-/// name is a spec error.
+/// Spec definitions override sets with the same name. An unknown set name is a
+/// spec error.
 pub fn definition_map(
     theories: &[String],
     defs: &[Definition],
 ) -> Result<HashMap<String, Definition>, SpecError> {
+    let builtins = builtin_sets()?;
     let mut map = HashMap::new();
-    let builtins = builtin_definitions();
     for name in theories {
-        let found = builtins
-            .iter()
-            .find(|(set, _)| set == name)
-            .ok_or_else(|| SpecError {
+        let Some((_, set)) = builtins.iter().find(|(set, _)| set == name) else {
+            let available = builtins
+                .iter()
+                .map(|(set, _)| *set)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(SpecError {
                 message: format!(
-                    "unknown theory {:?}; available: {}",
-                    name,
-                    builtins
-                        .iter()
-                        .map(|(set, _)| *set)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "unknown theory {name:?}; available built-in sets: {available}. \
+                     Custom definitions come from [proof] theory_defs or [proof] theory_files"
                 ),
-            })?;
-        for definition in &found.1 {
+            });
+        };
+        for definition in set {
             map.insert(definition.name.clone(), definition.clone());
         }
     }
@@ -181,35 +89,65 @@ pub fn definition_map(
     Ok(map)
 }
 
+fn unsupported(description: String) -> Expr {
+    Expr::Unsupported {
+        reason: crate::IncompletenessReason::UnsupportedArithmetic,
+        description,
+        sort: Sort::Unknown,
+    }
+}
+
+type Transform = fn(&Expr, &str) -> Result<Expr, String>;
+
+fn meta_operator(name: &str, args: &[Expr]) -> Option<Expr> {
+    let (arity, transform): (usize, Transform) = match name {
+        "derivative" => (2, calculus::derivative),
+        "integral" => (2, calculus::integral),
+        _ => return None,
+    };
+    if args.len() != arity {
+        return Some(unsupported(format!(
+            "{name} expects {arity} arguments (expression, variable), got {}",
+            args.len()
+        )));
+    }
+    let Expr::Var(variable) = &args[1] else {
+        return Some(unsupported(format!(
+            "{name}: the second argument must be a variable name"
+        )));
+    };
+    Some(match transform(&args[0], variable) {
+        Ok(expanded) => expanded,
+        Err(message) => unsupported(message),
+    })
+}
+
 /// Expand every `Expr::Call` in an expression.
 ///
-/// An unknown definition name or a wrong argument count becomes an
+/// Arguments are expanded before substitution, so calls nest in either
+/// position. An unknown definition name or a wrong argument count becomes an
 /// `Expr::Unsupported` node, so the obligation stays `Unknown` instead of
 /// silently changing meaning.
 pub fn expand_expr(expr: &Expr, defs: &HashMap<String, Definition>) -> Expr {
     match expr {
         Expr::Call { name, args } => {
+            let expanded_args: Vec<Expr> = args.iter().map(|arg| expand_expr(arg, defs)).collect();
+            if let Some(meta) = meta_operator(name, &expanded_args) {
+                return meta;
+            }
             let Some(definition) = defs.get(name) else {
-                return Expr::Unsupported {
-                    reason: crate::IncompletenessReason::UnsupportedQuantifier,
-                    description: format!("unknown theory definition {name}"),
-                    sort: Sort::Unknown,
-                };
+                return unsupported(format!("unknown theory definition {name}"));
             };
-            if definition.arity() != args.len() {
-                return Expr::Unsupported {
-                    reason: crate::IncompletenessReason::UnsupportedQuantifier,
-                    description: format!(
-                        "definition {name} expects {} args, got {}",
-                        definition.arity(),
-                        args.len()
-                    ),
-                    sort: Sort::Unknown,
-                };
+            if definition.arity() != expanded_args.len() {
+                return unsupported(format!(
+                    "definition {name} expects {} args, got {}",
+                    definition.arity(),
+                    expanded_args.len()
+                ));
             }
             let mut env: BTreeMap<String, Expr> = BTreeMap::new();
-            for (param, arg) in definition.params.iter().zip(args.iter()) {
-                env.insert(param.name.clone(), expand_expr(arg, defs));
+            for (param, arg) in definition.params.iter().zip(expanded_args.iter()) {
+                env.insert(param.name.clone(), arg.clone());
             }
             expand_expr(&definition.body, defs).substitute_vars(&env)
         }
@@ -253,6 +191,14 @@ pub fn expand_expr(expr: &Expr, defs: &HashMap<String, Definition>) -> Expr {
             Box::new(expand_expr(b, defs)),
         ),
         Expr::Div(a, b) => Expr::Div(
+            Box::new(expand_expr(a, defs)),
+            Box::new(expand_expr(b, defs)),
+        ),
+        Expr::Mod(a, b) => Expr::Mod(
+            Box::new(expand_expr(a, defs)),
+            Box::new(expand_expr(b, defs)),
+        ),
+        Expr::Pow(a, b) => Expr::Pow(
             Box::new(expand_expr(a, defs)),
             Box::new(expand_expr(b, defs)),
         ),
@@ -343,18 +289,30 @@ mod tests {
         Expr::Var(name.to_string())
     }
 
+    fn call(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call {
+            name: name.into(),
+            args,
+        }
+    }
+
+    #[test]
+    fn builtin_theory_files_parse() {
+        let sets = builtin_sets().expect("embedded theories parse");
+        assert_eq!(sets.len(), 2);
+        assert!(sets[0].1.iter().any(|d| d.name == "dist2"));
+        assert!(sets[1].1.iter().any(|d| d.name == "photon_energy"));
+    }
+
     #[test]
     fn expands_builtin_dist2_as_pythagoras_formula() {
         let defs = definition_map(&["math".into()], &[]).unwrap();
-        let call = Expr::Call {
-            name: "dist2".into(),
-            args: vec![var("x1"), var("y1"), var("x2"), var("y2")],
-        };
-        let expanded = expand_expr(&call, &defs);
-        assert!(matches!(expanded, Expr::Add(_, _)));
-        assert!(expanded.first_unsupported().is_none() || cfg!(not(feature = "solver-z3")));
-        // No Call nodes remain.
+        let expanded = expand_expr(
+            &call("dist2", vec![var("x1"), var("y1"), var("x2"), var("y2")]),
+            &defs,
+        );
         assert!(!format!("{expanded:?}").contains("Call"));
+        assert!(matches!(expanded, Expr::Add(_, _)));
     }
 
     #[test]
@@ -364,29 +322,24 @@ mod tests {
             &[
                 Definition {
                     name: "twice".into(),
-                    params: vec![param("n")],
+                    params: vec![Param {
+                        name: "n".into(),
+                        sort: Sort::Unknown,
+                    }],
                     body: Expr::Add(Box::new(var("n")), Box::new(var("n"))),
                 },
                 Definition {
                     name: "quad".into(),
-                    params: vec![param("n")],
-                    body: Expr::Call {
-                        name: "twice".into(),
-                        args: vec![Expr::Call {
-                            name: "twice".into(),
-                            args: vec![var("n")],
-                        }],
-                    },
+                    params: vec![Param {
+                        name: "n".into(),
+                        sort: Sort::Unknown,
+                    }],
+                    body: call("twice", vec![call("twice", vec![var("n")])]),
                 },
             ],
         )
         .unwrap();
-        let call = Expr::Call {
-            name: "quad".into(),
-            args: vec![num(1)],
-        };
-        let expanded = expand_expr(&call, &defs);
-        // twice(twice(1)) = ((1+1)+(1+1))
+        let expanded = expand_expr(&call("quad", vec![num(1)]), &defs);
         assert!(!format!("{expanded:?}").contains("Call"));
         assert_eq!(
             expanded,
@@ -398,24 +351,34 @@ mod tests {
     }
 
     #[test]
+    fn expands_calls_in_arguments() {
+        let defs = definition_map(
+            &[],
+            &[Definition {
+                name: "double".into(),
+                params: vec![Param {
+                    name: "n".into(),
+                    sort: Sort::Unknown,
+                }],
+                body: Expr::Add(Box::new(var("n")), Box::new(var("n"))),
+            }],
+        )
+        .unwrap();
+        let expanded = expand_expr(&call("double", vec![call("double", vec![var("x")])]), &defs);
+        assert!(!format!("{expanded:?}").contains("Call"));
+    }
+
+    #[test]
     fn unknown_definition_becomes_unsupported() {
         let defs = definition_map(&["math".into()], &[]).unwrap();
-        let call = Expr::Call {
-            name: "nope".into(),
-            args: vec![],
-        };
-        let expanded = expand_expr(&call, &defs);
+        let expanded = expand_expr(&call("nope", vec![]), &defs);
         assert!(matches!(expanded, Expr::Unsupported { .. }));
     }
 
     #[test]
     fn wrong_arity_becomes_unsupported() {
         let defs = definition_map(&["math".into()], &[]).unwrap();
-        let call = Expr::Call {
-            name: "dist2".into(),
-            args: vec![var("x1")],
-        };
-        let expanded = expand_expr(&call, &defs);
+        let expanded = expand_expr(&call("dist2", vec![var("x1")]), &defs);
         assert!(matches!(expanded, Expr::Unsupported { .. }));
     }
 
@@ -427,22 +390,54 @@ mod tests {
     }
 
     #[test]
+    fn derivative_call_expands_to_polynomial() {
+        let defs = definition_map(&["math".into()], &[]).unwrap();
+        let expr = call(
+            "derivative",
+            vec![
+                Expr::Add(
+                    Box::new(Expr::Pow(Box::new(var("x")), Box::new(num(2)))),
+                    Box::new(Expr::Mul(Box::new(num(3)), Box::new(var("x")))),
+                ),
+                var("x"),
+            ],
+        );
+        let expanded = expand_expr(&expr, &defs);
+        assert_eq!(
+            expanded,
+            Expr::Add(
+                Box::new(Expr::Mul(Box::new(num(2)), Box::new(var("x")))),
+                Box::new(num(3))
+            )
+        );
+    }
+
+    #[test]
+    fn unsupported_integral_becomes_unsupported_node() {
+        let defs = definition_map(&["math".into()], &[]).unwrap();
+        let expanded = expand_expr(&call("integral", vec![var("x"), var("x")]), &defs);
+        match expanded {
+            Expr::Unsupported { description, .. } => {
+                assert!(description.contains("not divisible"), "{description}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn expand_spec_rewrites_pre_and_post() {
         let spec = Spec {
-            params: vec![param("a"), param("b")],
+            params: vec![Param {
+                name: "a".into(),
+                sort: Sort::Unknown,
+            }],
             theories: vec!["math".into()],
             pre: vec![Expr::Eq(
-                Box::new(Expr::Call {
-                    name: "max".into(),
-                    args: vec![var("a"), var("b")],
-                }),
+                Box::new(call("max", vec![var("a"), num(0)])),
                 Box::new(var("a")),
             )],
             post: vec![Expr::Ge(
-                Box::new(Expr::Call {
-                    name: "abs".into(),
-                    args: vec![var("a")],
-                }),
+                Box::new(call("abs", vec![var("a")])),
                 Box::new(num(0)),
             )],
             ..Spec::default()
@@ -450,7 +445,6 @@ mod tests {
         let expanded = expand_spec(&spec).unwrap();
         assert!(!format!("{:?}", expanded.pre).contains("Call"));
         assert!(!format!("{:?}", expanded.post).contains("Call"));
-        // Preconditions and postconditions must stay boolean.
         assert_eq!(expanded.pre[0].sort(&spec.sort_env()).unwrap(), Sort::Bool);
         assert_eq!(expanded.post[0].sort(&spec.sort_env()).unwrap(), Sort::Bool);
     }

@@ -91,12 +91,23 @@ and the spec response lists each required position in `coverage` with
 `{kind, at, label, satisfied}`. `label` is the source trigger text recorded by
 the extractor (e.g. `x > 0`), so the list doubles as the declaration checklist.
 
-`spec.theories` selects built-in definition sets (`math`: `abs`, `min`, `max`,
-`dist2`; `physics`: `kinetic_energy`, `momentum`, `photon_energy`,
-`hamiltonian`), and `[proof] theories` / `[proof] theory_defs` in
-`.codegraph/config.toml` supply defaults and user definitions. Expressions
-reference a definition as `{kind: "call", args: {name, args: [...]}}`; the call
-is macro-expanded before validation. Quantifiers and arrays are unsupported, so
+Theories are declarative, not compiled in. `spec.theories` selects the built-in
+sets (`math`: `abs`, `min`, `max`, `dist2`; `physics`: `kinetic_energy`,
+`momentum`, `photon_energy`, `hamiltonian`), which ship as `.theory` files.
+`[proof] theory_files` loads additional files relative to the project root,
+`[proof] theory_defs` accepts structured definitions, and `spec.defs` overrides
+both per call. A `.theory` file is mathematical notation:
+
+```text
+def dist2(x1, y1, x2, y2) = (x1 - x2)^2 + (y1 - y2)^2
+def slope_of_square(x) = derivative(x^2, x)
+```
+
+Operators include `+ - * / % ^`, comparisons, `&& || ! =>`, and `ite(c, a, b)`.
+`derivative(f, x)` expands the exact polynomial derivative; `integral(f, x)`
+expands an antiderivative when the coefficients divide evenly. Expressions
+reference a definition as `{kind: "call", args: {name, args: [...]}}`; calls are
+macro-expanded before validation. Quantifiers and arrays are unsupported, so
 sequence predicates such as `sorted` stay `unknown` (`unsupported_quantifier`)
 rather than being approximated.
 

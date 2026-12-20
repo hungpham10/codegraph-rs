@@ -1276,6 +1276,27 @@ mod tests {
     }
 
     #[test]
+    fn solver_handles_modulo_and_power() {
+        // x % 3 >= 0 holds for every integer; 2^3 == 8 is ground arithmetic.
+        let spec = spec_with_pre_and_assert(
+            Expr::Ge(
+                Box::new(Expr::Mod(Box::new(var("x")), Box::new(Expr::Int(3)))),
+                Box::new(Expr::Int(0)),
+            ),
+            Expr::Eq(
+                Box::new(Expr::Pow(Box::new(Expr::Int(2)), Box::new(Expr::Int(3)))),
+                Box::new(Expr::Int(8)),
+            ),
+        );
+        let proof = spec_only_check(spec);
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+        }
+    }
+
+    #[test]
     fn solver_proves_implication_from_precondition() {
         let spec = spec_with_pre_and_assert(
             Expr::Gt(Box::new(var("x")), Box::new(Expr::Int(0))),

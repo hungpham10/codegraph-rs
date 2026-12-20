@@ -176,7 +176,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 },
                 "spec": {
                     "type": "object",
-                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}] (one per IF_TRUE and SWITCH_CASE chain position), loop_conditions:[{at,expr}] (one per LOOP with a matching LOOP_BACK), loops:[{at,invariant,decreases?,modified?,updates?}] (one per LOOP), calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}, theories:[math|physics], defs:[{name,params,body}]}. Expressions use {kind,args}. A spec result carries coverage: one entry per required control-flow position with satisfied flag. [proof] theories/theory_defs in .codegraph/config.toml supply defaults; theory calls (kind=call with name and args) are macro-expanded before validation. Spec results are reported separately from the graph claim; without a solver they stay unknown."
+                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}] (one per IF_TRUE and SWITCH_CASE chain position), loop_conditions:[{at,expr}] (one per LOOP with a matching LOOP_BACK), loops:[{at,invariant,decreases?,modified?,updates?}] (one per LOOP), calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}, theories:[math|physics], defs:[{name,params,body}]}. Expressions use {kind,args}. A spec result carries coverage: one entry per required control-flow position with satisfied flag. [proof] theories/theory_defs in .codegraph/config.toml supply defaults; theory calls (kind=call with name and args) are macro-expanded before validation; [proof] theory_files adds .theory files with `def name(params) = expression` notation. Spec results are reported separately from the graph claim; without a solver they stay unknown."
                 },
                 "budget": { "type": "object", "properties": {
                     "max_states": { "type": "integer" },
@@ -789,13 +789,25 @@ pub async fn dispatch_with_api(
                 if spec.theories.is_empty() {
                     spec.theories = settings.theories.clone();
                 }
-                let mut defs = Vec::with_capacity(settings.theory_defs.len() + spec.defs.len());
+                let mut defs = Vec::with_capacity(
+                    settings.theory_defs.len() + settings.theory_files.len() + spec.defs.len(),
+                );
                 for value in &settings.theory_defs {
                     let definition: codegraph_proof::Definition = value
                         .clone()
                         .try_into()
                         .map_err(|e| Error::Invalid(format!("invalid [proof] theory_defs: {e}")))?;
                     defs.push(definition);
+                }
+                for path in &settings.theory_files {
+                    let full = root.join(path);
+                    let source = std::fs::read_to_string(full.as_std_path()).map_err(|e| {
+                        Error::Invalid(format!("cannot read theory file {path}: {e}"))
+                    })?;
+                    let parsed = codegraph_proof::theory::parse_theory(&source).map_err(|e| {
+                        Error::Invalid(format!("invalid theory file {path}: {}", e.message))
+                    })?;
+                    defs.extend(parsed);
                 }
                 defs.extend(spec.defs.iter().cloned());
                 spec.defs = defs;

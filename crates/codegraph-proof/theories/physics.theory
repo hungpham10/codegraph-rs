@@ -1,0 +1,11 @@
+# Default `physics` theory set. Quantities are integers in chosen units.
+
+def kinetic_energy(m, v) = m * v^2 / 2
+
+def momentum(m, v) = m * v
+
+# Quantum: photon energy E = h*f.
+def photon_energy(h, f) = h * f
+
+# Hamiltonian for a particle: p^2/(2m) + V.
+def hamiltonian(p, m, v) = p^2 / (2 * m) + v

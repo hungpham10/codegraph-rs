@@ -92,6 +92,12 @@ pub enum Expr {
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
     Div(Box<Expr>, Box<Expr>),
+    /// Integer modulo (Z3 `mod`: result has the divisor's sign, so it is
+    /// non-negative for a positive divisor).
+    Mod(Box<Expr>, Box<Expr>),
+    /// Integer power. The exponent must be an integer expression; the Z3
+    /// backend maps this to integer exponentiation.
+    Pow(Box<Expr>, Box<Expr>),
     BitAnd(Box<Expr>, Box<Expr>),
     BitOr(Box<Expr>, Box<Expr>),
     BitXor(Box<Expr>, Box<Expr>),
@@ -196,7 +202,12 @@ impl Expr {
                 unify(a.sort(env)?, b.sort(env)?, "comparison")?;
                 Ok(Sort::Bool)
             }
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b) => {
                 let a = expect(a.sort(env)?, Sort::Int(64), "arithmetic")?;
                 let b = expect(b.sort(env)?, Sort::Int(64), "arithmetic")?;
                 Ok(unify(a, b, "arithmetic")?)
@@ -262,7 +273,12 @@ impl Expr {
     /// quantifiers are unsupported in every configuration.
     pub fn first_unsupported(&self) -> Option<UnsupportedExpr> {
         match self {
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b) => {
                 if cfg!(feature = "solver-z3") {
                     a.first_unsupported().or_else(|| b.first_unsupported())
                 } else {
@@ -368,6 +384,14 @@ impl Expr {
                 Box::new(b.substitute_vars(env)),
             ),
             Expr::Div(a, b) => Expr::Div(
+                Box::new(a.substitute_vars(env)),
+                Box::new(b.substitute_vars(env)),
+            ),
+            Expr::Mod(a, b) => Expr::Mod(
+                Box::new(a.substitute_vars(env)),
+                Box::new(b.substitute_vars(env)),
+            ),
+            Expr::Pow(a, b) => Expr::Pow(
                 Box::new(a.substitute_vars(env)),
                 Box::new(b.substitute_vars(env)),
             ),

@@ -399,6 +399,71 @@ body = { kind = "add", args = [{ kind = "var", args = "n" }, { kind = "var", arg
 }
 
 #[tokio::test]
+async fn proof_theory_file_definitions_are_expanded() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(
+        &root,
+        r#"
+[proof]
+solver = "none"
+theory_files = ["theories/custom.theory"]
+"#,
+    );
+    let theories = root.join("theories");
+    std::fs::create_dir_all(theories.as_std_path()).unwrap();
+    std::fs::write(
+        theories.join("custom.theory").as_std_path(),
+        "def double(n) = n + n\ndef poly(x) = derivative(x^2 + 3 * x, x)\n",
+    )
+    .unwrap();
+
+    let out = proof_with(
+        &api,
+        &root,
+        json!({
+            "claim": { "kind": "Spec", "data": { "entry_id": A } },
+            "spec": {
+                "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+                "pre": [{ "kind": "gt", "args": [
+                    { "kind": "call", "args": { "name": "double", "args": [{ "kind": "var", "args": "x" }] } },
+                    { "kind": "int", "args": 0 }
+                ] }],
+                "asserts": [{ "at": 4, "expr": { "kind": "ge", "args": [
+                    { "kind": "call", "args": { "name": "poly", "args": [{ "kind": "var", "args": "x" }] } },
+                    { "kind": "int", "args": 3 }
+                ] } }]
+            }
+        }),
+    )
+    .await;
+
+    let text = out.to_string();
+    assert!(!text.contains("call expression was not expanded"), "{text}");
+    assert!(!text.contains("unknown theory definition"), "{text}");
+    // `poly` is a derivative call; an unsupported transform would surface its
+    // description instead of expanding to 2*x + 3.
+    assert!(!text.contains("derivative:"), "{text}");
+    assert_eq!(out["spec"]["status"], "unknown");
+}
+
+#[tokio::test]
+async fn proof_missing_theory_file_is_rejected() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(
+        &root,
+        r#"
+[proof]
+solver = "none"
+theory_files = ["theories/missing.theory"]
+"#,
+    );
+    let err = try_proof_with(&api, &root, implication_spec_args())
+        .await
+        .expect_err("missing theory file must be rejected");
+    assert!(err.contains("cannot read theory file"), "{err}");
+}
+
+#[tokio::test]
 async fn proof_unknown_theory_set_is_rejected() {
     let (api, _dir, root) = api_with_call().await;
     write_proof_config(&root, "[proof]\nsolver = \"none\"\n");
