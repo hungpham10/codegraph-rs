@@ -172,6 +172,13 @@ jobs:
         run: |
           ${{ matrix.packages_install }}
       - name: Build artifacts
+        env:
+          # z3-sys (feature `gh-release`) downloads the prebuilt static libz3
+          # from the GitHub API during the build. Unauthenticated calls from
+          # shared runner IPs are rate-limited and fail with HTTP 403
+          # ("assertion left == right failed: 403 == 200"), which aborts the
+          # target before `dist` can find the binary. Authenticate the download.
+          READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
         run: |
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json

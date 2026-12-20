@@ -51,6 +51,9 @@ jobs:
           - aarch64-unknown-linux-gnu
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # z3-sys downloads the static libz3 from the GitHub API; unauthenticated
+      # requests are rate-limited (HTTP 403) and abort the build.
+      READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
@@ -90,6 +93,9 @@ jobs:
           - aarch64-unknown-linux-gnu
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # z3-sys downloads the static libz3 from the GitHub API; unauthenticated
+      # requests are rate-limited (HTTP 403) and abort the build.
+      READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust

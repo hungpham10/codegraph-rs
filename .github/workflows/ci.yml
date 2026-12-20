@@ -60,6 +60,10 @@ jobs:
   proof-z3:
     name: proof (z3)
     runs-on: ubuntu-latest
+    env:
+      # z3-sys downloads the static libz3 from the GitHub API; unauthenticated
+      # requests are rate-limited (HTTP 403) and abort the build.
+      READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

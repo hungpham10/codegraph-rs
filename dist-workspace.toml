@@ -6,8 +6,10 @@ members = ["cargo:."]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.32.0"
 # Allow release.yml to be hand-edited (we append the codesign + cosign jobs
-# after the generated `host` job). Without this, cargo-dist aborts the release
-# because the committed release.yml no longer matches its generated output.
+# after the generated `host` job, and set READ_ONLY_GITHUB_TOKEN on the
+# `Build artifacts` step so z3-sys' static libz3 download is authenticated and
+# not rate-limited). Without this, cargo-dist aborts the release because the
+# committed release.yml no longer matches its generated output.
 allow-dirty = ["ci"]
 # CI backends to support
 ci = "github"
