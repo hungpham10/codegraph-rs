@@ -266,6 +266,63 @@ impl Expr {
         }
     }
 
+    /// First explicitly `Unsupported` node, ignoring feature-gated arithmetic.
+    ///
+    /// Used to surface theory-expansion failures as diagnostics even when the
+    /// containing VC never reaches the solver.
+    pub fn first_explicit_unsupported(&self) -> Option<UnsupportedExpr> {
+        match self {
+            Expr::Unsupported {
+                reason,
+                description,
+                ..
+            } => Some(UnsupportedExpr {
+                reason: *reason,
+                description: description.clone(),
+            }),
+            Expr::Call { args, .. } => args.iter().find_map(|arg| arg.first_explicit_unsupported()),
+            Expr::Not(inner) | Expr::Load(inner) => inner.first_explicit_unsupported(),
+            Expr::And(items) | Expr::Or(items) => items
+                .iter()
+                .find_map(|item| item.first_explicit_unsupported()),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::Lt(a, b)
+            | Expr::Le(a, b)
+            | Expr::Gt(a, b)
+            | Expr::Ge(a, b)
+            | Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b)
+            | Expr::BitAnd(a, b)
+            | Expr::BitOr(a, b)
+            | Expr::BitXor(a, b)
+            | Expr::Shl(a, b)
+            | Expr::Shr(a, b) => a
+                .first_explicit_unsupported()
+                .or_else(|| b.first_explicit_unsupported()),
+            Expr::Ite { cond, then, els } => cond
+                .first_explicit_unsupported()
+                .or_else(|| then.first_explicit_unsupported())
+                .or_else(|| els.first_explicit_unsupported()),
+            Expr::Store { addr, value } => addr
+                .first_explicit_unsupported()
+                .or_else(|| value.first_explicit_unsupported()),
+            Expr::Forall { body, .. } | Expr::Exists { body, .. } => {
+                body.first_explicit_unsupported()
+            }
+            Expr::Phi(arms) => arms.iter().find_map(|(guard, value)| {
+                guard
+                    .first_explicit_unsupported()
+                    .or_else(|| value.first_explicit_unsupported())
+            }),
+            Expr::Bool(_) | Expr::Int(_) | Expr::Var(_) | Expr::Unknown { .. } => None,
+        }
+    }
+
     /// First unsupported construct in pre-order, if any.
     ///
     /// Arithmetic and bit-vectors are supported once the Z3 backend is compiled

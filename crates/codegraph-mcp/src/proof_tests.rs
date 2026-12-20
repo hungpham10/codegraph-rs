@@ -447,6 +447,20 @@ theory_files = ["theories/custom.theory"]
 }
 
 #[tokio::test]
+async fn proof_invalid_config_theory_is_rejected() {
+    let (api, _dir, root) = api_with_call().await;
+    // The config name is invalid even though the call supplies no spec.theories.
+    write_proof_config(
+        &root,
+        "[proof]\nsolver = \"none\"\ntheories = [\"maths\"]\n",
+    );
+    let err = try_proof_with(&api, &root, implication_spec_args())
+        .await
+        .expect_err("unknown configured theory must be rejected");
+    assert!(err.contains("unknown theory"), "{err}");
+}
+
+#[tokio::test]
 async fn proof_missing_theory_file_is_rejected() {
     let (api, _dir, root) = api_with_call().await;
     write_proof_config(

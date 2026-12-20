@@ -55,6 +55,150 @@ pub fn builtin_sets() -> Result<Vec<(&'static str, Vec<Definition>)>, SpecError>
         .collect()
 }
 
+const EXPANSION_NODE_BUDGET: usize = 100_000;
+const EXPANSION_DEPTH_LIMIT: usize = 128;
+
+fn collect_calls(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Call { name, args } => {
+            out.push(name.clone());
+            for arg in args {
+                collect_calls(arg, out);
+            }
+        }
+        Expr::Not(inner) | Expr::Load(inner) => collect_calls(inner, out),
+        Expr::And(items) | Expr::Or(items) => {
+            for item in items {
+                collect_calls(item, out);
+            }
+        }
+        Expr::Implies(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Mod(a, b)
+        | Expr::Pow(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b) => {
+            collect_calls(a, out);
+            collect_calls(b, out);
+        }
+        Expr::Ite { cond, then, els } => {
+            collect_calls(cond, out);
+            collect_calls(then, out);
+            collect_calls(els, out);
+        }
+        Expr::Store { addr, value } => {
+            collect_calls(addr, out);
+            collect_calls(value, out);
+        }
+        Expr::Forall { body, .. } | Expr::Exists { body, .. } => collect_calls(body, out),
+        Expr::Phi(arms) => {
+            for (guard, value) in arms {
+                collect_calls(guard, out);
+                collect_calls(value, out);
+            }
+        }
+        Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Var(_)
+        | Expr::Unsupported { .. }
+        | Expr::Unknown { .. } => {}
+    }
+}
+
+/// Reject direct and indirect definition cycles before any expansion runs.
+fn validate_definition_cycles(defs: &HashMap<String, Definition>) -> Result<(), SpecError> {
+    fn visit(
+        name: &str,
+        defs: &HashMap<String, Definition>,
+        state: &mut HashMap<String, u8>,
+        path: &mut Vec<String>,
+    ) -> Result<(), SpecError> {
+        match state.get(name).copied().unwrap_or(0) {
+            1 => {
+                let mut cycle: Vec<String> = path.to_vec();
+                cycle.push(name.to_string());
+                return Err(SpecError {
+                    message: format!("cyclic theory definition: {}", cycle.join(" -> ")),
+                });
+            }
+            2 => return Ok(()),
+            _ => {}
+        }
+        state.insert(name.to_string(), 1);
+        path.push(name.to_string());
+        let mut calls = Vec::new();
+        if let Some(definition) = defs.get(name) {
+            collect_calls(&definition.body, &mut calls);
+        }
+        for call in calls {
+            if defs.contains_key(&call) {
+                visit(&call, defs, state, path)?;
+            }
+        }
+        path.pop();
+        state.insert(name.to_string(), 2);
+        Ok(())
+    }
+
+    let mut state = HashMap::new();
+    let mut path = Vec::new();
+    let names: Vec<String> = defs.keys().cloned().collect();
+    for name in names {
+        visit(&name, defs, &mut state, &mut path)?;
+    }
+    Ok(())
+}
+
+fn expr_size(expr: &Expr) -> usize {
+    match expr {
+        Expr::Not(inner) | Expr::Load(inner) => 1 + expr_size(inner),
+        Expr::And(items) | Expr::Or(items) => 1 + items.iter().map(expr_size).sum::<usize>(),
+        Expr::Implies(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Mod(a, b)
+        | Expr::Pow(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b) => 1 + expr_size(a) + expr_size(b),
+        Expr::Ite { cond, then, els } => 1 + expr_size(cond) + expr_size(then) + expr_size(els),
+        Expr::Store { addr, value } => 1 + expr_size(addr) + expr_size(value),
+        Expr::Forall { body, .. } | Expr::Exists { body, .. } => 1 + expr_size(body),
+        Expr::Phi(arms) => {
+            1 + arms
+                .iter()
+                .map(|(guard, value)| expr_size(guard) + expr_size(value))
+                .sum::<usize>()
+        }
+        Expr::Call { args, .. } => 1 + args.iter().map(expr_size).sum::<usize>(),
+        Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Var(_)
+        | Expr::Unsupported { .. }
+        | Expr::Unknown { .. } => 1,
+    }
+}
+
 /// Resolve the requested sets plus the spec's own definitions.
 ///
 /// Spec definitions override sets with the same name. An unknown set name is a
@@ -86,6 +230,7 @@ pub fn definition_map(
     for definition in defs {
         map.insert(definition.name.clone(), definition.clone());
     }
+    validate_definition_cycles(&map)?;
     Ok(map)
 }
 
@@ -122,20 +267,61 @@ fn meta_operator(name: &str, args: &[Expr]) -> Option<Expr> {
     })
 }
 
+struct Expansion<'a> {
+    defs: &'a HashMap<String, Definition>,
+    remaining: usize,
+    depth: usize,
+}
+
 /// Expand every `Expr::Call` in an expression.
 ///
 /// Arguments are expanded before substitution, so calls nest in either
-/// position. An unknown definition name or a wrong argument count becomes an
-/// `Expr::Unsupported` node, so the obligation stays `Unknown` instead of
-/// silently changing meaning.
+/// position. The definition body is substituted before nested calls expand, so
+/// an outer parameter cannot capture a free variable introduced by another
+/// definition. Expansion is bounded by node budget and nesting depth; an
+/// unknown definition, wrong arity, budget overflow, or failed calculus
+/// rewrite becomes an `Expr::Unsupported` node, so the obligation stays
+/// `Unknown` instead of silently changing meaning.
 pub fn expand_expr(expr: &Expr, defs: &HashMap<String, Definition>) -> Expr {
+    let mut ctx = Expansion {
+        defs,
+        remaining: EXPANSION_NODE_BUDGET,
+        depth: 0,
+    };
+    expand_inner(expr, &mut ctx)
+}
+
+fn expand_inner(expr: &Expr, ctx: &mut Expansion<'_>) -> Expr {
+    if ctx.remaining == 0 {
+        return unsupported(format!(
+            "theory expansion exceeded {EXPANSION_NODE_BUDGET} nodes"
+        ));
+    }
+    ctx.remaining -= 1;
+    if ctx.depth > EXPANSION_DEPTH_LIMIT {
+        return unsupported(format!(
+            "theory expansion exceeded nesting depth {EXPANSION_DEPTH_LIMIT}"
+        ));
+    }
     match expr {
         Expr::Call { name, args } => {
-            let expanded_args: Vec<Expr> = args.iter().map(|arg| expand_expr(arg, defs)).collect();
+            let expanded_args: Vec<Expr> = args.iter().map(|arg| expand_inner(arg, ctx)).collect();
             if let Some(meta) = meta_operator(name, &expanded_args) {
                 return meta;
             }
-            let Some(definition) = defs.get(name) else {
+            // An argument that failed to expand stays a failure even when the
+            // definition body never references that parameter.
+            if let Some(feature) = expanded_args
+                .iter()
+                .find_map(|arg| arg.first_explicit_unsupported())
+            {
+                return Expr::Unsupported {
+                    reason: feature.reason,
+                    description: feature.description,
+                    sort: Sort::Unknown,
+                };
+            }
+            let Some(definition) = ctx.defs.get(name).cloned() else {
                 return unsupported(format!("unknown theory definition {name}"));
             };
             if definition.arity() != expanded_args.len() {
@@ -149,87 +335,96 @@ pub fn expand_expr(expr: &Expr, defs: &HashMap<String, Definition>) -> Expr {
             for (param, arg) in definition.params.iter().zip(expanded_args.iter()) {
                 env.insert(param.name.clone(), arg.clone());
             }
-            expand_expr(&definition.body, defs).substitute_vars(&env)
+            let substituted = definition.body.substitute_vars(&env);
+            if expr_size(&substituted) > ctx.remaining {
+                return unsupported(format!(
+                    "theory expansion exceeded {EXPANSION_NODE_BUDGET} nodes"
+                ));
+            }
+            ctx.depth += 1;
+            let expanded = expand_inner(&substituted, ctx);
+            ctx.depth -= 1;
+            expanded
         }
-        Expr::Not(inner) => Expr::Not(Box::new(expand_expr(inner, defs))),
-        Expr::And(items) => Expr::And(items.iter().map(|e| expand_expr(e, defs)).collect()),
-        Expr::Or(items) => Expr::Or(items.iter().map(|e| expand_expr(e, defs)).collect()),
+        Expr::Not(inner) => Expr::Not(Box::new(expand_inner(inner, ctx))),
+        Expr::And(items) => Expr::And(items.iter().map(|e| expand_inner(e, ctx)).collect()),
+        Expr::Or(items) => Expr::Or(items.iter().map(|e| expand_inner(e, ctx)).collect()),
         Expr::Implies(a, b) => Expr::Implies(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Eq(a, b) => Expr::Eq(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Lt(a, b) => Expr::Lt(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Le(a, b) => Expr::Le(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Gt(a, b) => Expr::Gt(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Ge(a, b) => Expr::Ge(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Add(a, b) => Expr::Add(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Sub(a, b) => Expr::Sub(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Mul(a, b) => Expr::Mul(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Div(a, b) => Expr::Div(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Mod(a, b) => Expr::Mod(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Pow(a, b) => Expr::Pow(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::BitAnd(a, b) => Expr::BitAnd(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::BitOr(a, b) => Expr::BitOr(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::BitXor(a, b) => Expr::BitXor(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Shl(a, b) => Expr::Shl(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Shr(a, b) => Expr::Shr(
-            Box::new(expand_expr(a, defs)),
-            Box::new(expand_expr(b, defs)),
+            Box::new(expand_inner(a, ctx)),
+            Box::new(expand_inner(b, ctx)),
         ),
         Expr::Ite { cond, then, els } => Expr::Ite {
-            cond: Box::new(expand_expr(cond, defs)),
-            then: Box::new(expand_expr(then, defs)),
-            els: Box::new(expand_expr(els, defs)),
+            cond: Box::new(expand_inner(cond, ctx)),
+            then: Box::new(expand_inner(then, ctx)),
+            els: Box::new(expand_inner(els, ctx)),
         },
         Expr::Phi(arms) => Expr::Phi(
             arms.iter()
-                .map(|(guard, value)| (expand_expr(guard, defs), expand_expr(value, defs)))
+                .map(|(guard, value)| (expand_inner(guard, ctx), expand_inner(value, ctx)))
                 .collect(),
         ),
         Expr::Load(_)
@@ -380,6 +575,98 @@ mod tests {
         let defs = definition_map(&["math".into()], &[]).unwrap();
         let expanded = expand_expr(&call("dist2", vec![var("x1")]), &defs);
         assert!(matches!(expanded, Expr::Unsupported { .. }));
+    }
+
+    #[test]
+    fn rejects_cyclic_definitions_before_expansion() {
+        let err = definition_map(
+            &[],
+            &[Definition {
+                name: "f".into(),
+                params: vec![],
+                body: call("f", vec![]),
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("cyclic theory definition"),
+            "{}",
+            err.message
+        );
+
+        // Indirect cycle: a -> b -> a.
+        let err = definition_map(
+            &[],
+            &[
+                Definition {
+                    name: "a".into(),
+                    params: vec![],
+                    body: call("b", vec![]),
+                },
+                Definition {
+                    name: "b".into(),
+                    params: vec![],
+                    body: call("a", vec![]),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("cyclic theory definition"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn expansion_stops_on_cyclic_map_built_outside_definition_map() {
+        // Runtime guard for maps not produced by `definition_map`.
+        let mut map = HashMap::new();
+        map.insert(
+            "f".to_string(),
+            Definition {
+                name: "f".into(),
+                params: vec![],
+                body: call("f", vec![]),
+            },
+        );
+        let expanded = expand_expr(&call("f", vec![]), &map);
+        match expanded {
+            Expr::Unsupported { description, .. } => {
+                assert!(description.contains("nesting depth"), "{description}");
+            }
+            other => panic!("expected unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expansion_does_not_capture_free_variables() {
+        // inner(y) = (y == x); outer(x) = inner(0)
+        // outer(1) must stay (0 == x): `x` is the spec variable, not outer's param.
+        let defs = definition_map(
+            &[],
+            &[
+                Definition {
+                    name: "inner".into(),
+                    params: vec![Param {
+                        name: "y".into(),
+                        sort: Sort::Unknown,
+                    }],
+                    body: Expr::Eq(Box::new(var("y")), Box::new(var("x"))),
+                },
+                Definition {
+                    name: "outer".into(),
+                    params: vec![Param {
+                        name: "x".into(),
+                        sort: Sort::Unknown,
+                    }],
+                    body: call("inner", vec![num(0)]),
+                },
+            ],
+        )
+        .unwrap();
+        let expanded = expand_expr(&call("outer", vec![num(1)]), &defs);
+        assert_eq!(expanded, Expr::Eq(Box::new(num(0)), Box::new(var("x"))));
     }
 
     #[test]

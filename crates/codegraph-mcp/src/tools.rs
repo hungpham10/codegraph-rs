@@ -770,6 +770,23 @@ pub async fn dispatch_with_api(
             let settings = codegraph_extract::ExtractConfig::load(root)
                 .proof_settings()
                 .map_err(Error::Invalid)?;
+            // `[proof] theories` only selects built-in sets; reject a name
+            // that cannot resolve instead of silently ignoring it when the
+            // call supplies its own `spec.theories`.
+            let available: Vec<&str> = codegraph_proof::theory::builtin_sources()
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            if let Some(unknown) = settings
+                .theories
+                .iter()
+                .find(|theory| !available.contains(&theory.as_str()))
+            {
+                return Err(Error::Invalid(format!(
+                    "unknown theory {unknown:?} in [proof] theories; available built-in sets: {}",
+                    available.join(", ")
+                )));
+            }
             // Per-call replay_mode overrides the configured [proof] mode for
             // this call only; absent means the config value applies.
             let replay_mode = match args.get("replay_mode") {

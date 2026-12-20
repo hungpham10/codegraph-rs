@@ -66,6 +66,24 @@ pub fn verify(ir: &ProofIR, spec: &Spec) -> SpecProof {
         executor.emit(VcKind::Uncaught, Expr::Bool(true), state.assumptions, at);
     }
 
+    // Surface expression-level failures (unknown definitions, failed calculus)
+    // as structural diagnostics even when no solver runs or no obligation reads
+    // the affected subexpression.
+    let mut explicit = Vec::new();
+    for vc in &executor.vcs {
+        if let Some(feature) = vc.goal.first_explicit_unsupported() {
+            explicit.push((feature, vc.at));
+        }
+        for assumption in &vc.assumptions {
+            if let Some(feature) = assumption.first_explicit_unsupported() {
+                explicit.push((feature, vc.at));
+            }
+        }
+    }
+    for (feature, at) in explicit {
+        executor.record(feature.reason, feature.description, at);
+    }
+
     let mut reasons: Vec<IncompletenessReason> =
         executor.unsupported.iter().map(|u| u.reason).collect();
     reasons.sort();
@@ -626,7 +644,7 @@ impl Executor<'_> {
     }
 
     fn apply_updates(
-        &self,
+        &mut self,
         invariant: &crate::spec::LoopInvariant,
         pos: usize,
         mut state: State,
@@ -640,6 +658,10 @@ impl Executor<'_> {
         } else {
             for (var, expr) in &invariant.updates {
                 let value = expr.substitute_vars(&state.env);
+                if let Some(feature) = value.first_explicit_unsupported() {
+                    let at = self.node_ref(pos);
+                    self.record(feature.reason, feature.description, at);
+                }
                 state.env.insert(var.clone(), value);
             }
         }

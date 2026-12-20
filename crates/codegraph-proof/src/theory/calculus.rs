@@ -185,6 +185,9 @@ fn polynomial(expr: &Expr, var: &str) -> Result<Terms, String> {
             if k < 0 {
                 return Err("integral: negative exponents are not polynomial".into());
             }
+            if k > 64 {
+                return Err("integral: exponent exceeds the supported degree 64".into());
+            }
             let base_terms = polynomial(base, var)?;
             let mut out = Terms::from([(0, 1)]);
             for _ in 0..k {

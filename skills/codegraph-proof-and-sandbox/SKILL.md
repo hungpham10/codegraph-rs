@@ -291,10 +291,13 @@ codegraph_graphcode_diff_simulate { "diff": "<unified diff>", "entry": "process_
 **Fix:** Add a `.codegraphignore` file to the project root:
 
 ```bash
-echo "*_test.go" > .codegraphignore
+printf '%s\n' '*_test.go' >> .codegraphignore
 # Or for Rust:
-echo "*_test.rs" > .codegraphignore
+printf '%s\n' '*_test.rs' >> .codegraphignore
 ```
+
+`>>` appends, so existing exclusions stay in place, and it creates the file
+when it is missing.
 
 Then re-index: `codegraph_index {}`
 

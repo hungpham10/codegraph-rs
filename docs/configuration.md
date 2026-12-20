@@ -156,9 +156,11 @@ is logged.
 
 `include` and `exclude` apply *before* language detection: excluded files are
 never parsed. `.codegraphignore` is still honored independently and is the right
-place for per-developer exclusions. Invalid `exclude` globs are ignored; an
-unknown `kind` or a missing `root` logs a warning and falls back to the defaults
-(project root, no filters).
+place for per-developer exclusions. Invalid `exclude` globs are ignored. Omitting
+`root` uses the project root without a warning. A configured `root` that is not
+an existing directory logs a warning and falls back to the project root while
+keeping `include`, `exclude`, and the other overrides; the filters do not reset.
+An unknown `kind` logs a warning and falls back to the defaults.
 
 > The old `[walker]` table documented in earlier versions was never read by the
 > indexer. Use `[source.<name>]`.
