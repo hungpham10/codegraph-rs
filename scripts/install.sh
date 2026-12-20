@@ -12,10 +12,13 @@ uname_s="$(uname -s | tr '[:upper:]' '[:lower:]')"
 uname_m="$(uname -m)"
 
 case "$uname_s/$uname_m" in
-  linux/x86_64)   target="x86_64-unknown-linux-musl" ;;
   linux/aarch64)  target="aarch64-unknown-linux-gnu" ;;
-  darwin/x86_64)  target="x86_64-apple-darwin" ;;
   darwin/arm64)   target="aarch64-apple-darwin" ;;
+  linux/x86_64|darwin/x86_64)
+    echo "no prebuilt binary for $uname_s/$uname_m (x86_64 archives are retired)" >&2
+    echo "build from source instead: git clone https://github.com/$REPO && cd codegraph-rs && cargo build --release -p codegraph" >&2
+    exit 1
+    ;;
   *) echo "unsupported platform: $uname_s/$uname_m" >&2; exit 1 ;;
 esac
 

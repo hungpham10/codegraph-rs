@@ -92,6 +92,12 @@ pub enum Expr {
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
     Div(Box<Expr>, Box<Expr>),
+    /// Integer modulo (Z3 `mod`: result has the divisor's sign, so it is
+    /// non-negative for a positive divisor).
+    Mod(Box<Expr>, Box<Expr>),
+    /// Integer power. The exponent must be an integer expression; the Z3
+    /// backend maps this to integer exponentiation.
+    Pow(Box<Expr>, Box<Expr>),
     BitAnd(Box<Expr>, Box<Expr>),
     BitOr(Box<Expr>, Box<Expr>),
     BitXor(Box<Expr>, Box<Expr>),
@@ -119,6 +125,11 @@ pub enum Expr {
     },
     /// Guarded merge produced by the Phase 5 symbolic executor.
     Phi(Vec<(Expr, Expr)>),
+    /// Reference to a named theory definition (see `theory.rs`).
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
     /// Explicitly unsupported construct with its provenance.
     Unsupported {
         reason: IncompletenessReason,
@@ -191,7 +202,12 @@ impl Expr {
                 unify(a.sort(env)?, b.sort(env)?, "comparison")?;
                 Ok(Sort::Bool)
             }
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b) => {
                 let a = expect(a.sort(env)?, Sort::Int(64), "arithmetic")?;
                 let b = expect(b.sort(env)?, Sort::Int(64), "arithmetic")?;
                 Ok(unify(a, b, "arithmetic")?)
@@ -243,7 +259,67 @@ impl Expr {
                 }
                 Ok(acc)
             }
+            // A Call is only meaningful before theory expansion; after
+            // expansion no Call remains in a spec expression.
+            Expr::Call { .. } => Ok(Sort::Unknown),
             Expr::Unsupported { sort, .. } | Expr::Unknown { sort } => Ok(*sort),
+        }
+    }
+
+    /// First explicitly `Unsupported` node, ignoring feature-gated arithmetic.
+    ///
+    /// Used to surface theory-expansion failures as diagnostics even when the
+    /// containing VC never reaches the solver.
+    pub fn first_explicit_unsupported(&self) -> Option<UnsupportedExpr> {
+        match self {
+            Expr::Unsupported {
+                reason,
+                description,
+                ..
+            } => Some(UnsupportedExpr {
+                reason: *reason,
+                description: description.clone(),
+            }),
+            Expr::Call { args, .. } => args.iter().find_map(|arg| arg.first_explicit_unsupported()),
+            Expr::Not(inner) | Expr::Load(inner) => inner.first_explicit_unsupported(),
+            Expr::And(items) | Expr::Or(items) => items
+                .iter()
+                .find_map(|item| item.first_explicit_unsupported()),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::Lt(a, b)
+            | Expr::Le(a, b)
+            | Expr::Gt(a, b)
+            | Expr::Ge(a, b)
+            | Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b)
+            | Expr::BitAnd(a, b)
+            | Expr::BitOr(a, b)
+            | Expr::BitXor(a, b)
+            | Expr::Shl(a, b)
+            | Expr::Shr(a, b) => a
+                .first_explicit_unsupported()
+                .or_else(|| b.first_explicit_unsupported()),
+            Expr::Ite { cond, then, els } => cond
+                .first_explicit_unsupported()
+                .or_else(|| then.first_explicit_unsupported())
+                .or_else(|| els.first_explicit_unsupported()),
+            Expr::Store { addr, value } => addr
+                .first_explicit_unsupported()
+                .or_else(|| value.first_explicit_unsupported()),
+            Expr::Forall { body, .. } | Expr::Exists { body, .. } => {
+                body.first_explicit_unsupported()
+            }
+            Expr::Phi(arms) => arms.iter().find_map(|(guard, value)| {
+                guard
+                    .first_explicit_unsupported()
+                    .or_else(|| value.first_explicit_unsupported())
+            }),
+            Expr::Bool(_) | Expr::Int(_) | Expr::Var(_) | Expr::Unknown { .. } => None,
         }
     }
 
@@ -254,7 +330,12 @@ impl Expr {
     /// quantifiers are unsupported in every configuration.
     pub fn first_unsupported(&self) -> Option<UnsupportedExpr> {
         match self {
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b) => {
                 if cfg!(feature = "solver-z3") {
                     a.first_unsupported().or_else(|| b.first_unsupported())
                 } else {
@@ -287,6 +368,10 @@ impl Expr {
                 description: "quantified expression".into(),
             }),
             Expr::Phi(_) => None,
+            Expr::Call { .. } => Some(UnsupportedExpr {
+                reason: IncompletenessReason::UnsupportedQuantifier,
+                description: "call expression was not expanded".into(),
+            }),
             Expr::Unsupported {
                 reason,
                 description,
@@ -359,6 +444,14 @@ impl Expr {
                 Box::new(a.substitute_vars(env)),
                 Box::new(b.substitute_vars(env)),
             ),
+            Expr::Mod(a, b) => Expr::Mod(
+                Box::new(a.substitute_vars(env)),
+                Box::new(b.substitute_vars(env)),
+            ),
+            Expr::Pow(a, b) => Expr::Pow(
+                Box::new(a.substitute_vars(env)),
+                Box::new(b.substitute_vars(env)),
+            ),
             Expr::BitAnd(a, b) => Expr::BitAnd(
                 Box::new(a.substitute_vars(env)),
                 Box::new(b.substitute_vars(env)),
@@ -404,6 +497,10 @@ impl Expr {
                     .map(|(g, v)| (g.substitute_vars(env), v.substitute_vars(env)))
                     .collect(),
             ),
+            Expr::Call { name, args } => Expr::Call {
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute_vars(env)).collect(),
+            },
             Expr::Bool(_) | Expr::Int(_) | Expr::Unsupported { .. } | Expr::Unknown { .. } => {
                 self.clone()
             }
@@ -500,6 +597,14 @@ pub struct Spec {
     pub loop_conditions: Vec<LocatedExpr>,
     #[serde(default)]
     pub loops: Vec<LoopInvariant>,
+    /// User-declared theory definitions, referenced from spec expressions
+    /// via `Expr::Call`.
+    #[serde(default)]
+    pub defs: Vec<crate::theory::Definition>,
+    /// Built-in theory sets to include (`math`, `physics`). Empty keeps
+    /// only `defs`.
+    #[serde(default)]
+    pub theories: Vec<String>,
     #[serde(default)]
     pub calls: BTreeMap<String, CallSummary>,
     #[serde(default = "default_source")]
@@ -517,9 +622,23 @@ impl Default for Spec {
             branch_conditions: Vec::new(),
             loop_conditions: Vec::new(),
             loops: Vec::new(),
+            defs: Vec::new(),
+            theories: Vec::new(),
             calls: BTreeMap::new(),
             source: AssumptionSource::UserContract,
         }
+    }
+}
+
+impl Spec {
+    /// Control-flow requirements the spec must declare, with satisfaction.
+    pub fn spec_coverage(&self, ir: &ProofIR) -> Vec<crate::SpecRequirement> {
+        crate::coverage::coverage(ir, self)
+    }
+
+    /// Required positions with no matching spec declaration.
+    pub fn check_coverage(&self, ir: &ProofIR) -> Vec<crate::SpecGap> {
+        crate::coverage::check_coverage(ir, self)
     }
 }
 

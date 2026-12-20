@@ -152,7 +152,12 @@ impl Z3Backend {
                     Err(SolverUnknownReason::TranslationFailure)
                 }
             }
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Mod(a, b)
+            | Expr::Pow(a, b) => {
                 let a = self.expr_to_z3(a, env)?;
                 let b = self.expr_to_z3(b, env)?;
                 if let (Some(a), Some(b)) = (a.as_int(), b.as_int()) {
@@ -161,6 +166,8 @@ impl Z3Backend {
                         Expr::Sub(..) => ast::Int::sub(&[a, b]),
                         Expr::Mul(..) => ast::Int::mul(&[a, b]),
                         Expr::Div(..) => a.div(&b),
+                        Expr::Mod(..) => a.modulo(&b),
+                        Expr::Pow(..) => a.power(&b),
                         _ => unreachable!(),
                     };
                     Ok(result.into())
@@ -170,7 +177,9 @@ impl Z3Backend {
                         Expr::Sub(..) => a.bvsub(&b),
                         Expr::Mul(..) => a.bvmul(&b),
                         Expr::Div(..) => a.bvudiv(&b),
-                        _ => unreachable!(),
+                        // Bit-vector modulo/power have no direct Z3 translation
+                        // in this fragment.
+                        _ => return Err(SolverUnknownReason::TranslationFailure),
                     };
                     Ok(result.into())
                 } else {
@@ -245,6 +254,8 @@ impl Z3Backend {
                 acc.ok_or(SolverUnknownReason::TranslationFailure)
             }
             Expr::Load(_) | Expr::Store { .. } => Err(SolverUnknownReason::TranslationFailure),
+            // Theory calls are expanded before a spec reaches the solver.
+            Expr::Call { .. } => Err(SolverUnknownReason::TranslationFailure),
             Expr::Forall { .. } | Expr::Exists { .. } => {
                 Err(SolverUnknownReason::TranslationFailure)
             }

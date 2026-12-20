@@ -21,7 +21,8 @@ pub mod bingraph;
 pub use bingraph::{BinFlag, BinPage, BinSymbolRow, BinaryGraph, ListOrder, NameMatch};
 pub use config::{
     DocGraphSection, ExtractConfig, HeaderLanguage, ProofConfig, ProofSettings, ProofSolver,
-    ReplayMode, DEFAULT_CONFIG_TOML, DEFAULT_PROOF_RLIMIT, DEFAULT_PROOF_TIMEOUT_MS,
+    ReplayMode, SourceSettings, DEFAULT_CONFIG_TOML, DEFAULT_PROOF_RLIMIT,
+    DEFAULT_PROOF_TIMEOUT_MS,
 };
 pub use docgraph::{open_doc_graph, SharedDocGraph};
 pub use orchestrator::{ExtractStats, Orchestrator};

@@ -57,8 +57,10 @@ table. Schema and defaults: [configuration.md](../configuration.md).
 
 `ignore::WalkBuilder`: hidden files skipped; `.gitignore` +
 `.git/info/exclude` (incl. parents) honored; `.codegraphignore` as a custom
-ignore layer. Post-filter: known extensions only; files ≥ 4 MiB or non-UTF-8
-skipped (counted in `ExtractStats.skipped`).
+ignore layer. `[source.<name>]` (`kind = "code"`) adds an extension whitelist
+(`include`), `glob` excludes, `root`, and overrides for `respect_ignore` /
+`skip_hidden` / `ignore_filename`. Post-filter: known extensions only; files
+≥ 4 MiB or non-UTF-8 skipped (counted in `ExtractStats.skipped`).
 
 ## Project config
 

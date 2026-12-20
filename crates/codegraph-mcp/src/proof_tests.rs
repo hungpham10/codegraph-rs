@@ -125,6 +125,24 @@ async fn proof(api: &GraphApi, root: &Utf8Path, claim: Value) -> Value {
     proof_with(api, root, json!({ "claim": claim })).await
 }
 
+async fn try_proof_with(
+    api: &GraphApi,
+    root: &Utf8Path,
+    args: Value,
+) -> std::result::Result<String, String> {
+    dispatch_with_api(
+        api,
+        root,
+        DetailLevel::Minimal,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_proof",
+        args,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 async fn proof_with(api: &GraphApi, root: &Utf8Path, args: Value) -> Value {
     let text = dispatch_with_api(
         api,
@@ -331,9 +349,150 @@ fn implication_spec_args() -> Value {
             "asserts": [{ "at": 4, "expr": { "kind": "ge", "args": [
                 { "kind": "var", "args": "x" },
                 { "kind": "int", "args": 1 }
-            ] } }]
+            ] } }],
+            // The entry flow calls `target`; an empty summary keeps the spec
+            // complete so the solver result is what the test observes.
+            "calls": { "target": {} }
         }
     })
+}
+
+#[tokio::test]
+async fn proof_config_theory_defs_expand_in_spec() {
+    let (api, _dir, root) = api_with_call().await;
+    // `double(x) = x + x`; pre `double(x) > 0` with x > 0 must not report an
+    // unexpanded call expression.
+    write_proof_config(
+        &root,
+        r#"
+[proof]
+solver = "none"
+
+[[proof.theory_defs]]
+name = "double"
+params = [{ name = "n", sort = { sort = "int", width = 32 } }]
+body = { kind = "add", args = [{ kind = "var", args = "n" }, { kind = "var", args = "n" }] }
+"#,
+    );
+    let out = proof_with(
+        &api,
+        &root,
+        json!({
+            "claim": { "kind": "Spec", "data": { "entry_id": A } },
+            "spec": {
+                "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+                "pre": [{ "kind": "gt", "args": [
+                    { "kind": "call", "args": { "name": "double", "args": [{ "kind": "var", "args": "x" }] } },
+                    { "kind": "int", "args": 0 }
+                ] }],
+                "asserts": [{ "at": 4, "expr": { "kind": "ge", "args": [
+                    { "kind": "var", "args": "x" },
+                    { "kind": "int", "args": 1 }
+                ] } }]
+            }
+        }),
+    )
+    .await;
+
+    assert!(
+        !out.to_string().contains("call expression was not expanded"),
+        "config theory definition must expand: {out}"
+    );
+    assert_eq!(out["spec"]["status"], "unknown");
+}
+
+#[tokio::test]
+async fn proof_theory_file_definitions_are_expanded() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(
+        &root,
+        r#"
+[proof]
+solver = "none"
+theory_files = ["theories/custom.theory"]
+"#,
+    );
+    let theories = root.join("theories");
+    std::fs::create_dir_all(theories.as_std_path()).unwrap();
+    std::fs::write(
+        theories.join("custom.theory").as_std_path(),
+        "def double(n) = n + n\ndef poly(x) = derivative(x^2 + 3 * x, x)\n",
+    )
+    .unwrap();
+
+    let out = proof_with(
+        &api,
+        &root,
+        json!({
+            "claim": { "kind": "Spec", "data": { "entry_id": A } },
+            "spec": {
+                "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+                "pre": [{ "kind": "gt", "args": [
+                    { "kind": "call", "args": { "name": "double", "args": [{ "kind": "var", "args": "x" }] } },
+                    { "kind": "int", "args": 0 }
+                ] }],
+                "asserts": [{ "at": 4, "expr": { "kind": "ge", "args": [
+                    { "kind": "call", "args": { "name": "poly", "args": [{ "kind": "var", "args": "x" }] } },
+                    { "kind": "int", "args": 3 }
+                ] } }]
+            }
+        }),
+    )
+    .await;
+
+    let text = out.to_string();
+    assert!(!text.contains("call expression was not expanded"), "{text}");
+    assert!(!text.contains("unknown theory definition"), "{text}");
+    // `poly` is a derivative call; an unsupported transform would surface its
+    // description instead of expanding to 2*x + 3.
+    assert!(!text.contains("derivative:"), "{text}");
+    assert_eq!(out["spec"]["status"], "unknown");
+}
+
+#[tokio::test]
+async fn proof_invalid_config_theory_is_rejected() {
+    let (api, _dir, root) = api_with_call().await;
+    // The config name is invalid even though the call supplies no spec.theories.
+    write_proof_config(
+        &root,
+        "[proof]\nsolver = \"none\"\ntheories = [\"maths\"]\n",
+    );
+    let err = try_proof_with(&api, &root, implication_spec_args())
+        .await
+        .expect_err("unknown configured theory must be rejected");
+    assert!(err.contains("unknown theory"), "{err}");
+}
+
+#[tokio::test]
+async fn proof_missing_theory_file_is_rejected() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(
+        &root,
+        r#"
+[proof]
+solver = "none"
+theory_files = ["theories/missing.theory"]
+"#,
+    );
+    let err = try_proof_with(&api, &root, implication_spec_args())
+        .await
+        .expect_err("missing theory file must be rejected");
+    assert!(err.contains("cannot read theory file"), "{err}");
+}
+
+#[tokio::test]
+async fn proof_unknown_theory_set_is_rejected() {
+    let (api, _dir, root) = api_with_call().await;
+    write_proof_config(&root, "[proof]\nsolver = \"none\"\n");
+    let mut args = implication_spec_args();
+    args["spec"]["theories"] = json!(["nope"]);
+    let err = try_proof_with(&api, &root, args)
+        .await
+        .expect_err("unknown theory set must be rejected");
+    assert!(
+        err.contains("unknown theory") || err.contains("invalid spec"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]
@@ -530,6 +689,7 @@ fn refuted_output(
             unsupported: vec![],
             assumptions: vec![],
             completeness: CompletenessReport::default(),
+            coverage: vec![],
         }),
         report: Some("report".into()),
     }

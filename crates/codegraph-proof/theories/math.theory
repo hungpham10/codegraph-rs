@@ -1,0 +1,17 @@
+# Default `math` theory set.
+#
+# Syntax: `def name(params) = expression` with infix arithmetic.
+# Operators: + - * / % ^, comparisons, && || !, =>, ite(c, a, b).
+# `derivative(f, x)` and `integral(f, x)` are expanded symbolically.
+
+def abs(x) = ite(x < 0, -x, x)
+
+def min(x, y) = ite(x < y, x, y)
+
+def max(x, y) = ite(x > y, x, y)
+
+# Pythagorean distance, squared.
+def dist2(x1, y1, x2, y2) = (x1 - x2)^2 + (y1 - y2)^2
+
+# Exact polynomial derivative, e.g. derivative(x^2 + 3*x, x) = 2*x + 3.
+def slope_of_square(x) = derivative(x^2, x)

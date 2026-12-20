@@ -35,7 +35,7 @@ cargo test --workspace   # toàn bộ, không dùng --lib để kết luận
 
 CI xử lý khi push tag `vX.Y.Z` (`.github/workflows/release.yml`):
 
-1. Build 5 target: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`.
+1. Build 3 target: `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`. `x86_64-unknown-linux-musl` bị bỏ vì Z3 archive chỉ có glibc; `x86_64-apple-darwin` (Intel) và `x86_64-unknown-linux-gnu` đã ngừng phát hành.
 2. Ký cosign (keyless, GitHub OIDC), đính `.sig` + `.crt`.
 3. Publish Homebrew tap, AUR, `.deb`/`.rpm`.
 

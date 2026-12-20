@@ -40,6 +40,34 @@ replay_mode = "off"           # sandbox replay of refuted obligations: off|polic
 - `solver_timeout` and `solver_unavailable` are `unknown` reasons, not failures of the code. Raise `solver_timeout_ms`/`solver_rlimit` or fix the build; do not call the property proven.
 - Even with Z3, an MCP-supplied `spec` carries `source: llmInferredModel` and is reported separately. Treat a speculation result as a hypothesis, and say which artifact (structural claim, spec VC, or real run) you actually verified.
 
+### Theories for spec expressions
+
+When a spec needs domain math (distance, energy, a polynomial invariant), define
+it once in a `.theory` file instead of restating the formula at each position.
+
+```text
+# theories/geometry.theory
+def dist2(x1, y1, x2, y2) = (x1 - x2)^2 + (y1 - y2)^2
+def slope_of_square(x) = derivative(x^2, x)
+```
+
+```toml
+[proof]
+theory_files = ["theories/geometry.theory"]
+```
+
+Reference a definition wherever an expression is accepted (`pre`, `post`,
+`asserts`, `branch_conditions`, `loop_conditions`, `loops[].invariant`) with
+`{"kind":"call","args":{"name":"…","args":[…]}}`. Definitions are expanded
+before validation. `derivative(f, x)` applies the sum, product, and power rules
+to the expanded body, so defined functions need no derivative declarations.
+
+Report the limits: the language is Boolean/integer arithmetic; division and
+modulo are rejected inside `derivative`; integral coefficients must divide
+evenly; quantifiers and arrays are unsupported, so `sorted`-style predicates
+stay `unknown` (`unsupported_quantifier`). Opaque functions cannot be
+differentiated. A failed expansion is an unsupported obligation — never a pass.
+
 ## Sandbox and Rhai
 
 Sandbox tuning lives in `[sandbox]` and can be overridden per call:
@@ -253,6 +281,29 @@ codegraph_graphcode_diff_simulate { "diff": "<unified diff>", "entry": "process_
 ```
 
 `delta.sequence_added` / `delta.sequence_removed` is the behavioral evidence. A pure arithmetic edit produces no delta, so do not claim a behavior change from an empty delta.
+
+## Common Pitfall: Test Files Polluting the Flow Graph
+
+**Symptom:** `codegraph_proof` returns `unknown` with `completeness.reasons: ["missing_symbol"]` even though the symbols exist in the index.
+
+**Cause:** Test files (`*_test.go`, `*_test.rs`, etc.) are indexed and contain mock implementations of interfaces. The extractor resolves interface calls to these mocks instead of the real implementations. The proof IR only sees the mock symbols, so the real symbol IDs are "missing" from the flow graph.
+
+**Fix:** Add a `.codegraphignore` file to the project root:
+
+```bash
+printf '%s\n' '*_test.go' >> .codegraphignore
+# Or for Rust:
+printf '%s\n' '*_test.rs' >> .codegraphignore
+```
+
+`>>` appends, so existing exclusions stay in place, and it creates the file
+when it is missing.
+
+Then re-index: `codegraph_index {}`
+
+This excludes test files from the flow graph so the proof tool sees the real implementations.
+
+---
 
 ## 6. Compose with pstack principles
 

@@ -9,6 +9,7 @@
 //! `SolverUnavailable` or a specific unsupported reason. `ProofChecker`
 //! attaches the Phase 6 solver and replaces those outcomes.
 
+use crate::coverage::coverage;
 use crate::ir::{CFGNodeKind, IncompletenessReason, ProofIR};
 use crate::spec::{Expr, Sort, Spec};
 use crate::vc::{
@@ -65,6 +66,24 @@ pub fn verify(ir: &ProofIR, spec: &Spec) -> SpecProof {
         executor.emit(VcKind::Uncaught, Expr::Bool(true), state.assumptions, at);
     }
 
+    // Surface expression-level failures (unknown definitions, failed calculus)
+    // as structural diagnostics even when no solver runs or no obligation reads
+    // the affected subexpression.
+    let mut explicit = Vec::new();
+    for vc in &executor.vcs {
+        if let Some(feature) = vc.goal.first_explicit_unsupported() {
+            explicit.push((feature, vc.at));
+        }
+        for assumption in &vc.assumptions {
+            if let Some(feature) = assumption.first_explicit_unsupported() {
+                explicit.push((feature, vc.at));
+            }
+        }
+    }
+    for (feature, at) in explicit {
+        executor.record(feature.reason, feature.description, at);
+    }
+
     let mut reasons: Vec<IncompletenessReason> =
         executor.unsupported.iter().map(|u| u.reason).collect();
     reasons.sort();
@@ -96,6 +115,7 @@ pub fn verify(ir: &ProofIR, spec: &Spec) -> SpecProof {
         outcomes: executor.outcomes,
         unsupported: executor.unsupported,
         assumptions,
+        coverage: coverage(ir, spec),
     }
 }
 
@@ -520,6 +540,15 @@ impl Executor<'_> {
             .iter()
             .find(|inv| inv.at as usize == pos)
             .cloned();
+        if invariant.is_none() {
+            // A valid loop without a declared invariant has no
+            // LoopInvariantEntry/Preserved/Exit obligations.
+            self.record(
+                IncompletenessReason::UnsupportedLoop,
+                format!("loop at chain position {pos} has no invariant"),
+                at,
+            );
+        }
 
         // Entry obligation: path_cond ⇒ invariant
         if let Some(inv) = &invariant {
@@ -615,7 +644,7 @@ impl Executor<'_> {
     }
 
     fn apply_updates(
-        &self,
+        &mut self,
         invariant: &crate::spec::LoopInvariant,
         pos: usize,
         mut state: State,
@@ -629,6 +658,10 @@ impl Executor<'_> {
         } else {
             for (var, expr) in &invariant.updates {
                 let value = expr.substitute_vars(&state.env);
+                if let Some(feature) = value.first_explicit_unsupported() {
+                    let at = self.node_ref(pos);
+                    self.record(feature.reason, feature.description, at);
+                }
                 state.env.insert(var.clone(), value);
             }
         }
@@ -1204,6 +1237,143 @@ mod tests {
     }
 
     #[test]
+    fn coverage_reports_missing_branch_and_loop_requirements() {
+        // IF_TRUE at pos 1 (no condition), LOOP at pos 3 (no condition, no invariant)
+        let flow = flow(
+            vec![
+                100,
+                MARKER_IF_TRUE,
+                0,
+                MARKER_BRANCH_END,
+                MARKER_LOOP,
+                0,
+                MARKER_LOOP_BACK,
+                MARKER_RETURN,
+            ],
+            vec![],
+            vec![],
+        );
+        let spec = Spec {
+            params: vec![Param {
+                name: "c".into(),
+                sort: Sort::Bool,
+            }],
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let coverage = proof.coverage.clone();
+        assert_eq!(coverage.len(), 3, "branch + loop + loop_invariant");
+        assert_eq!(coverage[0].kind, "branch");
+        assert_eq!(coverage[0].at, 1);
+        assert!(!coverage[0].satisfied);
+        assert_eq!(coverage[1].kind, "loop");
+        assert_eq!(coverage[1].at, 4);
+        assert!(!coverage[1].satisfied);
+        assert_eq!(coverage[2].kind, "loop_invariant");
+        assert_eq!(coverage[2].at, 4);
+        assert!(!coverage[2].satisfied);
+        // Missing conditions are still recorded as unsupported.
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::NoPredicate));
+        // Missing invariant is now explicit.
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::UnsupportedLoop
+                && u.description.contains("has no invariant")));
+    }
+
+    #[test]
+    fn coverage_satisfied_when_branch_and_loop_declared() {
+        let flow = flow(
+            vec![
+                100,
+                MARKER_IF_TRUE,
+                0,
+                MARKER_BRANCH_END,
+                MARKER_LOOP,
+                0,
+                MARKER_LOOP_BACK,
+                MARKER_RETURN,
+            ],
+            vec![],
+            vec![],
+        );
+        let spec = Spec {
+            params: vec![Param {
+                name: "c".into(),
+                sort: Sort::Bool,
+            }],
+            branch_conditions: vec![located(1, var("c"))],
+            loop_conditions: vec![located(4, var("c"))],
+            loops: vec![LoopInvariant {
+                at: 4,
+                invariant: var("c"),
+                decreases: None,
+                modified: vec![],
+                updates: vec![],
+            }],
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        assert!(proof.coverage.iter().all(|r| r.satisfied));
+        assert!(proof
+            .unsupported
+            .iter()
+            .all(|u| u.reason != IncompletenessReason::NoPredicate));
+    }
+
+    #[test]
+    fn check_coverage_reports_gaps_and_labels() {
+        let flow = flow(
+            vec![
+                100,
+                MARKER_IF_TRUE,
+                0,
+                MARKER_BRANCH_END,
+                MARKER_LOOP,
+                0,
+                MARKER_LOOP_BACK,
+                MARKER_RETURN,
+            ],
+            vec![(1, "x > 0"), (4, "i < n")],
+            vec![],
+        );
+        let ir = crate::ir::normalize_flow_result(&flow);
+        let spec = Spec {
+            params: vec![Param {
+                name: "c".into(),
+                sort: Sort::Bool,
+            }],
+            ..Spec::default()
+        };
+        let gaps = crate::coverage::check_coverage(&ir, &spec);
+        assert_eq!(gaps.len(), 3, "branch, loop, loop_invariant");
+        assert_eq!(gaps[0].kind, "branch");
+        assert_eq!(gaps[0].at, 1);
+        assert_eq!(gaps[0].label, "x > 0");
+        assert_eq!(gaps[1].kind, "loop");
+        assert_eq!(gaps[1].at, 4);
+        assert_eq!(gaps[1].label, "i < n");
+        assert_eq!(gaps[2].kind, "loop_invariant");
+        assert_eq!(gaps[2].reason, "missing loop invariant");
+        // Satisfied when the spec declares them.
+        let mut spec = spec;
+        spec.branch_conditions = vec![located(1, var("c"))];
+        spec.loop_conditions = vec![located(4, var("c"))];
+        spec.loops = vec![LoopInvariant {
+            at: 4,
+            invariant: var("c"),
+            decreases: None,
+            modified: vec![],
+            updates: vec![],
+        }];
+        assert!(crate::coverage::check_coverage(&ir, &spec).is_empty());
+    }
+
+    #[test]
     fn branch_uses_spec_predicate_and_splits_then_joins() {
         let flow = flow(
             vec![100, MARKER_IF_TRUE, 0, MARKER_BRANCH_END, MARKER_RETURN],
@@ -1231,6 +1401,42 @@ mod tests {
             .find(|vc| vc.kind == VcKind::BranchFalse)
             .unwrap();
         assert_eq!(false_vc.goal, Expr::Not(Box::new(var("c"))));
+    }
+
+    #[test]
+    fn coverage_reports_missing_switch_case_requirement() {
+        // SWITCH_START; SWITCH_CASE; SWITCH_END; SWITCH_CLOSE; RETURN
+        let flow = flow(
+            vec![
+                100,
+                MARKER_SWITCH_START,
+                MARKER_SWITCH_CASE,
+                MARKER_SWITCH_END,
+                MARKER_SWITCH_CLOSE,
+                MARKER_RETURN,
+            ],
+            vec![],
+            vec![],
+        );
+        let spec = Spec {
+            params: vec![Param {
+                name: "c".into(),
+                sort: Sort::Bool,
+            }],
+            ..Spec::default()
+        };
+        let proof = verify_flow(&flow, spec);
+        let switch_reqs: Vec<_> = proof
+            .coverage
+            .iter()
+            .filter(|r| r.kind == "switch_case")
+            .collect();
+        assert_eq!(switch_reqs.len(), 1);
+        assert_eq!(switch_reqs[0].at, 2);
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.reason == IncompletenessReason::NoPredicate));
     }
 
     #[test]

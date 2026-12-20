@@ -36,17 +36,19 @@ astro = true
 # C/C++ header handling
 # headers = "auto"   # "auto" (default), "c", or "cpp"
 
-# Walker filters (gitignore syntax)
-[walker]
-include = ["**/*"]
+# File-source filters (one table per source; the code indexer uses kind = "code")
+[source.repo]
+kind = "code"
+root = "."
+include = ["rs", "go"]          # kind=code: extension whitelist (no dots)
 exclude = [
-  ".git/**",
-  ".codegraph/**",
-  "target/**",
-  "node_modules/**",
-  "*.min.js",
-  "*.lock"
+  "**/*_test.go",
+  "vendor/**",
+  "*.min.js"
 ]
+respect_ignore = true           # honor .gitignore / .git/info/exclude
+skip_hidden = true              # skip dotfiles/dotdirs
+ignore_filename = ".codegraphignore"
 
 # Storage backend
 [storage]
@@ -135,16 +137,33 @@ Enable/disable individual language extractors. All 14 are enabled by default.
 - `"c"`: Force all `.h` as C
 - `"cpp"`: Force all `.h` as C++
 
-### `[walker]`
+### `[source.<name>]`
 
-Controls which files are indexed. Uses `ignore::WalkBuilder` (same syntax as `.gitignore`).
+Controls which files the indexer walks. One table per source; the code indexer
+uses the section whose `kind` is `"code"` (`kind` defaults to `code`). If several
+sections declare `kind = "code"`, the first one by table name wins and a warning
+is logged.
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `include` | `Vec<String>` | Patterns to include (default `["**/*"]`) |
-| `exclude` | `Vec<String>` | Patterns to exclude (default excludes `.git`, `.codegraph`, `target`, `node_modules`, `*.min.js`, `*.lock`) |
+| `kind` | String | `"code"` (default), `"document"`, or `"binary"`. Only `code` affects the code index today |
+| `root` | String | Directory to scan, relative to the project root (default `"."`). `.codegraphignore` is looked up from this root |
+| `include` | `Vec<String>` | `kind = "code"`: extension whitelist without dots (default `[]` = every known extension) |
+| `exclude` | `Vec<String>` | `glob` patterns matched against the path relative to `root` (empty = no excludes) |
+| `respect_ignore` | bool | Honor `.gitignore` / `.git/info/exclude` (default `true`) |
+| `skip_hidden` | bool | Skip dotfiles and dot-directories (default `true`) |
+| `ignore_filename` | String | Custom ignore filename, gitignore syntax (default `.codegraphignore`) |
 
-**Note**: Walker filters apply *before* language detection. Excluded files are never parsed.
+`include` and `exclude` apply *before* language detection: excluded files are
+never parsed. `.codegraphignore` is still honored independently and is the right
+place for per-developer exclusions. Invalid `exclude` globs are ignored. Omitting
+`root` uses the project root without a warning. A configured `root` that is not
+an existing directory logs a warning and falls back to the project root while
+keeping `include`, `exclude`, and the other overrides; the filters do not reset.
+An unknown `kind` logs a warning and falls back to the defaults.
+
+> The old `[walker]` table documented in earlier versions was never read by the
+> indexer. Use `[source.<name>]`.
 
 ### `[storage]`
 
@@ -304,16 +323,57 @@ Selects the solver used by `codegraph_proof` for specification obligations. The 
 | `solver` | `"none"` \| `"z3"` | `"none"` | Backend selection. `"z3"` requires a binary built with the `solver-z3` feature; without it the result stays `unknown` |
 | `solver_timeout_ms` | `u64` | `30000` | Per-query timeout; must be greater than 0 |
 | `solver_rlimit` | `u64` | `10000000` | Z3 resource limit; must be greater than 0 |
+| `theories` | array of strings | `["math", "physics"]` | Built-in theory sets available to spec expressions: `math` (`abs`, `min`, `max`, `dist2`) and `physics` (`kinetic_energy`, `momentum`, `photon_energy`, `hamiltonian`). An unknown set name is a configuration error |
+| `theory_defs` | array of tables | `[]` | User-authored definitions available to spec expressions. Each entry is `{ name, params = [{ name, sort }], body = <expr> }`; `<expr>` uses the spec expression shape `{ kind, args }`. A spec references a definition with `{ kind = "call", args = { name = "…", args = [ … ] } }`. Definitions are macro-expanded before validation; wrong arity or unknown names become unsupported obligations, never silent passes |
+| `theory_files` | array of strings | `[]` | `.theory` files parsed for definitions, relative to the project root. A missing file or a parse error is a configuration error. Definitions from files override built-ins and `theory_defs` of the same name; spec-level `defs` override both |
 | `replay_mode` | `"off"` \| `"policy"` \| `"guided"` \| `"auto"` | `"off"` | Sandbox replay of refuted spec obligations (Phase 7b). `"off"` keeps structural-only replay; `"policy"` runs the compiled entry under a uniform branch policy with configured mocks only; `"guided"` forces each recorded branch arm and synthesizes zero mocks for missing callees; `"auto"` = policy first, guided only on mixed polarity. `validated` carries `evidence: "unsteered"` or `"guided"` — guided only establishes lowered-CFG realizability, not runtime reachability. Loops/switch/try paths are never validated. Each replay costs one JIT compile (~tens of ms). Mocks for `policy` come from `[sandbox] mock_dirs` (default `sandbox/mocks/`, `*.rhai` files declaring `fn <name>(args) { ... }`); a `validated` verdict is relative to mock semantics — a wrong mock yields a wrong verdict. Also settable per call via the `replay_mode` argument of `codegraph_proof`, which takes precedence over this key |
 
-An unknown solver name or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
+An unknown solver name, an unknown theory set, or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
 
 ```toml
 [proof]
 solver = "z3"
 solver_timeout_ms = 30000
 solver_rlimit = 10000000
+theories = ["math", "physics"]
+theory_files = ["theories/geometry.theory"]
+
+# A definition the spec can reference by name, in structured form.
+[[proof.theory_defs]]
+name = "double"
+params = [{ name = "n", sort = { sort = "int", width = 32 } }]
+body = { kind = "add", args = [{ kind = "var", args = "n" }, { kind = "var", args = "n" }] }
 ```
+
+**`.theory` files.** Definitions are declarative data, loaded at runtime:
+
+```text
+# theories/geometry.theory
+def abs(x) = ite(x < 0, -x, x)
+def dist2(x1, y1, x2, y2) = (x1 - x2)^2 + (y1 - y2)^2
+def slope_of_square(x) = derivative(x^2, x)
+```
+
+The grammar is `def name(params) = expression`, with `#` comments. Operators, lowest to highest precedence:
+
+| Operators | Meaning |
+|---|---|
+| `=>` | implication (right-associative) |
+| `\|\|`, `&&` | boolean or, and |
+| `==`, `!=`, `<`, `<=`, `>`, `>=` | comparisons |
+| `+`, `-` | additive |
+| `*`, `/`, `%` | multiplicative, integer division, modulo |
+| `-`, `!` | unary minus, negation |
+| `^` | integer power (right-associative) |
+| `ite(c, a, b)`, `name(args...)` | conditional, definition call |
+
+Expressions use mathematical integers. `derivative(f, x)` expands the exact polynomial derivative (`derivative(x^2 + 3*x, x)` → `2*x + 3`); division and modulo are rejected because they are not polynomial operations. `integral(f, x)` returns an antiderivative only when every coefficient divides evenly (`integral(2*x, x)` → `x^2`); fractional coefficients are reported as unsupported. Both operators are compile-time rewrites — no calculus is trusted at solve time.
+
+The built-in `math` and `physics` sets ship as `.theory` files inside the binary. Disable them with `theories = []`.
+
+Sequence predicates such as `sorted` need quantifiers over array indices; quantifiers and arrays are outside the supported fragment (`unsupported_quantifier`), so those conditions stay `unknown` by design. Theories cover formulas expressible in Boolean and integer arithmetic.
+
+For how a `codegraph_proof` call references these definitions (`pre`, `post`, `asserts`, branch conditions, loop invariants), see [Theories in a spec](codegraph.md#theories-in-a-spec).
 
 **Release builds include Z3.** Official release archives, `.deb`/`.rpm`, AUR, and the Homebrew formula are built with `solver-z3`, which links a prebuilt libz3 statically — no system Z3 is needed on the build or user machine. Local builds keep Z3 out unless you pass the feature:
 

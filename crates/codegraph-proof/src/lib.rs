@@ -4,12 +4,14 @@
 //! `proved`, `refuted`, or `unknown` with evidence. `unknown` carries an explicit
 //! reason, so an incomplete exploration is never reported as a proof.
 
+pub mod coverage;
 pub mod ir;
 pub mod kernel;
 pub mod replay;
 pub mod solver;
 pub mod spec;
 pub mod symbolic;
+pub mod theory;
 pub mod vc;
 
 use codegraph_core::{Error, FlowResult, Result, TraceAction};
@@ -23,7 +25,11 @@ pub use replay::{
 };
 pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
-pub use vc::{SpecProof, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome, VerificationCondition};
+pub use theory::Definition;
+pub use vc::{
+    SpecGap, SpecProof, SpecRequirement, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome,
+    VerificationCondition,
+};
 
 /// Unified step kind for evidence paths.
 ///
@@ -361,7 +367,16 @@ impl ProofChecker {
         let file = input.file.clone().unwrap_or_default();
 
         // Spec verification is independent of the graph claim verdict.
-        let mut spec_proof = match (&input.spec, &input.claim) {
+        // Theory calls are macro-expanded before validation so the solver
+        // only sees the core expression fragment.
+        let expanded_spec = match &input.spec {
+            Some(spec) => Some(
+                theory::expand_spec(spec)
+                    .map_err(|e| Error::Invalid(format!("invalid spec: {e}")))?,
+            ),
+            None => None,
+        };
+        let mut spec_proof = match (&expanded_spec, &input.claim) {
             (Some(spec), _) => {
                 spec.validate(&ir)
                     .map_err(|e| Error::Invalid(format!("invalid spec: {e}")))?;
@@ -423,30 +438,33 @@ impl ProofChecker {
             }
             proof.outcomes.extend(children);
 
-            // Aggregate from obligation outcomes only. Structural records never
-            // influence the spec verdict.
+            // Aggregate obligation outcomes, but never let an incomplete
+            // exploration produce `Proved`: unsupported theory expansions,
+            // missing branch/loop predicates, and unsupported loop updates are
+            // recorded as unsupported features. A concrete refutation still
+            // wins, because it names a reachable failing path.
             let obligation_outcomes: Vec<ProofStatus> = proof.outcomes[..obligation_indices.len()]
                 .iter()
                 .map(|outcome| outcome.status)
                 .collect();
 
-            proof.status = if obligation_outcomes.is_empty() {
-                ProofStatus::Unknown
-            } else if obligation_outcomes
-                .iter()
-                .all(|s| *s == ProofStatus::Proved)
-            {
-                ProofStatus::Proved
-            } else if obligation_outcomes.contains(&ProofStatus::Refuted) {
+            proof.status = if obligation_outcomes.contains(&ProofStatus::Refuted) {
                 ProofStatus::Refuted
-            } else {
+            } else if obligation_outcomes.is_empty()
+                || !proof.unsupported.is_empty()
+                || !obligation_outcomes
+                    .iter()
+                    .all(|s| *s == ProofStatus::Proved)
+            {
                 ProofStatus::Unknown
+            } else {
+                ProofStatus::Proved
             };
         }
 
         // Attach replay results to refuted spec obligations.
-        if let Some(ref mut proof) = spec_proof {
-            replay::attach_to_spec_proof(proof, input.spec.as_ref().unwrap(), &ir, &file);
+        if let (Some(proof), Some(spec)) = (spec_proof.as_mut(), expanded_spec.as_ref()) {
+            replay::attach_to_spec_proof(proof, spec, &ir, &file);
         }
 
         // Spec-only check: no graph property to decide.
@@ -1084,6 +1102,87 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_branch_guard_keeps_spec_unknown() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_IF_TRUE,
+                0,
+                codegraph_core::MARKER_BRANCH_END,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![],
+        );
+        let spec = Spec {
+            branch_conditions: vec![LocatedExpr {
+                at: 1,
+                expr: Expr::Call {
+                    name: "nope".into(),
+                    args: vec![],
+                },
+                source: AssumptionSource::UserContract,
+            }],
+            post: vec![Expr::Bool(true)],
+            ..Spec::default()
+        };
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert_eq!(
+            proof.status,
+            ProofStatus::Unknown,
+            "an unsupported guard must not let a trivially true postcondition count as proved"
+        );
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.description.contains("unknown theory definition")));
+    }
+
+    #[test]
+    fn unsupported_loop_update_is_reported() {
+        let flow = flow_with_calls(
+            vec![
+                100,
+                codegraph_core::MARKER_LOOP,
+                0,
+                codegraph_core::MARKER_LOOP_BACK,
+                codegraph_core::MARKER_RETURN,
+            ],
+            vec![],
+        );
+        let spec = Spec {
+            loop_conditions: vec![LocatedExpr {
+                at: 1,
+                expr: Expr::Bool(true),
+                source: AssumptionSource::UserContract,
+            }],
+            loops: vec![LoopInvariant {
+                at: 1,
+                invariant: Expr::Bool(true),
+                decreases: None,
+                modified: vec![],
+                updates: vec![(
+                    "x".into(),
+                    Expr::Call {
+                        name: "nope".into(),
+                        args: vec![],
+                    },
+                )],
+            }],
+            post: vec![Expr::Bool(true)],
+            ..Spec::default()
+        };
+        let input = ProofInput::new(Claim::Spec { entry_id: 100 }).with_spec(spec);
+        let out = ProofChecker::new().check_with_flow(&input, &flow).unwrap();
+        let proof = out.spec.expect("spec proof");
+        assert!(proof
+            .unsupported
+            .iter()
+            .any(|u| u.description.contains("unknown theory definition")));
+    }
+
+    #[test]
     fn spec_missing_contract_is_reported() {
         let flow = flow_with_calls(
             vec![
@@ -1258,6 +1357,27 @@ mod tests {
             .unwrap()
             .spec
             .expect("spec proof")
+    }
+
+    #[test]
+    fn solver_handles_modulo_and_power() {
+        // x % 3 >= 0 holds for every integer; 2^3 == 8 is ground arithmetic.
+        let spec = spec_with_pre_and_assert(
+            Expr::Ge(
+                Box::new(Expr::Mod(Box::new(var("x")), Box::new(Expr::Int(3)))),
+                Box::new(Expr::Int(0)),
+            ),
+            Expr::Eq(
+                Box::new(Expr::Pow(Box::new(Expr::Int(2)), Box::new(Expr::Int(3)))),
+                Box::new(Expr::Int(8)),
+            ),
+        );
+        let proof = spec_only_check(spec);
+        if cfg!(feature = "solver-z3") {
+            assert_eq!(proof.status, ProofStatus::Proved);
+        } else {
+            assert_eq!(proof.status, ProofStatus::Unknown);
+        }
     }
 
     #[test]

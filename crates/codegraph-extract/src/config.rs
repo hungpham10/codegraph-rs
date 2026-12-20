@@ -1,6 +1,7 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use codegraph_source::DiskSource;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 
 use crate::languages::flows::FlowClassifier;
@@ -61,6 +62,10 @@ impl StorageKind {
 struct ConfigFile {
     #[serde(default)]
     languages: LanguagesSection,
+    /// File-source filters — bảng `[source.<name>]`. Index code dùng section
+    /// đầu tiên có `kind = "code"` (kind mặc định là `code`).
+    #[serde(default)]
+    source: BTreeMap<String, SourceSectionRaw>,
     /// Project extra effect rules — xét trước bảng default (override).
     /// Mỗi rule có thể khai báo `effect`, `marker`, hoặc cả hai (≥1 trong hai).
     /// Key `[[flow_rules]]` đã gộp vào `[[effect_rules]]` — key cũ bị bỏ qua +
@@ -91,6 +96,40 @@ struct ConfigFile {
     /// Proof solver configuration — `[proof]`.
     #[serde(default)]
     proof: ProofConfig,
+}
+
+/// Một bảng `[source.<name>]` trong `.codegraph/config.toml`.
+///
+/// Indexer code chọn section `kind = "code"` (kind mặc định); các kind khác
+/// (`document`, `binary`) được giữ chỗ cho dịch vụ tương ứng và bị bỏ qua ở
+/// đây. `include`/`exclude` diễn giải y hệt [`codegraph_source::SourceConfig`]:
+/// với `kind = "code"` thì `include` là **danh sách extension**, `exclude` là
+/// **glob** trên đường dẫn tương đối so với `root`.
+#[derive(Debug, Default, Deserialize)]
+struct SourceSectionRaw {
+    /// `"code"` (mặc định), `"document"`, hoặc `"binary"`.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Thư mục quét, tương đối so với project root (mặc định `"."`).
+    #[serde(default)]
+    root: Option<String>,
+    /// `kind = "code"`: whitelist extension, không dấu chấm. Rỗng = mọi
+    /// extension mà parser registry biết.
+    #[serde(default)]
+    include: Vec<String>,
+    /// Glob loại trừ (cú pháp `glob`, không phải gitignore) — áp lên path
+    /// tương đối so với `root`.
+    #[serde(default)]
+    exclude: Vec<String>,
+    /// Tôn trọng `.gitignore` / `.git/info/exclude` (mặc định `true`).
+    #[serde(default)]
+    respect_ignore: Option<bool>,
+    /// Bỏ qua file/thư mục ẩn (mặc định `true`).
+    #[serde(default)]
+    skip_hidden: Option<bool>,
+    /// Tên file ignore tuỳ biến (mặc định `.codegraphignore`).
+    #[serde(default)]
+    ignore_filename: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -227,6 +266,19 @@ pub struct ProofConfig {
     /// "off" | "policy" | "guided" | "auto". Absent = "off".
     #[serde(default)]
     pub replay_mode: Option<String>,
+    /// Built-in theory sets made available to spec expressions.
+    /// Absent = `["math", "physics"]`.
+    #[serde(default)]
+    pub theories: Option<Vec<String>>,
+    /// User-authored theory definitions, available when named in a spec.
+    /// Each entry is `{ name, params = [{name, sort}], body = <expr> }`
+    /// where `<expr>` uses the `{kind, args}` spec expression shape.
+    #[serde(default)]
+    pub theory_defs: Option<Vec<toml::Value>>,
+    /// `.theory` files parsed for definitions, relative to the project root.
+    /// The file syntax is `def name(params) = expression`.
+    #[serde(default)]
+    pub theory_files: Option<Vec<String>>,
 }
 
 /// Solver backend selection parsed from config.
@@ -285,13 +337,19 @@ pub const DEFAULT_PROOF_TIMEOUT_MS: u64 = 30_000;
 /// Default proof solver resource limit.
 pub const DEFAULT_PROOF_RLIMIT: u64 = 10_000_000;
 
-/// Resolved solver selection and limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Theory sets included when `[proof] theories` is absent.
+pub const DEFAULT_PROOF_THEORIES: &[&str] = &["math", "physics"];
+
+/// Resolved solver selection, limits, and theory definitions.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProofSettings {
     pub solver: ProofSolver,
     pub timeout_ms: u64,
     pub rlimit: u64,
     pub replay_mode: ReplayMode,
+    pub theories: Vec<String>,
+    pub theory_defs: Vec<toml::Value>,
+    pub theory_files: Vec<String>,
 }
 
 impl Default for ProofSettings {
@@ -301,6 +359,12 @@ impl Default for ProofSettings {
             timeout_ms: DEFAULT_PROOF_TIMEOUT_MS,
             rlimit: DEFAULT_PROOF_RLIMIT,
             replay_mode: ReplayMode::Off,
+            theories: DEFAULT_PROOF_THEORIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            theory_defs: Vec::new(),
+            theory_files: Vec::new(),
         }
     }
 }
@@ -327,11 +391,21 @@ impl ProofConfig {
             Some(raw) => ReplayMode::parse(raw)?,
             None => ReplayMode::Off,
         };
+        let theories = match &self.theories {
+            Some(list) => list.clone(),
+            None => DEFAULT_PROOF_THEORIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
         Ok(ProofSettings {
             solver,
             timeout_ms,
             rlimit,
             replay_mode,
+            theories,
+            theory_defs: self.theory_defs.clone().unwrap_or_default(),
+            theory_files: self.theory_files.clone().unwrap_or_default(),
         })
     }
 }
@@ -611,6 +685,8 @@ pub struct ExtractConfig {
     pub binary: BinaryConfig,
     /// Proof solver configuration — đọc từ `[proof]`.
     pub proof: ProofConfig,
+    /// Bộ lọc file walk — đọc từ `[source.<name>]` (section `kind = "code"`).
+    pub source: SourceSettings,
 }
 
 /// Storage backend đã parse từ `[storage]` trong config.
@@ -624,6 +700,24 @@ pub struct StorageConfig {
     pub repo_id: Option<u64>,
     /// Danh sách DSN shard cho backend RDBMS (shard = `repo_id % len`).
     pub dsns: Vec<String>,
+}
+
+/// File-walk settings đã resolve từ `[source.<name>]` (section `kind = "code"`).
+///
+/// `None` = "không override" — walker giữ default của
+/// [`codegraph_source::SourceConfig::for_kind`], nên config cũ/trống vẫn chạy
+/// y hệt trước đây.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceSettings {
+    /// Thư mục quét tương đối so với project root (`None` = project root).
+    pub root: Option<String>,
+    /// `kind = "code"`: whitelist extension (không dấu chấm). Rỗng = mọi extension.
+    pub include: Vec<String>,
+    /// Glob loại trừ trên path tương đối so với root quét.
+    pub exclude: Vec<String>,
+    pub respect_ignore: Option<bool>,
+    pub skip_hidden: Option<bool>,
+    pub ignore_filename: Option<String>,
 }
 
 /// Một file docs khớp glob `[docgraph] paths`: path + format override
@@ -654,8 +748,15 @@ impl ExtractConfig {
         let Ok(text) = String::from_utf8(bytes) else {
             return Self::default();
         };
-        let Ok(file) = toml::from_str::<ConfigFile>(&text) else {
-            return Self::default();
+        let file = match toml::from_str::<ConfigFile>(&text) {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!(
+                    "parse `{}` thất bại: {e} — dùng default (config bị bỏ qua toàn bộ)",
+                    codegraph_source::CONFIG_REL_PATH
+                );
+                return Self::default();
+            }
         };
         // Key `[[flow_rules]]` cũ đã gộp vào `[[effect_rules]]`.
         if text.contains("flow_rules") {
@@ -702,6 +803,7 @@ impl ExtractConfig {
             #[cfg(feature = "binary")]
             binary: file.binary.unwrap_or_default(),
             proof: file.proof,
+            source: resolve_source_settings(file.source),
         }
     }
 
@@ -996,6 +1098,60 @@ fn build_classifiers(raw: Vec<EffectRuleRaw>) -> (EffectClassifier, FlowClassifi
     )
 }
 
+/// Chọn section `[source.<name>]` cho index code và chuyển thành
+/// [`SourceSettings`].
+///
+/// - `kind` thiếu → coi là `code` (giữ config tối giản chạy được).
+/// - Nhiều section `kind = "code"` → cảnh báo, lấy section đầu theo tên
+///   (`BTreeMap` cho thứ tự ổn định).
+/// - `kind` lạ → cảnh báo + bỏ qua section; `root = "."` được chuẩn hoá về
+///   `None` để walker dùng thẳng project root.
+fn resolve_source_settings(sections: BTreeMap<String, SourceSectionRaw>) -> SourceSettings {
+    let mut chosen: Option<(String, SourceSectionRaw)> = None;
+    for (name, raw) in sections {
+        let kind = raw
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or("code")
+            .to_ascii_lowercase();
+        match kind.as_str() {
+            "code" => match chosen.as_ref().map(|(n, _)| n.clone()) {
+                Some(first) => tracing::warn!(
+                    "[source.{name}] bị bỏ qua — đã dùng [source.{first}] (kind=code); \
+                     chỉ một section code được hỗ trợ"
+                ),
+                None => chosen = Some((name, raw)),
+            },
+            // Các kind khác thuộc dịch vụ khác — không phải lỗi ở đường index code.
+            "document" | "binary" => {}
+            other => tracing::warn!(
+                "[source.{name}] kind `{other}` không hợp lệ — bỏ qua \
+                 (hợp lệ: code | document | binary)"
+            ),
+        }
+    }
+
+    let Some((_, raw)) = chosen else {
+        return SourceSettings::default();
+    };
+    SourceSettings {
+        root: raw
+            .root
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty() && r != "."),
+        include: raw.include,
+        exclude: raw.exclude,
+        respect_ignore: raw.respect_ignore,
+        skip_hidden: raw.skip_hidden,
+        ignore_filename: raw
+            .ignore_filename
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty()),
+    }
+}
+
 fn parse_header_language(raw: Option<&str>) -> HeaderLanguage {
     match raw.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
         "c" => HeaderLanguage::C,
@@ -1051,6 +1207,20 @@ headers = "auto"
 # [[effect_rules]]
 # call = { prefix = "db." }
 # effect = "sql_query"
+
+# File-source filters — bảng `[source.<name>]`. Index code dùng section có
+# `kind = "code"` (mặc định). `include` với kind=code là **danh sách extension**
+# (không dấu chấm), `exclude` là **glob** trên path tương đối so với `root`.
+# Mặc định cả hai rỗng = index mọi file mà parser registry biết.
+# Bỏ comment header + các key cần dùng:
+# [source.repo]
+# kind = "code"
+# root = "."                  # quét thư mục con thay vì toàn project
+# include = ["rs", "go"]      # kind=code: chỉ các extension này
+# exclude = ["**/*_test.go", "vendor/**"]
+# respect_ignore = true       # tôn trọng .gitignore / .git/info/exclude
+# skip_hidden = true          # bỏ file/thư mục ẩn
+# ignore_filename = ".codegraphignore"
 
 [storage]
 # Backend lưu index: "sqlite", "lmdb", "redis", "memory", "postgres", hoặc "mysql".
@@ -1354,6 +1524,61 @@ headers = "cpp"
             parse_header_language(cfg.languages.headers.as_deref()),
             HeaderLanguage::Cpp
         );
+    }
+
+    /// `[source.repo]` phải được deserialize (trước đây serde bỏ qua cả bảng)
+    /// và `root = "."` chuẩn hoá về `None`.
+    #[test]
+    fn parse_source_section() {
+        let fx = CfgFixture::with_config(
+            r#"
+[source.repo]
+kind = "code"
+root = "."
+include = ["go"]
+exclude = ["**/*_test.go"]
+respect_ignore = false
+skip_hidden = false
+ignore_filename = ".myignore"
+"#,
+        );
+        let src = fx.load().source;
+        assert_eq!(src.root, None);
+        assert_eq!(src.include, vec!["go"]);
+        assert_eq!(src.exclude, vec!["**/*_test.go"]);
+        assert_eq!(src.respect_ignore, Some(false));
+        assert_eq!(src.skip_hidden, Some(false));
+        assert_eq!(src.ignore_filename.as_deref(), Some(".myignore"));
+    }
+
+    /// Section không phải `kind = "code"` không được chọn → giữ default (không
+    /// lọc), để `[source.docs]`/`[source.release]` không vô tình đổi walk code.
+    #[test]
+    fn source_section_non_code_is_ignored() {
+        let fx = CfgFixture::with_config(
+            r#"
+[source.docs]
+kind = "document"
+root = "docs"
+exclude = ["**/*.json"]
+"#,
+        );
+        assert_eq!(fx.load().source, SourceSettings::default());
+    }
+
+    /// Thiếu `kind` → coi là code; `root` giữ nguyên chuỗi tương đối.
+    #[test]
+    fn source_section_defaults_to_code() {
+        let fx = CfgFixture::with_config(
+            r#"
+[source.repo]
+root = "internal"
+include = ["rs"]
+"#,
+        );
+        let src = fx.load().source;
+        assert_eq!(src.root.as_deref(), Some("internal"));
+        assert_eq!(src.include, vec!["rs"]);
     }
 
     #[test]
@@ -1747,6 +1972,46 @@ marker = "try_start"
         assert_eq!(settings.solver, ProofSolver::None);
         assert_eq!(settings.timeout_ms, DEFAULT_PROOF_TIMEOUT_MS);
         assert_eq!(settings.rlimit, DEFAULT_PROOF_RLIMIT);
+    }
+
+    #[test]
+    fn proof_theories_default_to_math_and_physics() {
+        let fx = CfgFixture::without_config();
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.theories, vec!["math", "physics"]);
+        assert!(settings.theory_defs.is_empty());
+    }
+
+    #[test]
+    fn proof_reads_theory_files() {
+        let fx = CfgFixture::with_config(
+            r#"
+[proof]
+theory_files = ["theories/custom.theory"]
+"#,
+        );
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.theory_files, vec!["theories/custom.theory"]);
+    }
+
+    #[test]
+    fn proof_reads_theories_and_theory_defs() {
+        let fx = CfgFixture::with_config(
+            r#"
+[proof]
+theories = ["math"]
+
+[[proof.theory_defs]]
+name = "double"
+params = [{ name = "n", sort = { sort = "int", width = 32 } }]
+body = { kind = "add", args = [{ kind = "var", args = "n" }, { kind = "var", args = "n" }] }
+"#,
+        );
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.theories, vec!["math"]);
+        assert_eq!(settings.theory_defs.len(), 1);
+        let def = &settings.theory_defs[0];
+        assert_eq!(def.get("name").and_then(|v| v.as_str()), Some("double"));
     }
 
     #[test]

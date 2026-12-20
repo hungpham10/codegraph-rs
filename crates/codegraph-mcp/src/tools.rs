@@ -176,7 +176,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 },
                 "spec": {
                     "type": "object",
-                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}], loop_conditions:[{at,expr}], loops:[...], calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}}. Expressions use {kind,args}. Spec results are reported separately from the graph claim; Phases 4-5 return unknown."
+                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}] (one per IF_TRUE and SWITCH_CASE chain position), loop_conditions:[{at,expr}] (one per LOOP with a matching LOOP_BACK), loops:[{at,invariant,decreases?,modified?,updates?}] (one per LOOP), calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}, theories:[math|physics], defs:[{name,params,body}]}. Expressions use {kind,args}. A spec result carries coverage: one entry per required control-flow position with satisfied flag. [proof] theories/theory_defs in .codegraph/config.toml supply defaults; theory calls (kind=call with name and args) are macro-expanded before validation; [proof] theory_files adds .theory files with `def name(params) = expression` notation. Spec results are reported separately from the graph claim; without a solver they stay unknown."
                 },
                 "budget": { "type": "object", "properties": {
                     "max_states": { "type": "integer" },
@@ -770,6 +770,23 @@ pub async fn dispatch_with_api(
             let settings = codegraph_extract::ExtractConfig::load(root)
                 .proof_settings()
                 .map_err(Error::Invalid)?;
+            // `[proof] theories` only selects built-in sets; reject a name
+            // that cannot resolve instead of silently ignoring it when the
+            // call supplies its own `spec.theories`.
+            let available: Vec<&str> = codegraph_proof::theory::builtin_sources()
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            if let Some(unknown) = settings
+                .theories
+                .iter()
+                .find(|theory| !available.contains(&theory.as_str()))
+            {
+                return Err(Error::Invalid(format!(
+                    "unknown theory {unknown:?} in [proof] theories; available built-in sets: {}",
+                    available.join(", ")
+                )));
+            }
             // Per-call replay_mode overrides the configured [proof] mode for
             // this call only; absent means the config value applies.
             let replay_mode = match args.get("replay_mode") {
@@ -781,8 +798,37 @@ pub async fn dispatch_with_api(
                     codegraph_extract::ReplayMode::parse(raw).map_err(Error::Invalid)?
                 }
             };
-            let input: codegraph_proof::ProofInput = serde_json::from_value(args)
+            let mut input: codegraph_proof::ProofInput = serde_json::from_value(args)
                 .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
+            // Config supplies the default theory sets and user-authored
+            // definitions; a spec may still override them per call.
+            if let Some(spec) = input.spec.as_mut() {
+                if spec.theories.is_empty() {
+                    spec.theories = settings.theories.clone();
+                }
+                let mut defs = Vec::with_capacity(
+                    settings.theory_defs.len() + settings.theory_files.len() + spec.defs.len(),
+                );
+                for value in &settings.theory_defs {
+                    let definition: codegraph_proof::Definition = value
+                        .clone()
+                        .try_into()
+                        .map_err(|e| Error::Invalid(format!("invalid [proof] theory_defs: {e}")))?;
+                    defs.push(definition);
+                }
+                for path in &settings.theory_files {
+                    let full = root.join(path);
+                    let source = std::fs::read_to_string(full.as_std_path()).map_err(|e| {
+                        Error::Invalid(format!("cannot read theory file {path}: {e}"))
+                    })?;
+                    let parsed = codegraph_proof::theory::parse_theory(&source).map_err(|e| {
+                        Error::Invalid(format!("invalid theory file {path}: {}", e.message))
+                    })?;
+                    defs.extend(parsed);
+                }
+                defs.extend(spec.defs.iter().cloned());
+                spec.defs = defs;
+            }
             let selection = match settings.solver {
                 codegraph_extract::ProofSolver::None => codegraph_proof::SolverSelection::None,
                 codegraph_extract::ProofSolver::Z3 => codegraph_proof::SolverSelection::Z3,
