@@ -349,7 +349,10 @@ fn implication_spec_args() -> Value {
             "asserts": [{ "at": 4, "expr": { "kind": "ge", "args": [
                 { "kind": "var", "args": "x" },
                 { "kind": "int", "args": 1 }
-            ] } }]
+            ] } }],
+            // The entry flow calls `target`; an empty summary keeps the spec
+            // complete so the solver result is what the test observes.
+            "calls": { "target": {} }
         }
     })
 }
