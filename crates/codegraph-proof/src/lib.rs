@@ -4,12 +4,14 @@
 //! `proved`, `refuted`, or `unknown` with evidence. `unknown` carries an explicit
 //! reason, so an incomplete exploration is never reported as a proof.
 
+pub mod coverage;
 pub mod ir;
 pub mod kernel;
 pub mod replay;
 pub mod solver;
 pub mod spec;
 pub mod symbolic;
+pub mod theory;
 pub mod vc;
 
 use codegraph_core::{Error, FlowResult, Result, TraceAction};
@@ -23,7 +25,11 @@ pub use replay::{
 };
 pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
-pub use vc::{SpecProof, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome, VerificationCondition};
+pub use theory::Definition;
+pub use vc::{
+    SpecGap, SpecProof, SpecRequirement, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome,
+    VerificationCondition,
+};
 
 /// Unified step kind for evidence paths.
 ///
@@ -361,7 +367,16 @@ impl ProofChecker {
         let file = input.file.clone().unwrap_or_default();
 
         // Spec verification is independent of the graph claim verdict.
-        let mut spec_proof = match (&input.spec, &input.claim) {
+        // Theory calls are macro-expanded before validation so the solver
+        // only sees the core expression fragment.
+        let expanded_spec = match &input.spec {
+            Some(spec) => Some(
+                theory::expand_spec(spec)
+                    .map_err(|e| Error::Invalid(format!("invalid spec: {e}")))?,
+            ),
+            None => None,
+        };
+        let mut spec_proof = match (&expanded_spec, &input.claim) {
             (Some(spec), _) => {
                 spec.validate(&ir)
                     .map_err(|e| Error::Invalid(format!("invalid spec: {e}")))?;
@@ -445,8 +460,8 @@ impl ProofChecker {
         }
 
         // Attach replay results to refuted spec obligations.
-        if let Some(ref mut proof) = spec_proof {
-            replay::attach_to_spec_proof(proof, input.spec.as_ref().unwrap(), &ir, &file);
+        if let (Some(proof), Some(spec)) = (spec_proof.as_mut(), expanded_spec.as_ref()) {
+            replay::attach_to_spec_proof(proof, spec, &ir, &file);
         }
 
         // Spec-only check: no graph property to decide.

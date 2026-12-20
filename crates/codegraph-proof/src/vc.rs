@@ -121,6 +121,32 @@ pub struct VerificationCondition {
     pub source: AssumptionSource,
 }
 
+/// Requirement for one control-flow position that a spec must declare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecRequirement {
+    /// `"branch"`, `"switch_case"`, `"loop"`, or `"loop_invariant"`.
+    pub kind: String,
+    /// Chain position the requirement is keyed on.
+    pub at: u32,
+    /// Source trigger text (e.g. `x > 0`) when recorded.
+    pub label: String,
+    /// Whether the spec declared an entry for this position.
+    pub satisfied: bool,
+}
+
+/// A required position with no matching spec declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecGap {
+    /// Requirement kind, as in [`SpecRequirement::kind`].
+    pub kind: String,
+    /// Chain position.
+    pub at: u32,
+    /// Source trigger text (e.g. `x > 0`) when recorded.
+    pub label: String,
+    /// Human-readable reason for the gap.
+    pub reason: String,
+}
+
 /// An unsupported constructs occurrence with its location and reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsupportedFeature {
@@ -196,4 +222,8 @@ pub struct SpecProof {
     #[serde(default)]
     pub assumptions: Vec<Assumption>,
     pub completeness: CompletenessReport,
+    /// Control-flow positions the spec must declare conditions or invariants
+    /// for, with their satisfaction status.
+    #[serde(default)]
+    pub coverage: Vec<SpecRequirement>,
 }

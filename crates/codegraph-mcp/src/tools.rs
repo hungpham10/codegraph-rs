@@ -176,7 +176,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 },
                 "spec": {
                     "type": "object",
-                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}], loop_conditions:[{at,expr}], loops:[...], calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}}. Expressions use {kind,args}. Spec results are reported separately from the graph claim; Phases 4-5 return unknown."
+                    "description": "Optional functional specification: {params:[{name,sort}], pre:[expr], post:[expr], asserts:[{at,expr}], branch_conditions:[{at,expr}] (one per IF_TRUE and SWITCH_CASE chain position), loop_conditions:[{at,expr}] (one per LOOP with a matching LOOP_BACK), loops:[{at,invariant,decreases?,modified?,updates?}] (one per LOOP), calls:{name:{params,pre,post,effects,modifies,may_throw,throws}}, theories:[math|physics], defs:[{name,params,body}]}. Expressions use {kind,args}. A spec result carries coverage: one entry per required control-flow position with satisfied flag. [proof] theories/theory_defs in .codegraph/config.toml supply defaults; theory calls (kind=call with name and args) are macro-expanded before validation. Spec results are reported separately from the graph claim; without a solver they stay unknown."
                 },
                 "budget": { "type": "object", "properties": {
                     "max_states": { "type": "integer" },
@@ -781,8 +781,25 @@ pub async fn dispatch_with_api(
                     codegraph_extract::ReplayMode::parse(raw).map_err(Error::Invalid)?
                 }
             };
-            let input: codegraph_proof::ProofInput = serde_json::from_value(args)
+            let mut input: codegraph_proof::ProofInput = serde_json::from_value(args)
                 .map_err(|e| Error::Invalid(format!("invalid proof input: {e}")))?;
+            // Config supplies the default theory sets and user-authored
+            // definitions; a spec may still override them per call.
+            if let Some(spec) = input.spec.as_mut() {
+                if spec.theories.is_empty() {
+                    spec.theories = settings.theories.clone();
+                }
+                let mut defs = Vec::with_capacity(settings.theory_defs.len() + spec.defs.len());
+                for value in &settings.theory_defs {
+                    let definition: codegraph_proof::Definition = value
+                        .clone()
+                        .try_into()
+                        .map_err(|e| Error::Invalid(format!("invalid [proof] theory_defs: {e}")))?;
+                    defs.push(definition);
+                }
+                defs.extend(spec.defs.iter().cloned());
+                spec.defs = defs;
+            }
             let selection = match settings.solver {
                 codegraph_extract::ProofSolver::None => codegraph_proof::SolverSelection::None,
                 codegraph_extract::ProofSolver::Z3 => codegraph_proof::SolverSelection::Z3,

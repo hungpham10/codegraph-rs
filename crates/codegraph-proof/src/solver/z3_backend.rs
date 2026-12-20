@@ -245,6 +245,8 @@ impl Z3Backend {
                 acc.ok_or(SolverUnknownReason::TranslationFailure)
             }
             Expr::Load(_) | Expr::Store { .. } => Err(SolverUnknownReason::TranslationFailure),
+            // Theory calls are expanded before a spec reaches the solver.
+            Expr::Call { .. } => Err(SolverUnknownReason::TranslationFailure),
             Expr::Forall { .. } | Expr::Exists { .. } => {
                 Err(SolverUnknownReason::TranslationFailure)
             }

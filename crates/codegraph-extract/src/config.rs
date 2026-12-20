@@ -266,6 +266,15 @@ pub struct ProofConfig {
     /// "off" | "policy" | "guided" | "auto". Absent = "off".
     #[serde(default)]
     pub replay_mode: Option<String>,
+    /// Built-in theory sets made available to spec expressions.
+    /// Absent = `["math", "physics"]`.
+    #[serde(default)]
+    pub theories: Option<Vec<String>>,
+    /// User-authored theory definitions, available when named in a spec.
+    /// Each entry is `{ name, params = [{name, sort}], body = <expr> }`
+    /// where `<expr>` uses the `{kind, args}` spec expression shape.
+    #[serde(default)]
+    pub theory_defs: Option<Vec<toml::Value>>,
 }
 
 /// Solver backend selection parsed from config.
@@ -324,13 +333,18 @@ pub const DEFAULT_PROOF_TIMEOUT_MS: u64 = 30_000;
 /// Default proof solver resource limit.
 pub const DEFAULT_PROOF_RLIMIT: u64 = 10_000_000;
 
-/// Resolved solver selection and limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Theory sets included when `[proof] theories` is absent.
+pub const DEFAULT_PROOF_THEORIES: &[&str] = &["math", "physics"];
+
+/// Resolved solver selection, limits, and theory definitions.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProofSettings {
     pub solver: ProofSolver,
     pub timeout_ms: u64,
     pub rlimit: u64,
     pub replay_mode: ReplayMode,
+    pub theories: Vec<String>,
+    pub theory_defs: Vec<toml::Value>,
 }
 
 impl Default for ProofSettings {
@@ -340,6 +354,11 @@ impl Default for ProofSettings {
             timeout_ms: DEFAULT_PROOF_TIMEOUT_MS,
             rlimit: DEFAULT_PROOF_RLIMIT,
             replay_mode: ReplayMode::Off,
+            theories: DEFAULT_PROOF_THEORIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            theory_defs: Vec::new(),
         }
     }
 }
@@ -366,11 +385,20 @@ impl ProofConfig {
             Some(raw) => ReplayMode::parse(raw)?,
             None => ReplayMode::Off,
         };
+        let theories = match &self.theories {
+            Some(list) => list.clone(),
+            None => DEFAULT_PROOF_THEORIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
         Ok(ProofSettings {
             solver,
             timeout_ms,
             rlimit,
             replay_mode,
+            theories,
+            theory_defs: self.theory_defs.clone().unwrap_or_default(),
         })
     }
 }
@@ -1937,6 +1965,34 @@ marker = "try_start"
         assert_eq!(settings.solver, ProofSolver::None);
         assert_eq!(settings.timeout_ms, DEFAULT_PROOF_TIMEOUT_MS);
         assert_eq!(settings.rlimit, DEFAULT_PROOF_RLIMIT);
+    }
+
+    #[test]
+    fn proof_theories_default_to_math_and_physics() {
+        let fx = CfgFixture::without_config();
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.theories, vec!["math", "physics"]);
+        assert!(settings.theory_defs.is_empty());
+    }
+
+    #[test]
+    fn proof_reads_theories_and_theory_defs() {
+        let fx = CfgFixture::with_config(
+            r#"
+[proof]
+theories = ["math"]
+
+[[proof.theory_defs]]
+name = "double"
+params = [{ name = "n", sort = { sort = "int", width = 32 } }]
+body = { kind = "add", args = [{ kind = "var", args = "n" }, { kind = "var", args = "n" }] }
+"#,
+        );
+        let settings = ExtractConfig::load(fx.root()).proof_settings().unwrap();
+        assert_eq!(settings.theories, vec!["math"]);
+        assert_eq!(settings.theory_defs.len(), 1);
+        let def = &settings.theory_defs[0];
+        assert_eq!(def.get("name").and_then(|v| v.as_str()), Some("double"));
     }
 
     #[test]

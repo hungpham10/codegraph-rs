@@ -321,16 +321,27 @@ Selects the solver used by `codegraph_proof` for specification obligations. The 
 | `solver` | `"none"` \| `"z3"` | `"none"` | Backend selection. `"z3"` requires a binary built with the `solver-z3` feature; without it the result stays `unknown` |
 | `solver_timeout_ms` | `u64` | `30000` | Per-query timeout; must be greater than 0 |
 | `solver_rlimit` | `u64` | `10000000` | Z3 resource limit; must be greater than 0 |
+| `theories` | array of strings | `["math", "physics"]` | Built-in theory sets available to spec expressions: `math` (`abs`, `min`, `max`, `dist2`) and `physics` (`kinetic_energy`, `momentum`, `photon_energy`, `hamiltonian`). An unknown set name is a configuration error |
+| `theory_defs` | array of tables | `[]` | User-authored definitions available to spec expressions. Each entry is `{ name, params = [{ name, sort }], body = <expr> }`; `<expr>` uses the spec expression shape `{ kind, args }`. A spec references a definition with `{ kind = "call", args = { name = "…", args = [ … ] } }`. Definitions are macro-expanded before validation; wrong arity or unknown names become unsupported obligations, never silent passes |
 | `replay_mode` | `"off"` \| `"policy"` \| `"guided"` \| `"auto"` | `"off"` | Sandbox replay of refuted spec obligations (Phase 7b). `"off"` keeps structural-only replay; `"policy"` runs the compiled entry under a uniform branch policy with configured mocks only; `"guided"` forces each recorded branch arm and synthesizes zero mocks for missing callees; `"auto"` = policy first, guided only on mixed polarity. `validated` carries `evidence: "unsteered"` or `"guided"` — guided only establishes lowered-CFG realizability, not runtime reachability. Loops/switch/try paths are never validated. Each replay costs one JIT compile (~tens of ms). Mocks for `policy` come from `[sandbox] mock_dirs` (default `sandbox/mocks/`, `*.rhai` files declaring `fn <name>(args) { ... }`); a `validated` verdict is relative to mock semantics — a wrong mock yields a wrong verdict. Also settable per call via the `replay_mode` argument of `codegraph_proof`, which takes precedence over this key |
 
-An unknown solver name or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
+An unknown solver name, an unknown theory set, or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
 
 ```toml
 [proof]
 solver = "z3"
 solver_timeout_ms = 30000
 solver_rlimit = 10000000
+theories = ["math", "physics"]
+
+# A definition the spec can reference by name.
+[[proof.theory_defs]]
+name = "double"
+params = [{ name = "n", sort = { sort = "int", width = 32 } }]
+body = { kind = "add", args = [{ kind = "var", args = "n" }, { kind = "var", args = "n" }] }
 ```
+
+Sequence predicates such as `sorted` need quantifiers over array indices; quantifiers and arrays are outside the supported fragment (`unsupported_quantifier`), so those conditions stay `unknown` by design. Theories cover formulas expressible in Boolean and integer arithmetic.
 
 **Release builds include Z3.** Official release archives, `.deb`/`.rpm`, AUR, and the Homebrew formula are built with `solver-z3`, which links a prebuilt libz3 statically — no system Z3 is needed on the build or user machine. Local builds keep Z3 out unless you pass the feature:
 

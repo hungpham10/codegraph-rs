@@ -119,6 +119,11 @@ pub enum Expr {
     },
     /// Guarded merge produced by the Phase 5 symbolic executor.
     Phi(Vec<(Expr, Expr)>),
+    /// Reference to a named theory definition (see `theory.rs`).
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
     /// Explicitly unsupported construct with its provenance.
     Unsupported {
         reason: IncompletenessReason,
@@ -243,6 +248,9 @@ impl Expr {
                 }
                 Ok(acc)
             }
+            // A Call is only meaningful before theory expansion; after
+            // expansion no Call remains in a spec expression.
+            Expr::Call { .. } => Ok(Sort::Unknown),
             Expr::Unsupported { sort, .. } | Expr::Unknown { sort } => Ok(*sort),
         }
     }
@@ -287,6 +295,10 @@ impl Expr {
                 description: "quantified expression".into(),
             }),
             Expr::Phi(_) => None,
+            Expr::Call { .. } => Some(UnsupportedExpr {
+                reason: IncompletenessReason::UnsupportedQuantifier,
+                description: "call expression was not expanded".into(),
+            }),
             Expr::Unsupported {
                 reason,
                 description,
@@ -404,6 +416,10 @@ impl Expr {
                     .map(|(g, v)| (g.substitute_vars(env), v.substitute_vars(env)))
                     .collect(),
             ),
+            Expr::Call { name, args } => Expr::Call {
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute_vars(env)).collect(),
+            },
             Expr::Bool(_) | Expr::Int(_) | Expr::Unsupported { .. } | Expr::Unknown { .. } => {
                 self.clone()
             }
@@ -500,6 +516,14 @@ pub struct Spec {
     pub loop_conditions: Vec<LocatedExpr>,
     #[serde(default)]
     pub loops: Vec<LoopInvariant>,
+    /// User-declared theory definitions, referenced from spec expressions
+    /// via `Expr::Call`.
+    #[serde(default)]
+    pub defs: Vec<crate::theory::Definition>,
+    /// Built-in theory sets to include (`math`, `physics`). Empty keeps
+    /// only `defs`.
+    #[serde(default)]
+    pub theories: Vec<String>,
     #[serde(default)]
     pub calls: BTreeMap<String, CallSummary>,
     #[serde(default = "default_source")]
@@ -517,9 +541,23 @@ impl Default for Spec {
             branch_conditions: Vec::new(),
             loop_conditions: Vec::new(),
             loops: Vec::new(),
+            defs: Vec::new(),
+            theories: Vec::new(),
             calls: BTreeMap::new(),
             source: AssumptionSource::UserContract,
         }
+    }
+}
+
+impl Spec {
+    /// Control-flow requirements the spec must declare, with satisfaction.
+    pub fn spec_coverage(&self, ir: &ProofIR) -> Vec<crate::SpecRequirement> {
+        crate::coverage::coverage(ir, self)
+    }
+
+    /// Required positions with no matching spec declaration.
+    pub fn check_coverage(&self, ir: &ProofIR) -> Vec<crate::SpecGap> {
+        crate::coverage::check_coverage(ir, self)
     }
 }
 

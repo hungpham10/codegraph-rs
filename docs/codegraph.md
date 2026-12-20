@@ -75,6 +75,31 @@ Check a structural claim about the indexed flow graph. The tool takes a single c
 }
 ```
 
+**Functional spec (`spec`).** Verification conditions are built from declared
+layers. A straight-line function needs `params`, `pre`, `post`, `asserts`, and
+`calls` only. A function with control flow also needs, keyed by chain position:
+
+| Field | One entry per | Meaning |
+|---|---|---|
+| `branch_conditions: [{at, expr}]` | `IF_TRUE` and `SWITCH_CASE` marker | Boolean guard at that position |
+| `loop_conditions: [{at, expr}]` | `LOOP` marker with a matching `LOOP_BACK` | Boolean loop guard |
+| `loops: [{at, invariant, decreases?, modified?, updates?}]` | `LOOP` marker | Invariant, optional termination measure and body effects |
+
+A missing entry does not fail the call; it leaves obligations `unknown` with
+`no_predicate` (branch/loop guard) or `unsupported_loop` (missing invariant),
+and the spec response lists each required position in `coverage` with
+`{kind, at, label, satisfied}`. `label` is the source trigger text recorded by
+the extractor (e.g. `x > 0`), so the list doubles as the declaration checklist.
+
+`spec.theories` selects built-in definition sets (`math`: `abs`, `min`, `max`,
+`dist2`; `physics`: `kinetic_energy`, `momentum`, `photon_energy`,
+`hamiltonian`), and `[proof] theories` / `[proof] theory_defs` in
+`.codegraph/config.toml` supply defaults and user definitions. Expressions
+reference a definition as `{kind: "call", args: {name, args: [...]}}`; the call
+is macro-expanded before validation. Quantifiers and arrays are unsupported, so
+sequence predicates such as `sorted` stay `unknown` (`unsupported_quantifier`)
+rather than being approximated.
+
 **Verdict interpretation:**
 
 | Status | Meaning | Action |
