@@ -413,6 +413,55 @@ mod tests {
     }
 
     #[test]
+    fn derivative_of_defined_product_uses_product_rule() {
+        // f(x) = x^2, g(x) = 3*x; derivative(f(x) * g(x), x) expands the
+        // definitions first and then applies the product rule, with no
+        // derivative declarations for f or g.
+        let defs = definition_map(
+            &["math".into()],
+            &[
+                Definition {
+                    name: "f".into(),
+                    params: vec![Param {
+                        name: "x".into(),
+                        sort: Sort::Unknown,
+                    }],
+                    body: Expr::Pow(Box::new(var("x")), Box::new(num(2))),
+                },
+                Definition {
+                    name: "g".into(),
+                    params: vec![Param {
+                        name: "x".into(),
+                        sort: Sort::Unknown,
+                    }],
+                    body: Expr::Mul(Box::new(num(3)), Box::new(var("x"))),
+                },
+            ],
+        )
+        .unwrap();
+        let expr = call(
+            "derivative",
+            vec![
+                Expr::Mul(
+                    Box::new(call("f", vec![var("x")])),
+                    Box::new(call("g", vec![var("x")])),
+                ),
+                var("x"),
+            ],
+        );
+        let expanded = expand_expr(&expr, &defs);
+        assert!(!format!("{expanded:?}").contains("Call"), "{expanded:?}");
+        // Product rule result: (2*x)*(3*x) + (x^2)*3.
+        assert!(matches!(expanded, Expr::Add(_, _)), "{expanded:?}");
+        assert_eq!(
+            expanded
+                .sort(&BTreeMap::from([("x".to_string(), Sort::Int(64))]))
+                .unwrap(),
+            Sort::Int(64)
+        );
+    }
+
+    #[test]
     fn unsupported_integral_becomes_unsupported_node() {
         let defs = definition_map(&["math".into()], &[]).unwrap();
         let expanded = expand_expr(&call("integral", vec![var("x"), var("x")]), &defs);
