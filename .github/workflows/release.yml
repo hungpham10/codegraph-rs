@@ -355,8 +355,15 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${TAG#refs/tags/}"
-          for triple in x86_64-apple-darwin aarch64-apple-darwin; do
-            asset="codegraph-$triple.tar.xz"
+          # Sign every published macOS archive. Deriving the list from the
+          # release keeps this working when a target is retired (for example
+          # x86_64-apple-darwin); a missing asset must not block cosign.
+          assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          for asset in $assets; do
+            case "$asset" in
+              codegraph-*-apple-darwin.tar.xz) ;;
+              *) continue ;;
+            esac
             echo "== $asset =="
             rm -rf work && mkdir work && cd work
             gh release download "$TAG" --repo "$REPO" --pattern "$asset" --dir .

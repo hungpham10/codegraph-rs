@@ -196,17 +196,16 @@ cargo codspeed build -p codegraph-bench --features codspeed
 Handled by CI (`.github/workflows/release.yml`):
 
 1. Tag pushed: `vX.Y.Z`
-2. Builds for all targets:
-   - `x86_64-unknown-linux-gnu`
+2. Builds for all published targets:
    - `aarch64-unknown-linux-gnu`
-   - `x86_64-apple-darwin`
    - `aarch64-apple-darwin`
    - `x86_64-pc-windows-msvc`
 
    Every target builds with `features = ["solver-z3"]`, which statically links
-   the prebuilt Z3 archive. `x86_64-unknown-linux-musl` was dropped for this
-   because the archive is glibc-only; build a separate musl artifact set
-   without Z3 if that target is needed.
+   the prebuilt Z3 archive. `x86_64-unknown-linux-musl` was dropped because the
+   archive is glibc-only; `x86_64-unknown-linux-gnu` and `x86_64-apple-darwin`
+   (Intel macOS) are retired. Build a separate no-Z3 artifact set if any of
+   those targets is needed.
 3. Signs with cosign (keyless, GitHub OIDC)
 4. Attaches `.sig` + `.crt` to release
 5. Publishes to Homebrew tap, AUR, .deb/.rpm

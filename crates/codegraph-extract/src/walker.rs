@@ -68,11 +68,17 @@ pub fn source_config(root: &Utf8Path, settings: &SourceSettings) -> (Utf8PathBuf
     let scan_root = match settings.root.as_deref() {
         Some(rel) => {
             let candidate = root.join(rel);
-            if candidate.is_dir() {
+            // The configured root is documented as workspace-relative; resolve
+            // symlinks and `..` so indexing cannot escape the bound workspace.
+            let within_root = std::fs::canonicalize(candidate.as_std_path())
+                .ok()
+                .zip(std::fs::canonicalize(root.as_std_path()).ok())
+                .is_some_and(|(candidate, root)| candidate.starts_with(root));
+            if candidate.is_dir() && within_root {
                 candidate
             } else {
                 tracing::warn!(
-                    "[source] root `{rel}` không phải thư mục trong {} — dùng project root",
+                    "[source] root `{rel}` không phải thư mục bên trong {} — dùng project root",
                     root
                 );
                 root.to_path_buf()
@@ -204,6 +210,27 @@ mod tests {
         let mut f = std::fs::File::create(path.as_std_path()).unwrap();
         f.write_all(content.as_bytes()).unwrap();
         path
+    }
+
+    #[test]
+    fn source_root_outside_workspace_falls_back_to_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_file(&root, "src/main.rs", "fn main() {}\n");
+
+        let mut settings = SourceSettings {
+            root: Some(outside.path().to_string_lossy().to_string()),
+            ..SourceSettings::default()
+        };
+        let (scan_root, _) = source_config(&root, &settings);
+        assert_eq!(scan_root, root, "outside roots must not be indexed");
+
+        // A subdirectory inside the workspace is accepted.
+        std::fs::create_dir_all(root.join("sub").as_std_path()).unwrap();
+        settings.root = Some("sub".into());
+        let (scan_root, _) = source_config(&root, &settings);
+        assert_eq!(scan_root, root.join("sub"));
     }
 
     #[test]
