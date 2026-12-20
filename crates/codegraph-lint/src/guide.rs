@@ -1,5 +1,5 @@
 //! Render the conventions pack an LLM reads before writing code, plus the
-//! starter `policy.toml` template emitted by `codesmell init`.
+//! starter `policy.toml` template emitted by `codegraph lint init`.
 
 use crate::policy::Policy;
 use crate::rhai::RhaiRuleLib;
@@ -11,7 +11,7 @@ use crate::rhai::RhaiRuleLib;
 /// This is the PREVENT side of the secure-vibe model (rules for the agent).
 pub fn render_guide(policy: &Policy, lib: Option<&RhaiRuleLib>) -> String {
     let mut lines = vec![
-        "# Repository conventions (CodeSmell)".to_string(),
+        "# Repository conventions (codegraph lint)".to_string(),
         String::new(),
         "Before writing or modifying code, follow these conventions:".to_string(),
         String::new(),
@@ -49,22 +49,24 @@ pub fn render_guide(policy: &Policy, lib: Option<&RhaiRuleLib>) -> String {
     }
 
     if n == 1 {
-        lines.push("No team conventions are configured yet. Run `codesmell init` to start.".into());
+        lines.push(
+            "No team conventions are configured yet. Run `codegraph lint init` to start.".into(),
+        );
     }
     lines.join("\n")
 }
 
-/// Starter `.codesmell/policy.toml` written by `codesmell init`.
-pub const STARTER_POLICY: &str = r#"# CodeSmell policy — team engineering conventions.
-# Run `codesmell guide` to print the conventions pack for the LLM.
+/// Starter `.codegraph/policy.toml` written by `codegraph lint init`.
+pub const STARTER_POLICY: &str = r#"# codegraph lint policy — team engineering conventions.
+# Run `codegraph lint guide` to print the conventions pack for the LLM.
 #
-# Every rule is a rhai script (builtin, or your own under .codesmell/rules/).
+# Every rule is a rhai script (builtin, or your own under .codegraph/rules/).
 # `[[rhai.rule]]` enables + configures one; `params` is the script's input.
 
 version = 1
 
 [rhai]
-rule_dirs = [".codesmell/rules"]
+rule_dirs = [".codegraph/rules"]
 
 # --- style ---
 [[rhai.rule]]
@@ -99,15 +101,15 @@ params = { require = true, test_paths = ["tests/**", "**/*_test.rs", "**/*_test.
 
 # --- testing (coverage estimate + threshold) ---
 # A logic function counts as covered when a test file calls it (call-graph
-# estimate, no test run). `line` makes `codesmell check` fail below 80%.
-# See docs/codesmell-coverage.md.
+# estimate, no test run). `line` makes `codegraph lint check` fail below 80%.
+# See docs/codegraph-lint-coverage.md.
 [testing.coverage]
 line = 80
 test_paths = ["tests/**", "**/*_test.rs", "**/*_test.go", "**/test_*.py"]
 layers = [{ name = "service", paths = ["src/services/**"] }]
 selectors = [{ layers = ["service"] }, { min_lines = 20 }]
 
-# --- security (see `codesmell pack add security`) ---
+# --- security (see `codegraph lint pack add security`) ---
 # [[rhai.rule]]
 # use = "security.deny_call"
 # params = { deny = ["eval", "exec", "system"], message = "dynamic code execution" }
@@ -120,9 +122,9 @@ selectors = [{ layers = ["service"] }, { min_lines = 20 }]
 "#;
 
 /// Suggested AGENTS.md / CLAUDE.md snippet.
-pub const AGENTS_SNIPPET: &str = r#"## CodeSmell conventions
-Run `codesmell guide` before writing or modifying code, and `codesmell check` (or
-`codesmell check --diff -`) after, then fix every violation by severity. Keep
-test coverage above the policy threshold (`codesmell coverage` shows the
+pub const AGENTS_SNIPPET: &str = r#"## codegraph lint conventions
+Run `codegraph lint guide` before writing or modifying code, and `codegraph lint check` (or
+`codegraph lint check --diff -`) after, then fix every violation by severity. Keep
+test coverage above the policy threshold (`codegraph lint coverage` shows the
 estimate and the uncovered functions).
 "#;

@@ -17,7 +17,7 @@ members = [
     "crates/codegraph-proof",
     "crates/codegraph-web",
     "crates/codegraph",
-    "crates/codesmell",
+    "crates/codegraph-lint",
 ]
 
 [workspace.package]

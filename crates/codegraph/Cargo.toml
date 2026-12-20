@@ -17,9 +17,11 @@ codegraph-graph     = { path = "../codegraph-graph", features = ["sqlite", "lmdb
 codegraph-extract   = { path = "../codegraph-extract" }
 codegraph-mcp       = { path = "../codegraph-mcp", features = ["http"] }
 codegraph-graphql   = { path = "../codegraph-graphql" }
+codegraph-lint      = { path = "../codegraph-lint" }
 codegraph-installer = { path = "../codegraph-installer" }
 codegraph-docs      = { path = "../codegraph-docs" }
 clap = { workspace = true }
+toml = "0.8"
 tokio = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-full = { workspace = true }

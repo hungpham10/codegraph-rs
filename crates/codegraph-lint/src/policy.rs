@@ -1,8 +1,8 @@
 //! Policy model + loading + pack-fragment merge.
 //!
-//! Policy lives in `.codesmell/policy.toml` (TOML, to match the codegraph
+//! Policy lives in `.codegraph/policy.toml` (TOML, to match the codegraph
 //! ecosystem). Every rule is a rhai script — builtin scripts ship inside the
-//! binary, custom scripts live in rule dirs (default `.codesmell/rules/`).
+//! binary, custom scripts live in rule dirs (default `.codegraph/rules/`).
 //! A script only runs when an `[[rhai.rule]]` entry references it; `params`
 //! parameterizes the script, so a script is a reusable rule template and the
 //! policy file is its configuration.
@@ -91,7 +91,7 @@ pub struct RuleEntry {
 }
 
 fn default_rule_dirs() -> Vec<String> {
-    vec![".codesmell/rules".to_string()]
+    vec![".codegraph/rules".to_string()]
 }
 
 /// The `[rhai]` section: where rule scripts are found + which are enabled.
@@ -148,7 +148,7 @@ pub struct SelectorSpec {
 /// Semantics mirror `testing.missing_test`: a logic function is *covered* when
 /// at least one direct caller lives in a file matching `test_paths`. `line`
 /// (percent) turns the measurement into a `testing.coverage` violation in
-/// `codesmell check`; without it the number is report-only.
+/// `codegraph lint check`; without it the number is report-only.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoverageConfig {
@@ -182,8 +182,8 @@ pub struct TestingSection {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IncludeEntry {
-    /// Pack name in the registry (resolved via `--registry` / `CODESMELL_REGISTRY`
-    /// / `~/.config/codesmell/config.toml`).
+    /// Pack name in the registry (resolved via `--registry` / `CODEGRAPH_LINT_REGISTRY`
+    /// / `~/.config/codegraph/lint.toml`).
     pub name: Option<String>,
     /// Direct path to a pack directory (absolute, or relative to the repo root).
     pub path: Option<String>,
@@ -243,9 +243,9 @@ pub fn default_severity(rule_id: &str) -> Severity {
 
 // ==================== Loading ====================
 
-/// Load `.codesmell/policy.toml` by walking up from `start`, then merge every
-/// `.codesmell/packs/*.policy.toml` fragment installed next to it (see
-/// `codesmell pack add`). Fragment rule entries are appended and their
+/// Load `.codegraph/policy.toml` by walking up from `start`, then merge every
+/// `.codegraph/packs/*.policy.toml` fragment installed next to it (see
+/// `codegraph lint pack add`). Fragment rule entries are appended and their
 /// `[severity]` wins; scalars of the main policy are never overwritten.
 ///
 /// Returns `(policy, found_path)`; on missing/absent file a default policy is
@@ -253,14 +253,14 @@ pub fn default_severity(rule_id: &str) -> Severity {
 pub fn load_policy(start: &Path) -> (Policy, Option<PathBuf>) {
     let mut cur = Some(start.to_path_buf());
     while let Some(dir) = cur {
-        let candidate = dir.join(".codesmell").join("policy.toml");
+        let candidate = dir.join(".codegraph").join("policy.toml");
         if candidate.exists() {
             let mut policy = match std::fs::read_to_string(&candidate) {
                 Ok(text) => match toml::from_str::<Policy>(&text) {
                     Ok(p) => p,
                     Err(e) => {
                         eprintln!(
-                            "codesmell: warning: failed to parse {}: {e}; using defaults",
+                            "codegraph lint: warning: failed to parse {}: {e}; using defaults",
                             candidate.display()
                         );
                         Policy::default()
@@ -268,13 +268,13 @@ pub fn load_policy(start: &Path) -> (Policy, Option<PathBuf>) {
                 },
                 Err(e) => {
                     eprintln!(
-                        "codesmell: warning: cannot read {}: {e}",
+                        "codegraph lint: warning: cannot read {}: {e}",
                         candidate.display()
                     );
                     Policy::default()
                 }
             };
-            merge_pack_fragments(&mut policy, &dir.join(".codesmell").join("packs"));
+            merge_pack_fragments(&mut policy, &dir.join(".codegraph").join("packs"));
             return (policy, Some(candidate));
         }
         cur = dir.parent().map(|p| p.to_path_buf());
@@ -299,7 +299,9 @@ pub(crate) fn merge_fragment_text(policy: &mut Policy, text: &str) -> bool {
             true
         }
         Err(e) => {
-            eprintln!("codesmell: warning: failed to parse pack fragment: {e}; fragment skipped");
+            eprintln!(
+                "codegraph lint: warning: failed to parse pack fragment: {e}; fragment skipped"
+            );
             false
         }
     }
@@ -326,7 +328,7 @@ fn merge_pack_fragments(policy: &mut Policy, packs_dir: &Path) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!(
-                    "codesmell: warning: cannot read pack fragment {}: {e}",
+                    "codegraph lint: warning: cannot read pack fragment {}: {e}",
                     file.display()
                 );
                 continue;
@@ -365,7 +367,7 @@ severity = "blocking"
         let p: Policy = toml::from_str(toml).unwrap();
         assert_eq!(p.rhai.rules.len(), 3);
         assert_eq!(p.rhai.rules[0].use_script, "style.function.max_lines");
-        assert_eq!(p.rhai.rule_dirs, vec![".codesmell/rules".to_string()]);
+        assert_eq!(p.rhai.rule_dirs, vec![".codegraph/rules".to_string()]);
         // entry severity override
         assert_eq!(p.rhai.rules[2].severity, Some(Severity::Blocking));
         // [severity] map override + defaults

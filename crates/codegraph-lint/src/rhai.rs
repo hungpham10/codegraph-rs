@@ -1,8 +1,8 @@
 //! Rhai rule engine: load rule scripts, build configured instances, run them.
 //!
-//! Every CodeSmell rule is a rhai script. Builtin scripts ship inside the
+//! Every lint rule is a rhai script. Builtin scripts ship inside the
 //! binary (see [`builtin_scripts`]); custom scripts live in rule dirs
-//! (default `.codesmell/rules/`) and override builtins of the same id. A script
+//! (default `.codegraph/rules/`) and override builtins of the same id. A script
 //! only runs when an `[[rhai.rule]]` entry in the policy references it, and the
 //! entry's `params` are injected as the script's `params` map (template
 //! pattern).
@@ -14,7 +14,7 @@
 //! - `check_flow(sym, markers)` — functions/methods only; `markers` is the
 //!   ordered flow as an array of lowercase marker names (`"loop"`, `"if_true"`,
 //!   ...).
-//! - `describe(params)` — optional; produces the human line for `codesmell guide`.
+//! - `describe(params)` — optional; produces the human line for `codegraph lint guide`.
 //!
 //! A hook returns `false`/`()` to pass, a `string` for a default violation, or
 //! a `{ message, hint, severity }` map for a full one. `const ADVICE` (set at
@@ -152,12 +152,12 @@ impl RhaiRuleLib {
         let mut out = Vec::new();
         for e in &policy.rhai.rules {
             if e.use_script.is_empty() {
-                eprintln!("codesmell: warning: [[rhai.rule]] with empty `use` — skipped");
+                eprintln!("codegraph lint: warning: [[rhai.rule]] with empty `use` — skipped");
                 continue;
             }
             match self.rules.get(&e.use_script) {
                 None => eprintln!(
-                    "codesmell: warning: [[rhai.rule]] use = \"{}\" — no such rule in rule dirs; skipped",
+                    "codegraph lint: warning: [[rhai.rule]] use = \"{}\" — no such rule in rule dirs; skipped",
                     e.use_script
                 ),
                 Some(r) => {
@@ -178,7 +178,7 @@ impl RhaiRuleLib {
         out
     }
 
-    /// Human-facing description for `codesmell guide` (from `describe(params)`),
+    /// Human-facing description for `codegraph lint guide` (from `describe(params)`),
     /// if the script defines one; `None` falls back to `advice`.
     pub fn describe(&self, inst: &RuleInstance) -> Option<String> {
         if !inst.hooks.describe {
@@ -222,7 +222,7 @@ impl RhaiRuleLib {
             }
             Err(e) => {
                 eprintln!(
-                    "codesmell: warning: rule `{}` failed on `{}`: {e}",
+                    "codegraph lint: warning: rule `{}` failed on `{}`: {e}",
                     inst.rule_id, label
                 );
                 None

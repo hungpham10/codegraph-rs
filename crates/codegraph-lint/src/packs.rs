@@ -1,9 +1,9 @@
-//! Built-in policy packs, installed by `codesmell pack add`.
+//! Built-in policy packs, installed by `codegraph lint pack add`.
 //!
 //! A pack is a set of rule scripts plus a policy fragment (the `[[rhai.rule]]`
 //! entries that enable + configure them). Both are embedded in the binary;
 //! [`add_pack`] copies them into the repository — scripts into
-//! `.codesmell/rules/` and the fragment into `.codesmell/packs/<name>.policy.toml`
+//! `.codegraph/rules/` and the fragment into `.codegraph/packs/<name>.policy.toml`
 //! — so they can be edited or removed like any local config.
 
 use serde::Deserialize;
@@ -17,9 +17,9 @@ use anyhow::Context;
 pub struct Pack {
     pub name: &'static str,
     pub description: &'static str,
-    /// TOML fragment to merge (appended to `.codesmell/packs/<name>.policy.toml`).
+    /// TOML fragment to merge (appended to `.codegraph/packs/<name>.policy.toml`).
     pub fragment: &'static str,
-    /// `(file_name, source)` pairs copied into `.codesmell/rules/`.
+    /// `(file_name, source)` pairs copied into `.codegraph/rules/`.
     pub rules: &'static [(&'static str, &'static str)],
 }
 
@@ -54,35 +54,35 @@ pub const SECURITY_PACK: Pack = Pack {
 /// Copy a pack's scripts + fragment into `root` (existing files are left
 /// untouched so local edits are never silently overwritten).
 pub fn add_pack(root: &Path, pack: &Pack) -> anyhow::Result<()> {
-    let rules_dir = root.join(".codesmell").join("rules");
+    let rules_dir = root.join(".codegraph").join("rules");
     std::fs::create_dir_all(&rules_dir)
         .with_context(|| format!("creating {}", rules_dir.display()))?;
     for (file_name, src) in pack.rules {
         let dest = rules_dir.join(file_name);
         if dest.exists() {
-            eprintln!("codesmell: `{file_name}` already exists; not overwriting.",);
+            eprintln!("codegraph lint: `{file_name}` already exists; not overwriting.",);
         } else {
             std::fs::write(&dest, src).with_context(|| format!("writing {}", dest.display()))?;
-            println!("codesmell: wrote {}", dest.display());
+            println!("codegraph lint: wrote {}", dest.display());
         }
     }
 
-    let packs_dir = root.join(".codesmell").join("packs");
+    let packs_dir = root.join(".codegraph").join("packs");
     std::fs::create_dir_all(&packs_dir)
         .with_context(|| format!("creating {}", packs_dir.display()))?;
     let frag_dest = packs_dir.join(format!("{}.policy.toml", pack.name));
     if frag_dest.exists() {
         eprintln!(
-            "codesmell: `{}.policy.toml` already exists; not overwriting.",
+            "codegraph lint: `{}.policy.toml` already exists; not overwriting.",
             pack.name
         );
     } else {
         std::fs::write(&frag_dest, pack.fragment)
             .with_context(|| format!("writing {}", frag_dest.display()))?;
-        println!("codesmell: wrote {}", frag_dest.display());
+        println!("codegraph lint: wrote {}", frag_dest.display());
     }
     println!(
-        "\nRun `codesmell policy` to see the merged policy, or edit the files under `.codesmell/`."
+        "\nRun `codegraph lint policy` to see the merged policy, or edit the files under `.codegraph/`."
     );
     Ok(())
 }
@@ -121,20 +121,26 @@ impl Registry {
     }
 }
 
-/// Resolve the registry source (priority: explicit flag > `CODESMELL_REGISTRY`
-/// env > `~/.config/codesmell/config.toml`). Errors if nothing is configured.
+/// Resolve the registry source (priority: explicit flag > `CODEGRAPH_LINT_REGISTRY`
+/// env > `~/.config/codegraph/lint.toml`). Errors if nothing is configured.
 pub fn resolve_registry(explicit: Option<&str>) -> anyhow::Result<Registry> {
     let raw = explicit
         .map(|s| s.to_string())
-        .or_else(|| std::env::var("CODESMELL_REGISTRY").ok())
+        .or_else(|| env_registry("CODEGRAPH_LINT_REGISTRY"))
+        .or_else(|| env_registry("CODESMELL_REGISTRY"))
         .or_else(config_registry)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no codesmell registry configured. Set --registry, the CODESMELL_REGISTRY \
-                 environment variable, or `registry = \"...\"` in ~/.config/codesmell/config.toml"
+                "no codegraph lint registry configured. Set --registry, the CODEGRAPH_LINT_REGISTRY \
+                 environment variable, or `registry = \"...\"` in ~/.config/codegraph/lint.toml"
             )
         })?;
     classify_registry(raw.trim())
+}
+
+/// Read an env var, ignoring empty values so an unset/blank var falls through.
+fn env_registry(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// Like [`resolve_registry`] but returns `None` when no registry is configured
@@ -167,7 +173,7 @@ fn is_git_url(s: &str) -> bool {
 
 fn config_registry() -> Option<String> {
     let dir = dirs::config_dir()?;
-    let path = dir.join("codesmell").join("config.toml");
+    let path = dir.join("codegraph").join("lint.toml");
     let text = std::fs::read_to_string(path).ok()?;
     let val: toml::Value = toml::from_str(&text).ok()?;
     val.get("registry")
@@ -188,7 +194,11 @@ fn registry_cache_dir(url: &str) -> anyhow::Result<PathBuf> {
             }
         })
         .collect();
-    Ok(cache.join("codesmell").join("registry").join(key))
+    Ok(cache
+        .join("codegraph")
+        .join("lint")
+        .join("registry")
+        .join(key))
 }
 
 /// Resolve a pack's directory from a registry (cloning the git cache on first
@@ -275,8 +285,8 @@ pub fn expand_includes(
                 None => registry
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "include `{name}` needs a registry; pass --registry, set CODESMELL_REGISTRY, \
-                             or add `registry = \"...\"` to ~/.config/codesmell/config.toml"
+                            "include `{name}` needs a registry; pass --registry, set CODEGRAPH_LINT_REGISTRY, \
+                             or add `registry = \"...\"` to ~/.config/codegraph/lint.toml"
                         )
                     })?
                     .clone(),
@@ -294,7 +304,7 @@ pub fn expand_includes(
             merge_fragment_text(policy, &text);
         } else {
             eprintln!(
-                "codesmell: warning: include pack at {} has no policy.fragment.toml; skipping its rules",
+                "codegraph lint: warning: include pack at {} has no policy.fragment.toml; skipping its rules",
                 pack_dir.display()
             );
         }
@@ -378,7 +388,7 @@ fn read_pack_manifest(dir: &Path) -> Option<PackManifest> {
 pub fn update_registry(registry: &Registry) -> anyhow::Result<()> {
     match registry {
         Registry::Path(_) => {
-            println!("codesmell: registry is a local path; nothing to update.");
+            println!("codegraph lint: registry is a local path; nothing to update.");
             Ok(())
         }
         Registry::Git { url, cache } => {
@@ -410,6 +420,10 @@ pub fn update_registry(registry: &Registry) -> anyhow::Result<()> {
 /// copied into the repository; the pack stays in the registry cache.
 pub fn pull_pack(registry: &Registry, name: &str) -> anyhow::Result<PathBuf> {
     let dir = resolve_pack_dir(registry, name)?;
-    println!("codesmell: pack `{}` available at {}", name, dir.display());
+    println!(
+        "codegraph lint: pack `{}` available at {}",
+        name,
+        dir.display()
+    );
     Ok(dir)
 }

@@ -1,6 +1,6 @@
 //! Build an in-memory CodeGraph from a repository root.
 //!
-//! CodeSmell never relies on a pre-built `.codegraph` index: each run walks the
+//! The linter never relies on a pre-built `.codegraph` index: each run walks the
 //! repo (honoring `.gitignore` via the extractor's walker) and parses it fresh
 //! into a `GraphIndex::in_memory()`. CodeGraph stays the understanding layer;
 //! only the persistent storage layer is dropped.

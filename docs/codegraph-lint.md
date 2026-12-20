@@ -1,54 +1,54 @@
-# CodeSmell — team convention linter
+# `codegraph lint` — team convention linter
 
-CodeSmell is a team-specific engineering convention and code-quality policy
-engine. It runs like a linter (`codesmell check`) and answers one question:
+`codegraph lint` is a team-specific engineering convention and code-quality
+policy engine. It runs like a linter (`codegraph lint check`) and answers one question:
 
 > Does this code look and behave like code that this team would normally write
 > and maintain?
 
 It is designed for both developers and LLM coding agents: the agent reads the
-conventions pack **before** writing code (`codesmell guide`) and fixes every
-reported violation **after** (`codesmell check`). Each violation carries a
+conventions pack **before** writing code (`codegraph lint guide`) and fixes every
+reported violation **after** (`codegraph lint check`). Each violation carries a
 `fix_hint`, so the LLM repairs code instead of guessing.
 
-CodeSmell does not re-implement code analysis — it consumes the facts produced
+The linter does not re-implement code analysis — it consumes the facts produced
 by CodeGraph (symbols, kinds, line spans, call graph, call sites). Each run
 parses the repository fresh into an in-memory CodeGraph, so there is no index
 to maintain and no staleness: just run it.
 
 ```text
-Code → CodeGraph (in-memory) → Facts → CodeSmell → Violations + fix hints
+Code → CodeGraph (in-memory) → Facts → codegraph lint → Violations + fix hints
 ```
 
 ## Install / build
 
 ```bash
-cargo build -p codesmell        # binary at target/debug/codesmell
-cargo install --path crates/codesmell
+cargo build -p codegraph        # the `codegraph lint` subcommand ships in this binary
+cargo install --path crates/codegraph
 ```
 
 ## Quick start
 
 ```bash
-codesmell init                  # write .codesmell/policy.toml (commented starter)
-codesmell guide                 # print the conventions pack for the LLM / team
-codesmell check                 # lint the whole repository
-codesmell check src/services    # lint a subtree
-git diff | codesmell check --diff -   # lint only changed symbols
-codesmell policy                # print the effective resolved policy
+codegraph lint init                  # write .codegraph/policy.toml (commented starter)
+codegraph lint guide                 # print the conventions pack for the LLM / team
+codegraph lint check                 # lint the whole repository
+codegraph lint check src/services    # lint a subtree
+git diff | codegraph lint check --diff -   # lint only changed symbols
+codegraph lint policy                # print the effective resolved policy
 ```
 
-Suggested `AGENTS.md` / `CLAUDE.md` snippet (also printed by `codesmell init`):
+Suggested `AGENTS.md` / `CLAUDE.md` snippet (also printed by `codegraph lint init`):
 
 ```markdown
-## CodeSmell conventions
-Run `codesmell guide` before writing or modifying code, and `codesmell check`
-(or `codesmell check --diff -`) after, then fix every violation by severity.
+## CodeGraph lint conventions
+Run `codegraph lint guide` before writing or modifying code, and `codegraph lint check`
+(or `codegraph lint check --diff -`) after, then fix every violation by severity.
 ```
 
 ## Policy file
 
-`.codesmell/policy.toml` (TOML; loaded by walking up from the current
+`.codegraph/policy.toml` (TOML; loaded by walking up from the current
 directory). Every section is optional — an empty policy simply checks nothing.
 
 ```toml
@@ -128,11 +128,20 @@ relax rules in legacy areas without weakening them repo-wide.
 ## CLI reference
 
 ```
-codesmell check [paths...] [--diff <file|->] [--format human|json] [--fail-on warning|required|blocking]
-codesmell guide [path]
-codesmell init
-codesmell policy
+codegraph lint check    [paths...] [--diff <file|->] [--format human|json] [--fail-on info|warning|required|blocking]
+codegraph lint coverage [paths...] [--diff <file|->] [--format human|json] [--fail-on ...]
+codegraph lint guide    [path]
+codegraph lint init     [--pack <name>]
+codegraph lint policy
+codegraph lint pack     list|add <name>|pull <name>|update
 ```
+
+`--registry <path|git-url>` (on `codegraph lint`) points at a pack registry.
+
+Policy and pack dirs live under `.codegraph/` (`policy.toml`, `rules/`,
+`packs/`). Coverage thresholds can instead live in `.codegraph/config.toml`
+(`[lint.coverage]`), so one file configures both the index and the
+linter.
 
 - `--format json` emits the full report (`violations[]` with
   `rule/severity/file/line/symbol/message/fix_hint`, plus a `summary`), for
@@ -154,9 +163,9 @@ error[architecture.boundary]: `place_order` (controller) calls `save_order` (rep
 ## Agent workflow
 
 ```text
-codesmell guide            (read conventions)
+codegraph lint guide            (read conventions)
   → LLM writes code
-  → codesmell check --diff -
+  → codegraph lint check --diff -
   → fix violations (sorted blocking → info, each with a fix_hint)
   → re-check until clean
 ```
@@ -164,10 +173,10 @@ codesmell guide            (read conventions)
 ## Relationship with CodeGraph
 
 CodeGraph understands the software (AST, symbols, call graph, flows);
-Test-coverage estimate & threshold: see [docs/codesmell-coverage.md](codesmell-coverage.md).
+Test-coverage estimate & threshold: see [docs/codegraph-lint-coverage.md](codegraph-lint-coverage.md).
 
-CodeSmell evaluates those facts against the team's engineering conventions.
-CodeSmell builds a fresh in-memory CodeGraph per run — the persistent
+The linter evaluates those facts against the team's engineering conventions.
+It builds a fresh in-memory CodeGraph per run — the persistent
 `.codegraph` index is not required.
 
 ## Not implemented yet (fast-follow)

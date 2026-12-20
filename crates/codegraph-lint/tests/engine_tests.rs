@@ -2,12 +2,12 @@
 //! the policy. Fixtures live under `tests/fixtures/`.
 
 use codegraph_graph::parse_unified_diff;
-use codesmell::coverage::measure;
-use codesmell::engine::{evaluate, CheckScope};
-use codesmell::index::build_index;
-use codesmell::packs::{self, Registry, SECURITY_PACK};
-use codesmell::policy;
-use codesmell::rhai::RhaiRuleLib;
+use codegraph_lint::coverage::measure;
+use codegraph_lint::engine::{evaluate, CheckScope};
+use codegraph_lint::index::build_index;
+use codegraph_lint::packs::{self, Registry, SECURITY_PACK};
+use codegraph_lint::policy;
+use codegraph_lint::rhai::RhaiRuleLib;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,7 +21,7 @@ async fn index_for(name: &str) -> (PathBuf, codegraph_graph::GraphIndex) {
     (root, idx)
 }
 
-fn rules_for(report: &codesmell::engine::CheckReport, symbol: &str) -> HashSet<String> {
+fn rules_for(report: &codegraph_lint::engine::CheckReport, symbol: &str) -> HashSet<String> {
     report
         .violations
         .iter()
@@ -123,8 +123,8 @@ fn pack_install_copies_files_and_is_idempotent_and_merges() {
 
     // No policy yet, just install the pack.
     packs::add_pack(root, &SECURITY_PACK).unwrap();
-    let rule = root.join(".codesmell/rules/security.dangerous_exec.rhai");
-    let frag = root.join(".codesmell/packs/security.policy.toml");
+    let rule = root.join(".codegraph/rules/security.dangerous_exec.rhai");
+    let frag = root.join(".codegraph/packs/security.policy.toml");
     assert!(rule.exists(), "pack script not installed");
     assert!(frag.exists(), "pack fragment not installed");
 
@@ -139,8 +139,8 @@ fn pack_install_copies_files_and_is_idempotent_and_merges() {
 
     // With a minimal main policy, the fragment is merged and the pack scripts compile.
     std::fs::write(
-        root.join(".codesmell/policy.toml"),
-        "[rhai]\nrule_dirs = [\".codesmell/rules\"]\n",
+        root.join(".codegraph/policy.toml"),
+        "[rhai]\nrule_dirs = [\".codegraph/rules\"]\n",
     )
     .unwrap();
     let (p, found) = policy::load_policy(root);
@@ -185,9 +185,9 @@ fn include_local_path_pulls_pack_rules() {
     std::fs::write(pack.join("rules/demo.smell.rhai"), DEMO_RULE).unwrap();
 
     let proj = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(proj.path().join(".codesmell")).unwrap();
+    std::fs::create_dir_all(proj.path().join(".codegraph")).unwrap();
     std::fs::write(
-        proj.path().join(".codesmell/policy.toml"),
+        proj.path().join(".codegraph/policy.toml"),
         format!(
             "version = 1\n\n[[include]]\npath = \"{}\"\n",
             pack.display()
@@ -289,9 +289,9 @@ fn include_from_git_registry_resolves_offline_after_update() {
     assert!(cache.join("demo").is_dir(), "pack not cloned into cache");
 
     let proj = work.path().join("proj");
-    std::fs::create_dir_all(proj.join(".codesmell")).unwrap();
+    std::fs::create_dir_all(proj.join(".codegraph")).unwrap();
     std::fs::write(
-        proj.join(".codesmell/policy.toml"),
+        proj.join(".codegraph/policy.toml"),
         "version = 1\n\n[[include]]\nname = \"demo\"\n",
     )
     .unwrap();

@@ -7,7 +7,7 @@
 //! is aggregated into a percentage so a policy can set a threshold.
 //!
 //! This is a heuristic, not statement coverage: code paths inside a function
-//! body are not tracked. See docs/codesmell-coverage.md.
+//! body are not tracked. See docs/codegraph-lint-coverage.md.
 
 use codegraph_core::Symbol;
 use codegraph_graph::GraphIndex;

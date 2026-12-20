@@ -1,26 +1,26 @@
-# Spec 11 — CodeSmell (team-convention linter)
+# Spec 11 — `codegraph lint` (team-convention linter)
 
-**Status**: ✅ done (MVP) — implemented in `crates/codesmell`
-(lib engine + CLI binary). User guide: [docs/codesmell.md](../codesmell.md).
+**Status**: ✅ done (MVP) — implemented in `crates/codegraph-lint`
+(lib engine + CLI binary). User guide: [docs/codegraph-lint.md](../codegraph-lint.md).
 
 ## Goal
 
 A policy engine that answers *"does this code look and behave like code this
 team would write?"* — run like a linter. LLM agents read the conventions pack
-(`codesmell guide`) before writing code and fix every reported violation
-(`codesmell check`) afterwards; each violation carries a `fix_hint` so the
+(`codegraph lint guide`) before writing code and fix every reported violation
+(`codegraph lint check`) afterwards; each violation carries a `fix_hint` so the
 agent repairs instead of guessing.
 
 ## Relationship to CodeGraph
 
-CodeSmell never re-implements code analysis. Each run parses the repository
+codegraph lint never re-implements code analysis. Each run parses the repository
 fresh into a `GraphIndex::in_memory()` via `Orchestrator::parse_project` —
 CodeGraph stays the understanding layer; only the persistent storage layer is
 dropped (no `.codegraph` index required, no staleness).
 
 ## Crate layout
 
-- `policy.rs` — `.codesmell/policy.toml` model (walked up from cwd), severity
+- `policy.rs` — `.codegraph/policy.toml` model (walked up from cwd), severity
   `info | warning | required | blocking` with per-rule overrides, and
   `[[override]]` blocks scoped by path globs (file → directory → repository
   resolution).
@@ -62,8 +62,8 @@ over fixture repos (`tests/fixtures/rustshop` expecting every rule category,
 percentage: a logic function (same `selectors`/`layers` semantics) is covered
 when a direct caller lives in a `test_paths` file. `[testing.coverage] line`
 turns a below-threshold estimate into one `testing.coverage` violation in
-`codesmell check`; `codesmell coverage` reports percent + uncovered list
-(human/json). User guide: [docs/codesmell-coverage.md](../docs/codesmell-coverage.md).
+`codegraph lint check`; `codegraph lint coverage` reports percent + uncovered list
+(human/json). User guide: [docs/codegraph-lint-coverage.md](../docs/codegraph-lint-coverage.md).
 
 ## Fast-follow (not built)
 

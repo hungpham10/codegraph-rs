@@ -16,7 +16,7 @@ Triggers: push to `main`, PRs, manual. `RUSTFLAGS: -D warnings`.
 - **slim** — verifies `cargo build -p codegraph --no-default-features`
   compiles without the `rdbms` wiring.
 
-The workspace's newer crates (`codesmell`) are covered automatically as
+The workspace's newer crates (`codegraph-lint`) are covered automatically as
 workspace members.
 
 ## Distribution
@@ -51,7 +51,7 @@ crates that no longer exist; the current one is:
 2. `codegraph-extract` · `codegraph-graph` (extract depends on graph)
 3. `codegraph-context` · `codegraph-sboxes` · `codegraph-api`
 4. `codegraph-mcp` · `codegraph-installer`
-5. `codesmell` (depends on core/extract/graph)
+5. `codegraph-lint` (depends on core/extract/graph)
 6. `codegraph` (binary — users install this)
 
 ## Deviations from the original spec

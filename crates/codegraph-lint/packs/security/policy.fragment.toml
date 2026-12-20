@@ -1,6 +1,6 @@
-# CodeSmell security pack — installed by `codesmell pack add security`.
-# Edit freely; delete `.codesmell/packs/security.policy.toml` and the scripts in
-# `.codesmell/rules/` to remove the pack. Merge order: entries are appended to
+# Security pack — installed by `codegraph lint pack add security`.
+# Edit freely; delete `.codegraph/packs/security.policy.toml` and the scripts in
+# `.codegraph/rules/` to remove the pack. Merge order: entries are appended to
 # your policy; `severity` entries here win over the same id elsewhere.
 
 [severity]

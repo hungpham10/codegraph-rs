@@ -1,6 +1,6 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use codegraph_source::DiskSource;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -96,6 +96,9 @@ struct ConfigFile {
     /// Proof solver configuration — `[proof]`.
     #[serde(default)]
     proof: ProofConfig,
+    /// convention linter (`codegraph lint`) config — `[lint]`.
+    #[serde(default)]
+    lint: LintConfig,
 }
 
 /// Một bảng `[source.<name>]` trong `.codegraph/config.toml`.
@@ -685,6 +688,8 @@ pub struct ExtractConfig {
     pub binary: BinaryConfig,
     /// Proof solver configuration — đọc từ `[proof]`.
     pub proof: ProofConfig,
+    /// convention linter (`codegraph lint`) config — đọc từ `[lint]`.
+    pub lint: LintConfig,
     /// Bộ lọc file walk — đọc từ `[source.<name>]` (section `kind = "code"`).
     pub source: SourceSettings,
 }
@@ -726,6 +731,52 @@ pub type DocFile = (Utf8PathBuf, Option<String>);
 
 /// Config document graph + danh sách file docs cần ingest lúc `codegraph init`.
 pub type DocFiles = (codegraph_docs::DocConfig, Vec<DocFile>);
+
+/// `[lint]` — convention linter (`codegraph lint`) configuration trong
+/// `.codegraph/config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LintConfig {
+    /// Measure call-graph test coverage and enforce `line` as a violation.
+    /// `None` = linter runs rules only, no coverage gate.
+    pub coverage: Option<LintCoverage>,
+}
+
+/// Coverage threshold + how "logic" and "test" are detected.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LintCoverage {
+    /// Minimum acceptable coverage percent (0–100).
+    pub line: Option<u64>,
+    /// Path globs (repo-relative) that identify test files.
+    #[serde(default)]
+    pub test_paths: Vec<String>,
+    /// Named repo regions used by `selectors`.
+    #[serde(default)]
+    pub layers: Vec<LintLayer>,
+    /// Which functions count toward coverage; empty = every function/method.
+    #[serde(default)]
+    pub selectors: Vec<LintSelector>,
+}
+
+/// A named repo region (`layer`), path globs mapped to a name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LintLayer {
+    pub name: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// A function counts as logic when it matches any selector.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LintSelector {
+    #[serde(default)]
+    pub layers: Vec<String>,
+    #[serde(default)]
+    pub min_lines: u32,
+}
 
 impl ExtractConfig {
     pub fn load(root: &Utf8Path) -> Self {
@@ -804,6 +855,7 @@ impl ExtractConfig {
             binary: file.binary.unwrap_or_default(),
             proof: file.proof,
             source: resolve_source_settings(file.source),
+            lint: file.lint,
         }
     }
 
@@ -1329,6 +1381,19 @@ type = "sqlite"
 #   mock 0 khi thiếu) | "auto" (policy trước, guided chỉ khi mixed polarity).
 #   validated kèm evidence "unsteered"/"guided"; loop/switch/try không bao giờ
 #   được validated. Mỗi replay tốn một lần JIT compile (~tens of ms).
+
+# [lint]
+# Convention linter (`codegraph lint check`). Rules + packs live in
+# `.codegraph/policy.toml`; đặt ngưỡng coverage ở đây để dùng chung config với
+# index. Bỏ comment section + `line` để `codegraph lint coverage` chạy.
+# [lint.coverage]
+# line = 80                                   # % tối thiểu; bỏ = chỉ đo, không chặn
+# test_paths = ["tests/**", "**/*_test.rs", "**/*_test.go", "**/test_*.py"]
+# layers = [
+#   { name = "service", paths = ["src/services/**"] },
+#   { name = "repository", paths = ["src/repositories/**"] },
+# ]
+# selectors = [{ layers = ["service"] }, { min_lines = 20 }]
 "#;
 
 /// Default `config.toml` section `[binary]` (ghi chú, thêm bởi `codegraph init`).
