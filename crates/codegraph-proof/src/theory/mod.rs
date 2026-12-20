@@ -462,6 +462,16 @@ mod tests {
     }
 
     #[test]
+    fn parsed_theory_derivative_through_definition() {
+        // Mirrors the documented example:
+        // def slope_of_square(x) = derivative(x^2, x)
+        let defs = parse_theory("def slope_of_square(x) = derivative(x^2, x)").unwrap();
+        let map = definition_map(&[], &defs).unwrap();
+        let expanded = expand_expr(&call("slope_of_square", vec![var("x")]), &map);
+        assert_eq!(expanded, Expr::Mul(Box::new(num(2)), Box::new(var("x"))));
+    }
+
+    #[test]
     fn unsupported_integral_becomes_unsupported_node() {
         let defs = definition_map(&["math".into()], &[]).unwrap();
         let expanded = expand_expr(&call("integral", vec![var("x"), var("x")]), &defs);

@@ -371,6 +371,8 @@ The built-in `math` and `physics` sets ship as `.theory` files inside the binary
 
 Sequence predicates such as `sorted` need quantifiers over array indices; quantifiers and arrays are outside the supported fragment (`unsupported_quantifier`), so those conditions stay `unknown` by design. Theories cover formulas expressible in Boolean and integer arithmetic.
 
+For how a `codegraph_proof` call references these definitions (`pre`, `post`, `asserts`, branch conditions, loop invariants), see [Theories in a spec](codegraph.md#theories-in-a-spec).
+
 **Release builds include Z3.** Official release archives, `.deb`/`.rpm`, AUR, and the Homebrew formula are built with `solver-z3`, which links a prebuilt libz3 statically — no system Z3 is needed on the build or user machine. Local builds keep Z3 out unless you pass the feature:
 
 - Local release: `cargo build --release --features solver-z3`.

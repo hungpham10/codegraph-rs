@@ -91,25 +91,93 @@ and the spec response lists each required position in `coverage` with
 `{kind, at, label, satisfied}`. `label` is the source trigger text recorded by
 the extractor (e.g. `x > 0`), so the list doubles as the declaration checklist.
 
-Theories are declarative, not compiled in. `spec.theories` selects the built-in
-sets (`math`: `abs`, `min`, `max`, `dist2`; `physics`: `kinetic_energy`,
-`momentum`, `photon_energy`, `hamiltonian`), which ship as `.theory` files.
-`[proof] theory_files` loads additional files relative to the project root,
-`[proof] theory_defs` accepts structured definitions, and `spec.defs` overrides
-both per call. A `.theory` file is mathematical notation:
+### Theories in a spec
+
+Theories name formulas so a spec can state the mathematics of the code instead
+of restating it inline. Definitions are data: they load from `.theory` files at
+call time, and every call is macro-expanded before validation, so the solver
+only sees the core expression fragment.
+
+**Where definitions come from** (later sources override earlier ones by name):
+
+| Source | Scope |
+|---|---|
+| built-in `math`, `physics` sets | embedded `.theory` files, selected by `spec.theories` / `[proof] theories` |
+| `[proof] theory_defs` | structured `{name, params, body}` entries in `.codegraph/config.toml` |
+| `[proof] theory_files` | `.theory` files, relative to the project root |
+| `spec.defs` | definitions carried in the tool call |
 
 ```text
+# theories/geometry.theory
 def dist2(x1, y1, x2, y2) = (x1 - x2)^2 + (y1 - y2)^2
 def slope_of_square(x) = derivative(x^2, x)
 ```
 
-Operators include `+ - * / % ^`, comparisons, `&& || ! =>`, and `ite(c, a, b)`.
-`derivative(f, x)` expands the exact polynomial derivative; `integral(f, x)`
-expands an antiderivative when the coefficients divide evenly. Expressions
-reference a definition as `{kind: "call", args: {name, args: [...]}}`; calls are
-macro-expanded before validation. Quantifiers and arrays are unsupported, so
-sequence predicates such as `sorted` stay `unknown` (`unsupported_quantifier`)
-rather than being approximated.
+```toml
+# .codegraph/config.toml
+[proof]
+solver = "z3"
+theory_files = ["theories/geometry.theory"]
+```
+
+**Referencing a definition.** Use a call expression wherever an expression is
+accepted — `pre`, `post`, `asserts[].expr`, `branch_conditions[].expr`,
+`loop_conditions[].expr`, `loops[].invariant`, and call summaries:
+
+```json
+{
+  "kind": "call",
+  "args": { "name": "slope_of_square", "args": [{ "kind": "var", "args": "x" }] }
+}
+```
+
+A complete spec claim:
+
+```json
+{
+  "claim": { "kind": "Spec", "data": { "entry_id": 100 } },
+  "spec": {
+    "params": [{ "name": "x", "sort": { "sort": "int", "width": 32 } }],
+    "pre": [{ "kind": "ge", "args": [
+      { "kind": "var", "args": "x" },
+      { "kind": "int", "args": 0 }] }],
+    "asserts": [{ "at": 4, "expr": { "kind": "eq", "args": [
+      { "kind": "call", "args": { "name": "slope_of_square", "args": [{ "kind": "var", "args": "x" }] } },
+      { "kind": "mul", "args": [{ "kind": "int", "args": 2 }, { "kind": "var", "args": "x" }] }] } }]
+  }
+}
+```
+
+With `[proof] solver = "z3"`, `slope_of_square(x)` expands to `2*x`, so the
+assertion `2*x = 2*x` is decided by the solver. Without a solver the
+obligation stays `unknown` with `solver_unavailable`; the expansion still happens, and the response still
+carries the VCs and `coverage`.
+
+**Derivative and integral.** `derivative(f, x)` walks the expanded expression
+with the sum, product, and power rules: `derivative(x^2 + 3*x, x)` gives
+`2*x + 3`. Define the pieces and the rules compose:
+
+```text
+def f(x) = x^2
+def g(x) = 3 * x
+def h(x) = derivative(f(x) * g(x), x)   # (2*x)*(3*x) + (x^2)*3
+```
+
+No derivative declaration for `f` or `g` is needed, because both have bodies.
+The result is syntactic, not algebraically normalized; Z3 closes the gap when
+it solves the obligation. `integral(f, x)` returns an antiderivative only when
+every coefficient divides the new exponent evenly (`integral(2*x, x)` gives
+`x^2`).
+
+**Limits.** The language covers Boolean and integer arithmetic. Division and
+modulo are rejected inside `derivative` because they are not polynomial
+operations; fractional integral coefficients are rejected rather than rounded.
+Quantifiers and arrays are unsupported, so sequence predicates such as `sorted`
+stay `unknown` (`unsupported_quantifier`). An opaque function with no body
+cannot be differentiated; deriving it would require a declared derivative,
+which this release does not support. Unknown definition names, wrong arity, and
+failed calculus rewrites become unsupported obligations with a description —
+they never turn an obligation into a pass.
 
 **Verdict interpretation:**
 
