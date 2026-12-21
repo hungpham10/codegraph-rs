@@ -8,6 +8,7 @@
 //! `derivative(f, x)` and `integral(f, x)`; no definition is trusted, it is
 //! inlined into the obligation.
 
+pub mod lexer;
 pub mod parse;
 
 mod calculus;

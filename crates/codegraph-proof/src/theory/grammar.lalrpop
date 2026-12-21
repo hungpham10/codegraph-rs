@@ -1,0 +1,264 @@
+//! Grammar for `.theory` files.
+//!
+//! Precedence, lowest to highest: implication (right-associative) → `||` →
+//! `&&` → comparison (non-associative) → additive → multiplicative → unary →
+//! power (right-associative) → primary.
+//!
+//! LALRPOP rejects a grammar with conflicts at build time, so an edit that
+//! breaks precedence fails `cargo build` instead of silently reparsing
+//! differently. That is why this file replaced a recursive-descent parser.
+
+use crate::contract::Contract;
+use crate::spec::{Expr, Param, Sort};
+use crate::theory::lexer::Token;
+use crate::theory::parse::{ClauseItem, FileItem, ParseFailure, loop_clause};
+use crate::theory::{Definition, ObligationDef, TheoryFile};
+
+
+grammar<'input>(input: &'input str);
+
+extern {
+    type Location = usize;
+    type Error = ParseFailure;
+
+    enum Token {
+        "int" => Token::Int(<i64>),
+        "ident" => Token::Ident(<String>),
+        "true" => Token::True,
+        "false" => Token::False,
+        "ite" => Token::Ite,
+        "def" => Token::Def,
+        "fn" => Token::Fn,
+        "loop" => Token::Loop,
+        "requires" => Token::Requires,
+        "ensures" => Token::Ensures,
+        "invariant" => Token::Invariant,
+        "decreases" => Token::Decreases,
+        "=>" => Token::Implication,
+        "||" => Token::Or,
+        "&&" => Token::And,
+        "==" => Token::Eq,
+        "=" => Token::Assign,
+        "!=" => Token::NotEq,
+        "!" => Token::Bang,
+        "<" => Token::Lt,
+        "<=" => Token::Le,
+        ">" => Token::Gt,
+        ">=" => Token::Ge,
+        "+" => Token::Plus,
+        "-" => Token::Minus,
+        "*" => Token::Star,
+        "/" => Token::Slash,
+        "%" => Token::Percent,
+        "^" => Token::Pow,
+        "(" => Token::LParen,
+        ")" => Token::RParen,
+        "," => Token::Comma,
+        ":" => Token::Colon,
+        ";" => Token::Semicolon,
+        "{" => Token::LBrace,
+        "}" => Token::RBrace,
+    }
+}
+
+/// A whole `.theory` file.
+pub File: TheoryFile = {
+    <items:Item*> => {
+        let mut file = TheoryFile::default();
+        for item in items {
+            match item {
+                FileItem::Definition(definition) => file.defs.push(definition),
+                FileItem::Obligation(obligation) => file.obligations.push(obligation),
+                FileItem::Contract(contract) => file.contracts.push(contract),
+            }
+        }
+        file
+    },
+};
+
+Item: FileItem = {
+    // Expression definition: `def name(params) = expr`.
+    "def" <name:Ident> "(" <params:Params> ")" "=" <body:Expr> => {
+        FileItem::Definition(Definition { name, params, body })
+    },
+    // Obligation macro: `def name(params) { invariant …; decreases …; }`.
+    "def" <name:Ident> "(" <params:Params> ")" "{" "invariant" <invariant:Expr> ";"
+        "decreases" <decreases:Expr> ";"? "}" => {
+        FileItem::Obligation(ObligationDef { name, params, invariant, decreases })
+    },
+    // Contract: `fn name { requires …; ensures …; invariant loop(0): …; }`.
+    "fn" <contract:ContractBody> => FileItem::Contract(contract),
+};
+
+ContractBody: Contract = {
+    <name:Ident> "{" <clauses:ClauseSeq> "}" => {
+        let mut contract = Contract {
+            name,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            invariants: Vec::new(),
+            decreases: Vec::new(),
+        };
+        for clause in clauses {
+            match clause {
+                ClauseItem::Requires(expr) => contract.requires.push(expr),
+                ClauseItem::Ensures(expr) => contract.ensures.push(expr),
+                ClauseItem::Invariant(clause) => contract.invariants.push(clause),
+                ClauseItem::Decreases(clause) => contract.decreases.push(clause),
+            }
+        }
+        contract
+    },
+};
+
+/// Clauses separated by `;`, with an optional `;` before `}`.
+///
+/// Only the final separator is optional: keeping the two forms apart is what
+/// makes `requires a requires b` a syntax error rather than two clauses.
+ClauseSeq: Vec<ClauseItem> = {
+    <clauses:Clauses> => clauses,
+    <mut clauses:Clauses> <last:Clause> => {
+        clauses.push(last);
+        clauses
+    },
+};
+
+Clauses: Vec<ClauseItem> = {
+    => Vec::new(),
+    <mut clauses:Clauses> <clause:Clause> ";" => {
+        clauses.push(clause);
+        clauses
+    },
+};
+
+Clause: ClauseItem = {
+    "requires" <expr:Expr> => ClauseItem::Requires(expr),
+    "ensures" <expr:Expr> => ClauseItem::Ensures(expr),
+    <start:@L> "invariant" "loop" "(" <index:Int> ")" ":" <expr:Expr> =>?
+        loop_clause(input, index, expr, start).map(ClauseItem::Invariant),
+    <start:@L> "decreases" "loop" "(" <index:Int> ")" ":" <expr:Expr> =>?
+        loop_clause(input, index, expr, start).map(ClauseItem::Decreases),
+};
+
+Params: Vec<Param> = {
+    => Vec::new(),
+    <params:ParamList> => params,
+};
+
+ParamList: Vec<Param> = {
+    <name:Ident> => vec![Param { name, sort: Sort::Unknown }],
+    <mut params:ParamList> "," <name:Ident> => {
+        params.push(Param { name, sort: Sort::Unknown });
+        params
+    },
+};
+
+Ident: String = {
+    "ident" => <>,
+};
+
+Int: i64 = {
+    "int" => <>,
+};
+
+/// A single expression, with no trailing input allowed.
+pub Expr: Expr = {
+    Implies,
+};
+
+Implies: Expr = {
+    Or,
+    <left:Or> "=>" <right:Implies> => Expr::Implies(Box::new(left), Box::new(right)),
+};
+
+Or: Expr = {
+    And,
+    <left:Or> "||" <right:And> => match left {
+        Expr::Or(mut items) => {
+            items.push(right);
+            Expr::Or(items)
+        }
+        other => Expr::Or(vec![other, right]),
+    },
+};
+
+And: Expr = {
+    Comparison,
+    <left:And> "&&" <right:Comparison> => match left {
+        Expr::And(mut items) => {
+            items.push(right);
+            Expr::And(items)
+        }
+        other => Expr::And(vec![other, right]),
+    },
+};
+
+Comparison: Expr = {
+    Additive,
+    <left:Additive> "==" <right:Additive> => Expr::Eq(Box::new(left), Box::new(right)),
+    <left:Additive> "!=" <right:Additive> => {
+        Expr::Not(Box::new(Expr::Eq(Box::new(left), Box::new(right))))
+    },
+    <left:Additive> "<" <right:Additive> => Expr::Lt(Box::new(left), Box::new(right)),
+    <left:Additive> "<=" <right:Additive> => Expr::Le(Box::new(left), Box::new(right)),
+    <left:Additive> ">" <right:Additive> => Expr::Gt(Box::new(left), Box::new(right)),
+    <left:Additive> ">=" <right:Additive> => Expr::Ge(Box::new(left), Box::new(right)),
+};
+
+Additive: Expr = {
+    Multiplicative,
+    <left:Additive> "+" <right:Multiplicative> => Expr::Add(Box::new(left), Box::new(right)),
+    <left:Additive> "-" <right:Multiplicative> => Expr::Sub(Box::new(left), Box::new(right)),
+};
+
+Multiplicative: Expr = {
+    Unary,
+    <left:Multiplicative> "*" <right:Unary> => Expr::Mul(Box::new(left), Box::new(right)),
+    <left:Multiplicative> "/" <right:Unary> => Expr::Div(Box::new(left), Box::new(right)),
+    <left:Multiplicative> "%" <right:Unary> => Expr::Mod(Box::new(left), Box::new(right)),
+};
+
+Unary: Expr = {
+    Power,
+    "-" <inner:Unary> => match inner {
+        Expr::Int(value) => Expr::Int(-value),
+        other => Expr::Sub(Box::new(Expr::Int(0)), Box::new(other)),
+    },
+    "!" <inner:Unary> => Expr::Not(Box::new(inner)),
+};
+
+/// `power := primary ("^" unary)?`
+///
+/// The exponent is a `Unary`, which makes `^` right-associative and binds it
+/// tighter than unary minus, so `-x^2` is `-(x^2)`.
+Power: Expr = {
+    Primary,
+    <base:Primary> "^" <exponent:Unary> => Expr::Pow(Box::new(base), Box::new(exponent)),
+};
+
+Primary: Expr = {
+    "int" => Expr::Int(<>),
+    "true" => Expr::Bool(true),
+    "false" => Expr::Bool(false),
+    "ident" => Expr::Var(<>),
+    <name:Ident> "(" <args:Args> ")" => Expr::Call { name, args },
+    "ite" "(" <cond:Expr> "," <then:Expr> "," <els:Expr> ")" => Expr::Ite {
+        cond: Box::new(cond),
+        then: Box::new(then),
+        els: Box::new(els),
+    },
+    "(" <expr:Expr> ")" => expr,
+};
+
+Args: Vec<Expr> = {
+    => Vec::new(),
+    <args:ArgList> => args,
+};
+
+ArgList: Vec<Expr> = {
+    <arg:Expr> => vec![arg],
+    <mut args:ArgList> "," <arg:Expr> => {
+        args.push(arg);
+        args
+    },
+};
