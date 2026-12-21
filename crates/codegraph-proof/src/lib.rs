@@ -4,6 +4,7 @@
 //! `proved`, `refuted`, or `unknown` with evidence. `unknown` carries an explicit
 //! reason, so an incomplete exploration is never reported as a proof.
 
+pub mod contract;
 pub mod coverage;
 pub mod ir;
 pub mod kernel;
@@ -18,6 +19,7 @@ use codegraph_core::{Error, FlowResult, Result, TraceAction};
 use codegraph_graph::FlowStepKind;
 use serde::{Deserialize, Serialize};
 
+pub use contract::{lower_contract, Contract, LoopClause};
 pub use ir::{ExplorationBudget, IncompletenessReason};
 pub use replay::{
     branch_decisions, format_proof_report, ConversionError, ConvertedArg, ReplayEvidence,
@@ -25,7 +27,7 @@ pub use replay::{
 };
 pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
-pub use theory::Definition;
+pub use theory::{Definition, ObligationDef};
 pub use vc::{
     SpecGap, SpecProof, SpecRequirement, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome,
     VerificationCondition,

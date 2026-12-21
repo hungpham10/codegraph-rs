@@ -11,6 +11,7 @@ description = "Team-convention linter engine behind `codegraph lint`"
 codegraph-core = { path = "../codegraph-core" }
 codegraph-extract = { path = "../codegraph-extract" }
 codegraph-graph = { path = "../codegraph-graph" }
+codegraph-proof = { path = "../codegraph-proof" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "0.8"

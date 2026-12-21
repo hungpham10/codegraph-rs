@@ -493,6 +493,21 @@ async fn goshop_flags_entrypoints_packages_and_test_contents() {
         !flagged_symbols.contains(&"helper") && !flagged_symbols.contains(&"TestHelper"),
         "unexported helper and test funcs are allowed: {flagged_symbols:?}"
     );
+
+    // Methods on types declared in a test file are implementation detail of a
+    // test helper, not production surface — regardless of the type's name.
+    assert!(
+        !flagged_symbols.contains(&"Close")
+            && !flagged_symbols.contains(&"Begin")
+            && !flagged_symbols.contains(&"Prepare"),
+        "methods on test-declared types must not be flagged: {flagged_symbols:?}"
+    );
+    // `cursor` is declared in idx.go, so `Reset` adds a method to a production
+    // type from a test file: still a violation.
+    assert!(
+        flagged_symbols.contains(&"Reset"),
+        "method on a production type still reported: {flagged_symbols:?}"
+    );
 }
 
 /// `--diff` scoping still sees a directory's whole file list, so an unchanged
@@ -516,5 +531,52 @@ async fn goshop_diff_scope_keeps_unchanged_test_files_in_view() {
             .any(|v| v.rule == "testing.package.has_test" && v.file.ends_with("pkgs/ok/ok.go")),
         "unchanged ok_test.go still counts: {:?}",
         report.violations
+    );
+}
+
+#[tokio::test]
+async fn specshop_requires_a_contract_per_function() {
+    let (root, idx) = index_for("specshop").await;
+    let p = fixture_policy(&root);
+    let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
+
+    let uncovered = rules_for(&report, "uncoveredFunc");
+    assert!(
+        uncovered.contains("proof.missing_spec"),
+        "expected missing_spec, got {uncovered:?}"
+    );
+
+    assert!(
+        !rules_for(&report, "coveredFunc").contains("proof.missing_spec"),
+        "a function with a contract must not be flagged"
+    );
+
+    // Test files need no contract.
+    let test_fn = rules_for(&report, "TestUncovered");
+    assert!(
+        !test_fn.contains("proof.missing_spec"),
+        "test functions must not be flagged, got {test_fn:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_spec_rule_is_silent_without_theory_files() {
+    // goshop configures no `[proof] theory_files`, so the engine publishes no
+    // `has_spec` field and the rule stays quiet instead of flagging everything.
+    let (root, idx) = index_for("goshop").await;
+    let mut p = fixture_policy(&root);
+    p.rhai.rules.push(codegraph_lint::policy::RuleEntry {
+        use_script: "proof.missing_spec".to_string(),
+        paths: vec!["**/*.go".to_string()],
+        ..Default::default()
+    });
+
+    let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.rule == "proof.missing_spec"),
+        "rule must not fire when no theory files are configured"
     );
 }

@@ -6,11 +6,28 @@
 //   prefixes                 — name prefixes that mark a test function
 //   allow_unexported_helpers — keep unexported helper functions in test files
 //                              (default true; exported helpers still flag)
+//   test_type_suffix         — extension marking a test file (default "_test.go").
+//                              A method whose receiver type is declared in a test
+//                              file implements a test helper (a driver.Conn mock,
+//                              say), so it is not production surface.
 const ADVICE = "Test files contain test functions; production code lives elsewhere.";
 
 fn describe(params) {
     let prefixes = params.prefixes ?? ["Test", "Benchmark", "Example", "Fuzz"];
     "Test files only contain " + prefixes.join("/") + " functions."
+}
+
+fn is_test_only_type(sym, params) {
+    if (sym.type_name ?? "") == "" {
+        return false;
+    }
+    let type_file = sym.type_file ?? "";
+    if type_file == "" {
+        return false;
+    }
+    let suffix = params.test_type_suffix ?? "_test.go";
+    // Same file counts: this rule already only runs on test files.
+    type_file == sym.file || type_file.ends_with(suffix)
 }
 
 fn check(sym) {
@@ -24,6 +41,11 @@ fn check(sym) {
     }
     // `init` is test setup, not production surface.
     if sym.name == "init" {
+        return false;
+    }
+    // Methods on fakes/mocks/stubs are implementation detail of a test helper,
+    // not production surface — e.g. driver.Conn's Close on a *fakeConn.
+    if sym.kind == "method" && is_test_only_type(sym, params) {
         return false;
     }
     if sym.kind == "method" {

@@ -18,6 +18,8 @@ codegraph-extract   = { path = "../codegraph-extract" }
 codegraph-mcp       = { path = "../codegraph-mcp", features = ["http"] }
 codegraph-graphql   = { path = "../codegraph-graphql" }
 codegraph-lint      = { path = "../codegraph-lint" }
+codegraph-core      = { path = "../codegraph-core" }
+codegraph-proof     = { path = "../codegraph-proof" }
 codegraph-installer = { path = "../codegraph-installer" }
 codegraph-docs      = { path = "../codegraph-docs" }
 clap = { workspace = true }

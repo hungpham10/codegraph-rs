@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use codegraph_extract::{ExtractStats, Orchestrator};
@@ -185,6 +185,373 @@ enum Cmd {
     },
 }
 
+/// `codegraph lint check` — runs the convention linter, the proof-contract
+/// check, or both. `--lint` and `--spec` narrow it; with neither, both run.
+///
+/// The spec half is skipped silently when no `theory_files` are configured, so
+/// existing `lint check` invocations keep their behavior.
+#[allow(clippy::too_many_arguments)]
+async fn check_dispatch(
+    root: &Utf8Path,
+    lint_only: bool,
+    spec_only: bool,
+    allow_unknown: bool,
+    paths: Vec<PathBuf>,
+    diff: Option<PathBuf>,
+    format: OutFormat,
+    fail_on: policy::Severity,
+    registry: Option<&Registry>,
+) -> Result<bool> {
+    let (run_lint, run_spec) = match (lint_only, spec_only) {
+        (true, false) => (true, false),
+        (false, true) => (false, true),
+        _ => (true, true),
+    };
+
+    let files = theory_files(root);
+    let spec_configured = !files.is_empty();
+    if spec_only && !spec_configured {
+        bail!(
+            "no theory files configured: set `theory_files` under `[proof]` in .codegraph/config.toml"
+        );
+    }
+    let run_spec = run_spec && spec_configured;
+
+    let lint_report = if run_lint {
+        Some(lint_evaluate(root, paths, diff, registry).await?)
+    } else {
+        None
+    };
+    let spec_result = if run_spec {
+        Some(spec_evaluate(root, &files, allow_unknown).await?)
+    } else {
+        None
+    };
+
+    // A single half keeps its historical output shape, including `--format json`.
+    match (&lint_report, &spec_result) {
+        (Some(report), None) => match format {
+            OutFormat::Human => print_human(report),
+            OutFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
+        },
+        (None, Some((entries, _))) => print_spec_results(entries, format == OutFormat::Json)?,
+        (Some(report), Some((entries, _))) => match format {
+            OutFormat::Human => {
+                print_human(report);
+                println!();
+                print_spec_entries(entries);
+            }
+            OutFormat::Json => {
+                let payload = serde_json::json!({
+                    "lint": report,
+                    "spec": spec_entries_json(entries),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            }
+        },
+        (None, None) => {}
+    }
+
+    let lint_failed = lint_report
+        .as_ref()
+        .is_some_and(|report| report.violations.iter().any(|v| v.severity >= fail_on));
+    let spec_failed = spec_result.as_ref().is_some_and(|(_, failed)| *failed);
+    Ok(lint_failed || spec_failed)
+}
+
+struct SpecCheckEntry {
+    contract: String,
+    file: Option<String>,
+    line: Option<u32>,
+    /// proved | refuted | unknown | error
+    status: &'static str,
+    vcs: usize,
+    detail: Option<String>,
+    reasons: Vec<String>,
+}
+
+/// `[proof] theory_files` from `.codegraph/config.toml`.
+fn theory_files(root: &Utf8Path) -> Vec<String> {
+    codegraph_extract::ExtractConfig::load(root)
+        .proof
+        .theory_files
+        .clone()
+        .unwrap_or_default()
+}
+
+/// Verify every contract found in `files`. Returns the entries and whether the
+/// run failed (refuted, unknown unless allowed, or an error per contract).
+async fn spec_evaluate(
+    root: &Utf8Path,
+    theory_files: &[String],
+    allow_unknown: bool,
+) -> Result<(Vec<SpecCheckEntry>, bool)> {
+    use codegraph_proof::{Claim, Param, ProofChecker, ProofInput, ProofStatus, Sort};
+
+    let mut contracts = Vec::new();
+    let mut obligations = Vec::new();
+    for rel in theory_files {
+        let path = root.join(rel);
+        let source =
+            std::fs::read_to_string(&path).with_context(|| format!("reading theory file {rel}"))?;
+        let parsed = codegraph_proof::theory::parse_file(&source)
+            .map_err(|e| anyhow::anyhow!("{rel}: {}", e.message))?;
+        contracts.extend(parsed.contracts);
+        obligations.extend(parsed.obligations);
+    }
+
+    if contracts.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+
+    let index = build_index(root).await?;
+    let checker = ProofChecker::default();
+    let mut entries: Vec<SpecCheckEntry> = Vec::new();
+    let mut failed = false;
+
+    for contract in &contracts {
+        let mut entry = SpecCheckEntry {
+            contract: contract.name.clone(),
+            file: None,
+            line: None,
+            status: "error",
+            vcs: 0,
+            detail: None,
+            reasons: Vec::new(),
+        };
+
+        // Resolve the symbol the same way `codegraph_symbol` does: exact name,
+        // then narrow to callable symbols, then report the candidates.
+        let resolved = match index.resolve_by_name_or_id(&contract.name, 0) {
+            Ok(r) => r,
+            Err(e) => {
+                entry.detail = Some(format!("cannot resolve `{}`: {e}", contract.name));
+                entries.push(entry);
+                failed = true;
+                continue;
+            }
+        };
+        let candidates: Vec<_> = std::iter::once(resolved.symbol.clone())
+            .flatten()
+            .chain(resolved.matches.iter().cloned())
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    codegraph_core::SymbolKind::Function | codegraph_core::SymbolKind::Method
+                )
+            })
+            .collect();
+        let Some(symbol) = candidates
+            .first()
+            .cloned()
+            .filter(|_| resolved.symbol.is_some() || candidates.len() == 1)
+        else {
+            let names: Vec<String> = candidates
+                .iter()
+                .map(|s| format!("{} (id {}, {}:{})", s.name, s.id, s.file, s.line))
+                .collect();
+            entry.detail = Some(if names.is_empty() {
+                format!(
+                    "`{}` is not a function or method in the index",
+                    contract.name
+                )
+            } else {
+                format!(
+                    "`{}` is ambiguous; retry with id:\n  {}",
+                    contract.name,
+                    names.join("\n  ")
+                )
+            });
+            entries.push(entry);
+            failed = true;
+            continue;
+        };
+
+        entry.file = Some(symbol.file.clone());
+        entry.line = Some(symbol.line);
+
+        let flow = match index.flow(symbol.id).await {
+            Ok(flow) => flow,
+            Err(e) => {
+                entry.detail = Some(format!("flow unavailable: {e}"));
+                entries.push(entry);
+                failed = true;
+                continue;
+            }
+        };
+
+        // Parameters are indexed as symbols scoped to the function, so the
+        // contract does not have to restate them.
+        let params: Vec<Param> = index
+            .function_scope(symbol.id)
+            .map(|scope| {
+                scope
+                    .parameters
+                    .into_iter()
+                    .map(|p| Param {
+                        name: p.name,
+                        sort: Sort::Unknown,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let spec = match codegraph_proof::lower_contract(
+            contract,
+            &flow.chain,
+            &flow.branch_labels,
+            &params,
+            &obligations,
+        ) {
+            Ok(spec) => spec,
+            Err(e) => {
+                entry.detail = Some(e.message);
+                entries.push(entry);
+                failed = true;
+                continue;
+            }
+        };
+
+        let mut input = ProofInput::new(Claim::Spec {
+            entry_id: symbol.id,
+        });
+        input.file = Some(symbol.file.clone());
+        input.spec = Some(spec);
+
+        let output = match checker.check_with_flow(&input, &flow) {
+            Ok(output) => output,
+            Err(e) => {
+                entry.detail = Some(format!("{e}"));
+                entries.push(entry);
+                failed = true;
+                continue;
+            }
+        };
+
+        let spec_proof = output.spec.as_ref();
+        let status = spec_proof.map(|p| p.status).unwrap_or(output.status);
+        entry.status = match status {
+            ProofStatus::Proved => "proved",
+            ProofStatus::Refuted => "refuted",
+            ProofStatus::Unknown => "unknown",
+        };
+        entry.vcs = spec_proof
+            .map(|p| p.vcs.iter().filter(|vc| vc.kind.is_obligation()).count())
+            .unwrap_or(0);
+        entry.reasons = spec_proof
+            .map(|p| &p.completeness)
+            .unwrap_or(&output.completeness)
+            .reasons
+            .iter()
+            .map(|r| r.description().to_string())
+            .collect();
+        if !matches!(status, ProofStatus::Proved) {
+            entry.detail = output.report.clone();
+        }
+
+        if matches!(status, ProofStatus::Refuted)
+            || (matches!(status, ProofStatus::Unknown) && !allow_unknown)
+        {
+            failed = true;
+        }
+        entries.push(entry);
+    }
+
+    Ok((entries, failed))
+}
+
+fn spec_entries_json(entries: &[SpecCheckEntry]) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "contract": entry.contract,
+                "file": entry.file,
+                "line": entry.line,
+                "status": entry.status,
+                "vcs": entry.vcs,
+                "detail": entry.detail,
+                "reasons": entry.reasons,
+            })
+        })
+        .collect()
+}
+
+fn print_spec_results(entries: &[SpecCheckEntry], json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&spec_entries_json(entries))?
+        );
+    } else {
+        print_spec_entries(entries);
+    }
+    Ok(())
+}
+
+fn print_spec_entries(entries: &[SpecCheckEntry]) {
+    let mut proved = 0usize;
+    let mut refuted = 0usize;
+    let mut unknown = 0usize;
+    let mut errors = 0usize;
+    for entry in entries {
+        match entry.status {
+            "proved" => {
+                proved += 1;
+                println!("✓ {} — proved ({} VCs)", entry.contract, entry.vcs);
+            }
+            "refuted" => {
+                refuted += 1;
+                println!("✗ {} — refuted", contract_location(entry));
+                print_spec_detail(entry);
+            }
+            "unknown" => {
+                unknown += 1;
+                println!("? {} — unknown", contract_location(entry));
+                for reason in &entry.reasons {
+                    println!("  reason: {reason}");
+                }
+                print_spec_detail(entry);
+            }
+            _ => {
+                errors += 1;
+                println!("✗ {} — error", entry.contract);
+                print_spec_detail(entry);
+            }
+        }
+    }
+    if refuted > 0 || unknown > 0 || errors > 0 {
+        let mut parts = vec![format!("{proved} proved")];
+        if refuted > 0 {
+            parts.push(format!("{refuted} refuted"));
+        }
+        if unknown > 0 {
+            parts.push(format!("{unknown} unknown"));
+        }
+        if errors > 0 {
+            parts.push(format!("{errors} error"));
+        }
+        println!("\n{} contract(s): {}", entries.len(), parts.join(", "));
+    }
+}
+
+fn contract_location(entry: &SpecCheckEntry) -> String {
+    match (&entry.file, entry.line) {
+        (Some(file), Some(line)) => format!("{} — {}:{}", entry.contract, file, line),
+        (Some(file), None) => format!("{} — {}", entry.contract, file),
+        _ => entry.contract.clone(),
+    }
+}
+
+fn print_spec_detail(entry: &SpecCheckEntry) {
+    let Some(detail) = &entry.detail else {
+        return;
+    };
+    for line in detail.lines() {
+        println!("  {line}");
+    }
+}
+
 /// `codegraph lint <subcommand>` — convention linter over the workspace.
 ///
 /// Config sources, in precedence order:
@@ -195,11 +562,31 @@ async fn cmd_lint(root: &Utf8Path, command: LintCmd, registry: Option<&str>) -> 
     let reg = packs::resolve_registry(registry).ok();
     match command {
         LintCmd::Check {
+            lint,
+            spec,
+            allow_unknown,
             paths,
             diff,
             format,
             fail_on,
-        } => lint_check(root, paths, diff, format, fail_on, reg.as_ref()).await,
+        } => {
+            let failed = check_dispatch(
+                root,
+                lint,
+                spec,
+                allow_unknown,
+                paths,
+                diff,
+                format,
+                fail_on,
+                reg.as_ref(),
+            )
+            .await?;
+            if failed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         LintCmd::Coverage {
             paths,
             diff,
@@ -239,30 +626,18 @@ fn load_lint_policy(
     Ok(pol)
 }
 
-async fn lint_check(
+/// Evaluate the policy without printing. Shared by `lint check` and the
+/// combined `lint check --lint/--spec` form.
+async fn lint_evaluate(
     root: &Utf8Path,
     paths: Vec<PathBuf>,
     diff: Option<PathBuf>,
-    format: OutFormat,
-    fail_on: policy::Severity,
     registry: Option<&Registry>,
-) -> Result<()> {
+) -> Result<codegraph_lint::engine::CheckReport> {
     let pol = load_lint_policy(root, registry, true)?;
-
     let scope = build_scope(diff, paths)?;
-
     let index = build_index(root).await?;
-    let report = evaluate(&index, &scope, &pol, root.as_std_path()).await?;
-
-    match format {
-        OutFormat::Human => print_human(&report),
-        OutFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-    }
-
-    if report.violations.iter().any(|v| v.severity >= fail_on) {
-        std::process::exit(1);
-    }
-    Ok(())
+    evaluate(&index, &scope, &pol, root.as_std_path()).await
 }
 
 /// Coverage measurement over a scope, shared by the `coverage` subcommand and
@@ -476,7 +851,18 @@ fn lint_pack(root: &Utf8Path, command: PackCmd, registry: Option<Registry>) -> R
 #[derive(Subcommand, Debug)]
 enum LintCmd {
     /// Evaluate the policy over the repository (whole repo, paths, or a diff).
+    /// Also verifies proof contracts from `[proof] theory_files` — pass `--lint`
+    /// or `--spec` to run only one half.
     Check {
+        /// Run only the convention linter (skip proof contracts).
+        #[arg(long)]
+        lint: bool,
+        /// Run only the proof-contract check (skip the linter).
+        #[arg(long)]
+        spec: bool,
+        /// (spec) Exit 0 when a contract verdict is unknown; only refutations fail.
+        #[arg(long)]
+        allow_unknown: bool,
         /// File or directory paths to scope the check to (default: whole repo).
         paths: Vec<PathBuf>,
         /// Read a unified diff from a file path or `-` (stdin) and check only changed symbols.
@@ -543,7 +929,7 @@ enum PackCmd {
     Update,
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum OutFormat {
     Human,
     Json,

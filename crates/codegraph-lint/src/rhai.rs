@@ -300,6 +300,114 @@ fn is_exported(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
 }
 
+/// Base name of a type reference: strips pointer/reference markers, generic
+/// arguments and a path prefix (`*pkg.Foo<T>` -> `Foo`).
+fn base_type_name(raw: &str) -> &str {
+    let t = raw.trim().trim_start_matches(['*', '&']).trim();
+    let t = t.split('<').next().unwrap_or(t);
+    let t = t.rsplit('.').next().unwrap_or(t);
+    t.trim()
+}
+
+/// Where class-like symbols are declared, keyed by (directory, type name).
+///
+/// Lets a method rule ask where its receiver type is declared without a second
+/// index query — the question "is this method on a type that exists only in a
+/// test file" cannot be answered from the method symbol alone.
+#[derive(Default)]
+pub(crate) struct TypeDecls {
+    by_key: HashMap<(String, String), Vec<String>>,
+}
+
+impl TypeDecls {
+    fn from_symbols(symbols: &[Symbol], root: &Path) -> Self {
+        let mut by_key: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for s in symbols {
+            if !matches!(
+                s.kind,
+                SymbolKind::Class | SymbolKind::Interface | SymbolKind::Enum
+            ) {
+                continue;
+            }
+            let file = rel_path(&s.file, root);
+            by_key
+                .entry((parent_dir(&file), s.name.clone()))
+                .or_default()
+                .push(file);
+        }
+        Self { by_key }
+    }
+
+    /// Repo-relative file declaring `s`'s receiver type. Empty when the type is
+    /// unknown or ambiguous within the directory.
+    fn type_file(&self, s: &Symbol, root: &Path) -> String {
+        let Some(raw) = s.type_name.as_deref() else {
+            return String::new();
+        };
+        let ty = base_type_name(raw);
+        if ty.is_empty() {
+            return String::new();
+        }
+        let file = rel_path(&s.file, root);
+        let Some(candidates) = self.by_key.get(&(parent_dir(&file), ty.to_string())) else {
+            return String::new();
+        };
+        // Prefer a declaration in the method's own file, then a unique match.
+        if candidates.contains(&file) {
+            return file;
+        }
+        match candidates.as_slice() {
+            [only] => only.clone(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Contract names declared in `[proof] theory_files`.
+///
+/// Lets a rule ask "does this function have a spec" without parsing the theory
+/// files itself. Empty when no theory files are configured, which callers treat
+/// as "spec coverage is not being tracked" rather than "nothing is specified".
+#[derive(Default)]
+pub(crate) struct SpecDecls {
+    names: std::collections::HashSet<String>,
+    configured: bool,
+}
+
+impl SpecDecls {
+    fn load(root: &Path) -> Self {
+        let Some(root) = camino::Utf8Path::from_path(root) else {
+            return Self::default();
+        };
+        let files = codegraph_extract::ExtractConfig::load(root)
+            .proof
+            .theory_files;
+        let Some(files) = files.filter(|f| !f.is_empty()) else {
+            return Self::default();
+        };
+        let mut names = std::collections::HashSet::new();
+        for rel in &files {
+            let path = root.join(rel);
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            // A parse error is surfaced by `codegraph lint check --spec`; here it
+            // must not turn every symbol into "uncovered".
+            if let Ok(parsed) = codegraph_proof::theory::parse_file(&source) {
+                names.extend(parsed.contracts.into_iter().map(|c| c.name));
+            }
+        }
+        Self {
+            names,
+            configured: true,
+        }
+    }
+
+    fn has_spec(&self, s: &Symbol) -> bool {
+        self.names.contains(&s.name)
+    }
+}
+
 /// Build the `sym` map passed to `check` hooks. `pub(crate)` so tests can craft
 /// synthetic symbols without a real index.
 pub(crate) fn symbol_map(s: &Symbol, root: &Path) -> Map {
@@ -320,6 +428,12 @@ pub(crate) fn symbol_map(s: &Symbol, root: &Path) -> Map {
     );
     m.insert("language".into(), Dynamic::from(s.language.clone()));
     m.insert("exported".into(), Dynamic::from(is_exported(&s.name)));
+    // Receiver/owner type for methods (Go `func (f *File) Write` -> "File"), so
+    // rules can target methods on specific types. Empty when unavailable.
+    m.insert(
+        "type_name".into(),
+        Dynamic::from(s.type_name.clone().unwrap_or_default()),
+    );
     let anns: Array = s
         .annotations
         .iter()
@@ -331,6 +445,20 @@ pub(crate) fn symbol_map(s: &Symbol, root: &Path) -> Map {
         })
         .collect();
     m.insert("annotations".into(), Dynamic::from(anns));
+    m
+}
+
+/// As `symbol_map`, plus two fields only the engine can answer:
+/// `type_file` (where a method's receiver type is declared) and `has_spec`
+/// (whether a contract names the symbol, when theory files are configured).
+fn symbol_map_in(s: &Symbol, root: &Path, decls: &TypeDecls, specs: &SpecDecls) -> Map {
+    let mut m = symbol_map(s, root);
+    if matches!(s.kind, SymbolKind::Method) {
+        m.insert("type_file".into(), Dynamic::from(decls.type_file(s, root)));
+    }
+    if specs.configured && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+        m.insert("has_spec".into(), Dynamic::from(specs.has_spec(s)));
+    }
     m
 }
 
@@ -461,9 +589,16 @@ pub async fn run(
 
     let mut violations: Vec<Violation> = Vec::new();
 
+    let all_symbols = collect_symbols(index, RULE_SYMBOL_KINDS, &CheckScope::All, root);
+    // Declaring files for class-like symbols, so a method rule can tell whether
+    // its receiver type lives only in a test file.
+    let type_decls = TypeDecls::from_symbols(&all_symbols, root);
+    // Contract names from `[proof] theory_files`, so a rule can require one.
+    let specs = SpecDecls::load(root);
+
     if needs_all {
         for s in collect_symbols(index, RULE_SYMBOL_KINDS, scope, root) {
-            let sym = symbol_map(&s, root);
+            let sym = symbol_map_in(&s, root, &type_decls, &specs);
             for inst in &insts {
                 if !inst.hooks.check || !in_scope(inst, &s, root) {
                     continue;
@@ -492,7 +627,7 @@ pub async fn run(
                         callers = Some(index.callers(s.id, 1).await.unwrap_or_default());
                     }
                     let args = (
-                        symbol_map(&s, root),
+                        symbol_map_in(&s, root, &type_decls, &specs),
                         callee_maps(callees.as_ref().unwrap(), root),
                         callee_maps(callers.as_ref().unwrap(), root),
                     );
@@ -507,7 +642,10 @@ pub async fn run(
                             Err(_) => Vec::new(),
                         });
                     }
-                    let args = (symbol_map(&s, root), markers.clone().unwrap());
+                    let args = (
+                        symbol_map_in(&s, root, &type_decls, &specs),
+                        markers.clone().unwrap(),
+                    );
                     if let Some(d) = lib.invoke(inst, CHECK_FLOW, &s.name, args) {
                         emit(&mut violations, inst, &s, root, policy, &d);
                     }
@@ -517,7 +655,7 @@ pub async fn run(
     }
 
     if needs_dir {
-        for (dir, files) in dir_context(index, scope, root) {
+        for (dir, files) in dir_context(index, scope, root, &type_decls, &specs) {
             let files_dyn: Dynamic = Dynamic::from(
                 files
                     .iter()
@@ -550,6 +688,8 @@ fn dir_context(
     index: &GraphIndex,
     scope: &CheckScope,
     root: &Path,
+    decls: &TypeDecls,
+    specs: &SpecDecls,
 ) -> std::collections::BTreeMap<String, Vec<Map>> {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -563,7 +703,7 @@ fn dir_context(
         by_file_maps.insert(
             rel,
             syms.iter()
-                .map(|s| Dynamic::from(symbol_map(s, root)))
+                .map(|s| Dynamic::from(symbol_map_in(s, root, decls, specs)))
                 .collect(),
         );
     }
@@ -764,6 +904,10 @@ pub fn builtin_scripts() -> &'static [(&'static str, &'static str)] {
             include_str!("../rules_builtin/testing.missing_test.rhai"),
         ),
         (
+            crate::policy::RULE_MISSING_SPEC,
+            include_str!("../rules_builtin/proof.missing_spec.rhai"),
+        ),
+        (
             crate::policy::RULE_DENY_CALL,
             include_str!("../rules_builtin/security.deny_call.rhai"),
         ),
@@ -804,6 +948,18 @@ mod tests {
     use codegraph_core::ScopeLevel;
 
     fn fake_sym(name: &str, kind: SymbolKind, line: u32, end_line: u32, sig: &str) -> Symbol {
+        fake_sym_typed(name, kind, line, end_line, sig, None)
+    }
+
+    /// As `fake_sym`, with an explicit receiver/owner type for method tests.
+    fn fake_sym_typed(
+        name: &str,
+        kind: SymbolKind,
+        line: u32,
+        end_line: u32,
+        sig: &str,
+        type_name: Option<&str>,
+    ) -> Symbol {
         Symbol {
             id: 0,
             name: name.to_string(),
@@ -811,7 +967,7 @@ mod tests {
             scope: ScopeLevel::Global,
             scope_id: 0,
             type_ref: 0,
-            type_name: None,
+            type_name: type_name.map(str::to_string),
             file: "src/x.rs".to_string(),
             line,
             end_line,
@@ -834,6 +990,62 @@ mod tests {
 
     fn arr(items: &[&str]) -> Array {
         items.iter().map(|s| Dynamic::from(s.to_string())).collect()
+    }
+
+    #[test]
+    fn type_file_resolves_receiver_declaration() {
+        let decl = |name: &str, file: &str| {
+            let mut s = fake_sym(name, SymbolKind::Class, 1, 1, "");
+            s.file = file.to_string();
+            s
+        };
+        let method = |name: &str, file: &str, ty: &str| {
+            let mut s = fake_sym_typed(name, SymbolKind::Method, 5, 6, "", Some(ty));
+            s.file = file.to_string();
+            s
+        };
+
+        let root = Path::new(".");
+        let symbols = vec![
+            decl("fakeConn", "pkgs/pool/fake_test.go"),
+            decl("cursor", "pkgs/index/idx.go"),
+            decl("Store", "pkgs/store/store.go"),
+        ];
+        let decls = TypeDecls::from_symbols(&symbols, root);
+
+        // Declared in a test file → resolved, so the rule can exempt it.
+        let m = method("Close", "pkgs/pool/fake_test.go", "fakeConn");
+        assert_eq!(decls.type_file(&m, root), "pkgs/pool/fake_test.go");
+
+        // Declared in a production file → resolved, so the rule still flags it.
+        let m = method("Reset", "pkgs/index/idx_test.go", "cursor");
+        assert_eq!(decls.type_file(&m, root), "pkgs/index/idx.go");
+
+        // Pointer and generic decoration is stripped before the lookup.
+        let m = method("Get", "pkgs/store/store.go", "*Store<int>");
+        assert_eq!(decls.type_file(&m, root), "pkgs/store/store.go");
+
+        // An external type (driver.Conn) has no declaration in the index.
+        let m = method("Open", "pkgs/pool/driver_test.go", "Conn");
+        assert_eq!(decls.type_file(&m, root), "");
+    }
+
+    #[test]
+    fn symbol_map_exposes_type_name_for_methods() {
+        let s = fake_sym_typed(
+            "Write",
+            SymbolKind::Method,
+            10,
+            40,
+            "func (f *File) Write()",
+            Some("File"),
+        );
+        let m = symbol_map(&s, Path::new("."));
+        assert_eq!(m.get("type_name").unwrap().to_string(), "File");
+        // Functions carry no type_name, so rules must tolerate the empty string.
+        let f = fake_sym("helper", SymbolKind::Function, 1, 3, "fn helper() {}");
+        let m2 = symbol_map(&f, Path::new("."));
+        assert_eq!(m2.get("type_name").unwrap().to_string(), "");
     }
 
     #[test]

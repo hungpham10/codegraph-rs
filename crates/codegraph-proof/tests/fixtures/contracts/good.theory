@@ -1,0 +1,11 @@
+# A contract the engine can prove: every clause mentions a parameter, and the
+# loop guard (`i < n`) comes from the index — the contract does not restate it.
+def BoundedCounter(var, bound) {
+    invariant var <= bound;
+    decreases bound - var;
+}
+
+fn countUp {
+    requires n >= 0;
+    invariant loop(0): BoundedCounter(i, n);
+}

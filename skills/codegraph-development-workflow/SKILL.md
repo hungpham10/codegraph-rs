@@ -186,6 +186,23 @@ Hook selection:
 test file is unchanged. Each file map is
 `{ path, language, symbols: [{ name, kind, line, end_line, exported, ... }] }`.
 
+For methods, `sym.type_name` is the receiver type and `sym.type_file` is the
+file that declares it (both empty when unknown). Use `type_file` to tell a mock
+from production code: a method whose receiver type is declared in a test file
+implements a test helper, whatever the type is called.
+
+```rhai
+fn check(sym) {
+    if sym.kind != "method" { return false; }
+    // Mock/fake declared in a test file: not production surface.
+    if (sym.type_file ?? "").ends_with("_test.go") { return false; }
+    #{ message: "test file declares method `" + sym.name + "`" }
+}
+```
+
+Naming heuristics (`fake*`, `mock*`) miss helpers called `prepareConn`; the
+declaring file is the reliable signal.
+
 Return `false` to pass, a string for a default violation, or a map with
 `message`, `hint`, `severity`, and optional `file`/`line`/`symbol` overrides.
 `params` on the policy entry becomes the script's `params` map, so one script

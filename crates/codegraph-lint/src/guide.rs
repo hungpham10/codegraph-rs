@@ -99,6 +99,11 @@ params = { layers = [{ name = "controller", paths = ["src/controllers/**", "**/*
 use = "testing.missing_test"
 params = { require = true, test_paths = ["tests/**", "**/*_test.rs", "**/*_test.go", "**/test_*.py"], selectors = [{ layers = ["service"] }, { min_lines = 20 }] }
 
+# --- proof (requires `[proof] theory_files` in .codegraph/config.toml) ---
+# [[rhai.rule]]
+# use = "proof.missing_spec"
+# params = { kinds = ["function", "method"], skip_tests = true }
+
 # --- testing (coverage estimate + threshold) ---
 # A logic function counts as covered when a test file calls it (call-graph
 # estimate, no test run). `line` makes `codegraph lint check` fail below 80%.

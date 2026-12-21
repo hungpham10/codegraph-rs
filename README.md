@@ -172,6 +172,7 @@ binaries → radare2 (r2pipe) ──┘
 | Binary Analysis (radare2) | `docs/binary-analysis.md` |
 | Linter | `docs/codegraph-lint.md` |
 | Linter Coverage | `docs/codegraph-lint-coverage.md` |
+| Spec Language (contracts) | `docs/spec-language-design.md` |
 | Why Rust (Rewrite Story) | `docs/why-rust.md` |
 | Development Guide | `docs/development.md` |
 

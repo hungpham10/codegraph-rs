@@ -1,0 +1,5 @@
+version = 1
+
+[[rhai.rule]]
+use = "proof.missing_spec"
+paths = ["**/*.go"]
