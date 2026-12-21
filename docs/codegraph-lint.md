@@ -110,11 +110,12 @@ max_lines = 120
 | `style.function.max_nesting` | Style | Nesting depth heuristic from flow markers | `warning` |
 | `style.naming` | Style | Name matches the configured glob per kind | `warning` |
 | `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
-| `architecture.entrypoint.main` | Architecture | Directory scoped as an entrypoint defines exactly one `main` | `blocking` |
-| `architecture.entrypoint.no_main` | Architecture | Directory scoped as shared code defines no `main` | `blocking` |
 | `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
-| `testing.package.has_test` | Testing | Directory with source files has no test file | `required` |
-| `testing.file.only_tests` | Testing | Test file declares a function that is not a test | `warning` |
+
+Builtin rules are language-agnostic. Layout conventions that are specific to a
+project or stack (Go `cmd/` entrypoints, package test files, …) are written as
+project-local rules under `.codegraph/rules/`; see "Directory rules" below and
+the `codegraph-development-workflow` skill.
 
 Severity model (least → most serious): `info`, `warning`, `required`,
 `blocking`. Layers are mapped from file-path globs; boundary edges are
@@ -146,38 +147,43 @@ entry match the directory path (`paths = ["cmd/**"]`).
 Because the file list always covers the whole directory, `--diff` runs do not
 report a package as untested just because its `_test.go` was outside the diff.
 
-### Go layout pack
+### Example: project-local layout rules
 
-`codegraph lint pack add golang` installs the Go layout fragment
-(`.codegraph/packs/golang.policy.toml`), which scopes the four rules above to
-the conventional Go tree:
+Builtin rules stay language-agnostic, so repo conventions live with the repo:
+drop scripts in `.codegraph/rules/` and reference them from the policy.
+
+```rhai
+// .codegraph/rules/architecture.entrypoint.main.rhai
+const ADVICE = "Each entrypoint directory defines exactly one `main` function.";
+
+fn check_dir(dir, files) {
+    let mains = [];
+    for f in files {
+        for s in f.symbols {
+            if s.kind == "function" && s.name == "main" { mains.push(s); }
+        }
+    }
+    if mains.len() == 1 { return false; }
+    if mains.len() == 0 {
+        return #{ message: "entrypoint `" + dir + "` defines no `main`",
+                  hint: "add `package main` with `func main()`" };
+    }
+    #{ message: "entrypoint `" + dir + "` defines " + mains.len() + " `main` functions",
+       hint: "give each program its own directory",
+       file: mains[1].file, line: mains[1].line }
+}
+```
 
 ```toml
+# .codegraph/policy.toml
 [[rhai.rule]]
 use = "architecture.entrypoint.main"
 paths = ["cmd/*", "cmd/**"]
-
-[[rhai.rule]]
-use = "architecture.entrypoint.no_main"
-paths = ["pkgs/**", "pkg/**", "internal/**"]
-exclude = ["cmd/**", "internal/cmd/**"]
-
-[[rhai.rule]]
-use = "testing.package.has_test"
-paths = ["pkgs/**", "pkg/**", "internal/**"]
-params = { suffix = ".go", test_suffix = "_test.go" }
-
-[[rhai.rule]]
-use = "testing.file.only_tests"
-paths = ["**/*_test.go"]
-params = { prefixes = ["Test", "Benchmark", "Example", "Fuzz"], allow_unexported_helpers = true }
 ```
 
-Adjust the globs to the repo's layout. `testing.file.only_tests` allows
-`init`, `Test*/Benchmark*/Example*/Fuzz*`, and (by default) unexported helper
-functions; exported helpers and methods in test files flag. Enable
-`testing.missing_test` with `test_paths = ["**/*_test.go"]` when per-function
-tests should gate the build.
+`tests/fixtures/goshop` in `crates/codegraph-lint` is a complete example: four
+local rules covering entrypoints, shared packages, package test files, and
+test-file contents.
 
 ## Scope resolution
 

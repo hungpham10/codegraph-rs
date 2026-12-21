@@ -25,7 +25,7 @@ pub struct Pack {
 
 /// All built-in packs.
 pub fn builtin_packs() -> &'static [Pack] {
-    &[SECURITY_PACK, GOLANG_PACK]
+    &[SECURITY_PACK]
 }
 
 /// Demo security pack: dangerous calls, weak crypto, unsafe deserialization.
@@ -49,17 +49,6 @@ pub const SECURITY_PACK: Pack = Pack {
             include_str!("../packs/security/rules/security.dangerous_deserialize.rhai"),
         ),
     ],
-};
-
-/// Go layout pack: one `main` per entrypoint dir, none in shared packages,
-/// every package has a test file, test files hold only test functions. All four
-/// rules are builtins, so this pack is just the policy fragment that scopes and
-/// enables them.
-pub const GOLANG_PACK: Pack = Pack {
-    name: "golang",
-    description: "Go layout: entrypoints vs packages, package test files, test-file contents.",
-    fragment: include_str!("../packs/golang/policy.fragment.toml"),
-    rules: &[],
 };
 
 /// Copy a pack's scripts + fragment into `root` (existing files are left

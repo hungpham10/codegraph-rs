@@ -768,22 +768,6 @@ pub fn builtin_scripts() -> &'static [(&'static str, &'static str)] {
             include_str!("../rules_builtin/security.deny_call.rhai"),
         ),
         (
-            crate::policy::RULE_ENTRYPOINT_MAIN,
-            include_str!("../rules_builtin/architecture.entrypoint.main.rhai"),
-        ),
-        (
-            crate::policy::RULE_ENTRYPOINT_NO_MAIN,
-            include_str!("../rules_builtin/architecture.entrypoint.no_main.rhai"),
-        ),
-        (
-            crate::policy::RULE_PACKAGE_HAS_TEST,
-            include_str!("../rules_builtin/testing.package.has_test.rhai"),
-        ),
-        (
-            crate::policy::RULE_TEST_FILE_ONLY_TESTS,
-            include_str!("../rules_builtin/testing.file.only_tests.rhai"),
-        ),
-        (
             crate::policy::RULE_DENY_SYMBOL,
             include_str!("../rules_builtin/security.deny_symbol.rhai"),
         ),

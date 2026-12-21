@@ -61,10 +61,6 @@ pub const RULE_MISSING_TEST: &str = "testing.missing_test";
 pub const RULE_COVERAGE: &str = "testing.coverage";
 pub const RULE_DENY_CALL: &str = "security.deny_call";
 pub const RULE_DENY_SYMBOL: &str = "security.deny_symbol";
-pub const RULE_ENTRYPOINT_MAIN: &str = "architecture.entrypoint.main";
-pub const RULE_ENTRYPOINT_NO_MAIN: &str = "architecture.entrypoint.no_main";
-pub const RULE_PACKAGE_HAS_TEST: &str = "testing.package.has_test";
-pub const RULE_TEST_FILE_ONLY_TESTS: &str = "testing.file.only_tests";
 
 // ==================== Rule entries ====================
 
@@ -238,8 +234,8 @@ impl Policy {
 /// default; everything else is a warning unless configured otherwise.
 pub fn default_severity(rule_id: &str) -> Severity {
     match rule_id {
-        RULE_BOUNDARY | RULE_ENTRYPOINT_MAIN | RULE_ENTRYPOINT_NO_MAIN => Severity::Blocking,
-        RULE_MISSING_TEST | RULE_COVERAGE | RULE_PACKAGE_HAS_TEST => Severity::Required,
+        RULE_BOUNDARY => Severity::Blocking,
+        RULE_MISSING_TEST | RULE_COVERAGE => Severity::Required,
         _ if rule_id.starts_with("security.") => Severity::Required,
         _ => Severity::Warning,
     }
