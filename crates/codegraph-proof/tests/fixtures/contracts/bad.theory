@@ -1,0 +1,6 @@
+# A contract the engine refutes: `i > n` cannot hold on entry when `n >= 0`
+# and the loop guard is `i < n`. Kept as a test input for the failure path.
+fn badContract {
+    requires n >= 0;
+    invariant loop(0): i > n;
+}

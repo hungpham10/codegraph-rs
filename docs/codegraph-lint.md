@@ -111,11 +111,18 @@ max_lines = 120
 | `style.naming` | Style | Name matches the configured glob per kind | `warning` |
 | `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
 | `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
+| `proof.missing_spec` | Proof | Function or method with no `fn` contract in `[proof] theory_files` | `warning` |
 
 Builtin rules are language-agnostic. Layout conventions that are specific to a
 project or stack (Go `cmd/` entrypoints, package test files, …) are written as
 project-local rules under `.codegraph/rules/`; see "Directory rules" below and
 the `codegraph-development-workflow` skill.
+
+`proof.missing_spec` only runs when `[proof] theory_files` lists at least one
+file; without it the engine publishes no `has_spec` value and the rule stays
+silent rather than reporting every function. Symbols in test files are skipped
+(`skip_tests = false` disables that), and `kinds` narrows it below the default
+`["function", "method"]`. See [`spec-language-design.md`](spec-language-design.md).
 
 Severity model (least → most serious): `info`, `warning`, `required`,
 `blocking`. Layers are mapped from file-path globs; boundary edges are
@@ -136,7 +143,10 @@ fn check_dir(dir, files) { ... }   // once per directory
 - `files` — every file in that directory (not just the files in `--diff`
   scope), each a map:
   `{ path, language, symbols: [{ name, kind, line, end_line, exported, ... }] }`.
-  `exported` is true when the name starts with an uppercase letter.
+  `exported` is true when the name starts with an uppercase letter. For methods,
+  `type_name` is the receiver type and `type_file` is the repo-relative file
+  declaring it (both empty when unknown), so a rule can distinguish a mock
+  declared in a test file from a method added to a production type.
 
 Return `false`/`()` to pass, a string for a default violation, or a map
 `{ message, hint, severity, file, line, symbol }`. `file`/`line`/`symbol`
@@ -196,6 +206,7 @@ relax rules in legacy areas without weakening them repo-wide.
 
 ```
 codegraph lint check    [paths...] [--diff <file|->] [--format human|json] [--fail-on info|warning|required|blocking]
+                        [--lint|--spec] [--allow-unknown]
 codegraph lint coverage [paths...] [--diff <file|->] [--format human|json] [--fail-on ...]
 codegraph lint guide    [path]
 codegraph lint init     [--pack <name>]
@@ -218,6 +229,13 @@ linter.
   warnings alone do not).
 - `--diff` accepts a unified diff (file path or `-` for stdin) and evaluates
   only symbols overlapping the diff hunks — cheap change-aware validation.
+- `--lint` / `--spec` narrow `check` to one half. With neither, it runs the
+  linter and then the proof contracts from `[proof] theory_files`; the spec half
+  is skipped when no theory files are configured, so existing invocations are
+  unchanged. `--allow-unknown` keeps a contract that the engine cannot decide
+  from failing the build. See [`spec-language-design.md`](spec-language-design.md).
+- `--format json` with both halves emits `{ "lint": <report>, "spec": [...] }`;
+  with one half it emits that half's usual shape.
 
 Human output is rustc-style:
 

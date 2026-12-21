@@ -16,7 +16,7 @@ use crate::spec::{Expr, Param, Sort, Spec, SpecError};
 use std::collections::{BTreeMap, HashMap};
 
 pub use calculus::{contains_var, derivative, integral};
-pub use parse::parse_theory;
+pub use parse::{parse_expr, parse_file, parse_theory, TheoryFile};
 
 /// A named definition: params are bound to the call's argument expressions,
 /// and `body` is spliced in.
@@ -32,6 +32,20 @@ impl Definition {
     fn arity(&self) -> usize {
         self.params.len()
     }
+}
+
+/// An obligation macro: `def Name(params) { invariant …; decreases … }`.
+///
+/// Unlike [`Definition`], which splices one expression, this produces the pair
+/// a loop obligation needs, so a `fn` clause can write
+/// `invariant loop(0): BoundedCounter(i, n)` instead of repeating both.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ObligationDef {
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<Param>,
+    pub invariant: Expr,
+    pub decreases: Expr,
 }
 
 const MATH_THEORY: &str = include_str!("../../theories/math.theory");

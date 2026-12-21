@@ -3,8 +3,15 @@
 //! Grammar (lowest to highest precedence):
 //!
 //! ```text
-//! definitions := definition*
+//! file        := item*
+//! item        := definition | obligation | contract
 //! definition  := "def" IDENT "(" params? ")" "=" expr
+//! obligation  := "def" IDENT "(" params? ")" "{" "invariant" expr ";" "decreases" expr ";"? "}"
+//! contract    := "fn" IDENT "{" clause* "}"
+//! clause      := "requires" expr ";"
+//!              | "ensures"  expr ";"
+//!              | ("invariant"|"decreases") "loop" "(" INT ")" ":" expr ";"
+//! params      := IDENT ("," IDENT)*
 //! expr        := implication
 //! implication := or ("=>" implication)?
 //! or          := and ("||" and)*
@@ -17,10 +24,21 @@
 //! primary     := INT | "true" | "false" | IDENT ("(" args? ")")? | "(" expr ")"
 //! ```
 //!
+//! The final `;` before `}` may be omitted.
+//!
 //! `#` starts a comment that runs to the end of the line.
 
+use crate::contract::{Contract, LoopClause};
 use crate::spec::{Expr, Param, Sort, SpecError};
-use crate::theory::Definition;
+use crate::theory::{Definition, ObligationDef};
+
+/// A parsed `.theory` file: definitions, obligation macros, and contracts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TheoryFile {
+    pub defs: Vec<Definition>,
+    pub obligations: Vec<ObligationDef>,
+    pub contracts: Vec<Contract>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -151,6 +169,22 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         "="
                     }
+                    '{' => {
+                        self.bump();
+                        "{"
+                    }
+                    '}' => {
+                        self.bump();
+                        "}"
+                    }
+                    ';' => {
+                        self.bump();
+                        ";"
+                    }
+                    ':' => {
+                        self.bump();
+                        ":"
+                    }
                     other => {
                         return Err(self.error(start, &format!("unexpected character {other:?}")));
                     }
@@ -248,35 +282,147 @@ impl Parser {
         }
     }
 
-    fn definitions(&mut self) -> Result<Vec<Definition>, SpecError> {
-        let mut defs = Vec::new();
+    /// Parse `def` / `fn` items until EOF.
+    fn items(&mut self) -> Result<TheoryFile, SpecError> {
+        let mut file = TheoryFile::default();
         while !matches!(self.peek(), Token::Eof) {
             let keyword = self.expect_ident()?;
-            if keyword != "def" {
-                return Err(self.error(&format!("expected `def`, found {keyword:?}")));
-            }
-            let name = self.expect_ident()?;
-            self.expect_symbol("(")?;
-            let mut params = Vec::new();
-            if !self.eat_symbol(")") {
-                loop {
-                    let param = self.expect_ident()?;
-                    params.push(Param {
-                        name: param,
-                        sort: Sort::Unknown,
-                    });
-                    if self.eat_symbol(",") {
-                        continue;
+            match keyword.as_str() {
+                "def" => {
+                    let (def, obligation) = self.definition()?;
+                    match (def, obligation) {
+                        (Some(def), None) => file.defs.push(def),
+                        (None, Some(obligation)) => file.obligations.push(obligation),
+                        _ => unreachable!("definition yields exactly one item"),
                     }
-                    self.expect_symbol(")")?;
-                    break;
+                }
+                "fn" => file.contracts.push(self.contract()?),
+                other => {
+                    return Err(self.error(&format!("expected `def` or `fn`, found {other:?}")));
                 }
             }
-            self.expect_symbol("=")?;
-            let body = self.expr()?;
-            defs.push(Definition { name, params, body });
         }
-        Ok(defs)
+        Ok(file)
+    }
+
+    /// After the `def` keyword: `name(params)` then either `= expr` (expression
+    /// theory) or `{ invariant …; decreases … }` (obligation macro).
+    #[allow(clippy::type_complexity)]
+    fn definition(&mut self) -> Result<(Option<Definition>, Option<ObligationDef>), SpecError> {
+        let name = self.expect_ident()?;
+        self.expect_symbol("(")?;
+        let params = self.params()?;
+        if self.eat_symbol("=") {
+            let body = self.expr()?;
+            return Ok((Some(Definition { name, params, body }), None));
+        }
+        self.expect_symbol("{")?;
+        let invariant = self.named_clause("invariant")?;
+        let decreases = self.named_clause("decreases")?;
+        self.expect_clause_end()?;
+        self.expect_symbol("}")?;
+        Ok((
+            None,
+            Some(ObligationDef {
+                name,
+                params,
+                invariant,
+                decreases,
+            }),
+        ))
+    }
+
+    /// After the `fn` keyword: `name { clauses }`.
+    fn contract(&mut self) -> Result<Contract, SpecError> {
+        let name = self.expect_ident()?;
+        self.expect_symbol("{")?;
+        let mut contract = Contract {
+            name,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            invariants: Vec::new(),
+            decreases: Vec::new(),
+        };
+        while !self.eat_symbol("}") {
+            let keyword = self.expect_ident()?;
+            match keyword.as_str() {
+                "requires" => {
+                    contract.requires.push(self.clause_expr()?);
+                }
+                "ensures" => {
+                    contract.ensures.push(self.clause_expr()?);
+                }
+                "invariant" => contract.invariants.push(self.loop_clause()?),
+                "decreases" => contract.decreases.push(self.loop_clause()?),
+                other => {
+                    return Err(self.error(&format!(
+                        "expected `requires`, `ensures`, `invariant` or `decreases`, found {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(contract)
+    }
+
+    /// `<keyword> expr` then a clause separator, for obligation macros.
+    fn named_clause(&mut self, keyword: &str) -> Result<Expr, SpecError> {
+        let found = self.expect_ident()?;
+        if found != keyword {
+            return Err(self.error(&format!("expected {keyword:?}, found {found:?}")));
+        }
+        self.clause_expr()
+    }
+
+    /// `loop(N): expr` for a `invariant`/`decreases` clause.
+    fn loop_clause(&mut self) -> Result<LoopClause, SpecError> {
+        let keyword = self.expect_ident()?;
+        if keyword != "loop" {
+            return Err(self.error(&format!("expected `loop`, found {keyword:?}")));
+        }
+        self.expect_symbol("(")?;
+        let index = match self.advance() {
+            Token::Int(value) => {
+                u32::try_from(value).map_err(|_| self.error("loop index is too large"))?
+            }
+            other => return Err(self.error(&format!("expected loop index, found {other:?}"))),
+        };
+        self.expect_symbol(")")?;
+        self.expect_symbol(":")?;
+        let expr = self.clause_expr()?;
+        Ok(LoopClause { index, expr })
+    }
+
+    /// An expression followed by `;`, which may be omitted before `}`.
+    fn clause_expr(&mut self) -> Result<Expr, SpecError> {
+        let expr = self.expr()?;
+        self.expect_clause_end()?;
+        Ok(expr)
+    }
+
+    fn expect_clause_end(&mut self) -> Result<(), SpecError> {
+        if self.eat_symbol(";") || matches!(self.peek(), Token::Symbol("}")) {
+            return Ok(());
+        }
+        Err(self.error("expected `;`"))
+    }
+
+    fn params(&mut self) -> Result<Vec<Param>, SpecError> {
+        let mut params = Vec::new();
+        if self.eat_symbol(")") {
+            return Ok(params);
+        }
+        loop {
+            let param = self.expect_ident()?;
+            params.push(Param {
+                name: param,
+                sort: Sort::Unknown,
+            });
+            if self.eat_symbol(",") {
+                continue;
+            }
+            self.expect_symbol(")")?;
+            return Ok(params);
+        }
     }
 
     fn expr(&mut self) -> Result<Expr, SpecError> {
@@ -452,13 +598,34 @@ impl Parser {
 
 /// Parse a `.theory` source into definitions.
 pub fn parse_theory(source: &str) -> Result<Vec<Definition>, SpecError> {
+    Ok(parse_file(source)?.defs)
+}
+
+/// Parse a `.theory` source into definitions, obligation macros and contracts.
+pub fn parse_file(source: &str) -> Result<TheoryFile, SpecError> {
     let tokens = Lexer::new(source).tokenize()?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         source: source.to_string(),
     };
-    parser.definitions()
+    parser.items()
+}
+
+/// Parse a single expression, with no trailing input allowed.
+pub fn parse_expr(source: &str) -> Result<Expr, SpecError> {
+    let tokens = Lexer::new(source).tokenize()?;
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        source: source.to_string(),
+    };
+    let expr = parser.expr()?;
+    if matches!(parser.peek(), Token::Eof) {
+        Ok(expr)
+    } else {
+        Err(parser.error("unexpected trailing input after expression"))
+    }
 }
 
 #[cfg(test)]
@@ -560,5 +727,99 @@ mod tests {
             Expr::Implies(_, right) => assert!(matches!(*right, Expr::Implies(_, _))),
             other => panic!("unexpected shape: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_obligation_def() {
+        let file = parse_file(
+            r#"
+            def BoundedCounter(var, bound) {
+                invariant var <= bound;
+                decreases bound - var;
+            }
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(file.defs.len(), 0);
+        assert_eq!(file.obligations.len(), 1);
+        let obligation = &file.obligations[0];
+        assert_eq!(obligation.name, "BoundedCounter");
+        assert_eq!(obligation.params.len(), 2);
+        assert!(matches!(obligation.invariant, Expr::Le(_, _)));
+        assert!(matches!(obligation.decreases, Expr::Sub(_, _)));
+    }
+
+    #[test]
+    fn parses_contract_clauses() {
+        let file = parse_file(
+            r#"
+            fn process_order {
+                requires qty > 0 && balance >= qty * price;
+                ensures total >= 0;
+                invariant loop(0): i >= 0 && i <= n;
+                decreases loop(0): n - i;
+            }
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(file.contracts.len(), 1);
+        let contract = &file.contracts[0];
+        assert_eq!(contract.name, "process_order");
+        assert_eq!(contract.requires.len(), 1);
+        assert_eq!(contract.ensures.len(), 1, "`;` is optional before `}}`");
+        assert_eq!(contract.invariants.len(), 1);
+        assert_eq!(contract.invariants[0].index, 0);
+        assert_eq!(contract.decreases.len(), 1);
+        assert_eq!(contract.decreases[0].index, 0);
+    }
+
+    #[test]
+    fn parses_empty_contract() {
+        let file = parse_file("fn f { }").expect("parses");
+        assert_eq!(file.contracts[0].name, "f");
+        assert!(file.contracts[0].requires.is_empty());
+    }
+
+    #[test]
+    fn parses_defs_obligations_and_contracts_together() {
+        let file = parse_file(
+            r#"
+            def abs2(x) = ite(x < 0, -x, x)
+            def Inc(i, n) { invariant i <= n; decreases n - i; }
+            fn step { invariant loop(0): i <= n; }
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(file.defs.len(), 1);
+        assert_eq!(file.obligations.len(), 1);
+        assert_eq!(file.contracts.len(), 1);
+    }
+
+    #[test]
+    fn rejects_contract_without_clause_keyword() {
+        let err = parse_file("fn f { i >= 0 }").unwrap_err();
+        assert!(
+            err.message.contains("expected `requires`"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn rejects_non_integer_loop_index() {
+        let err = parse_file("fn f { invariant loop(i): i >= 0 }").unwrap_err();
+        assert!(err.message.contains("loop index"), "{}", err.message);
+    }
+
+    #[test]
+    fn rejects_missing_clause_separator() {
+        let err = parse_file("fn f { requires a requires b }").unwrap_err();
+        assert!(err.message.contains("expected `;`"), "{}", err.message);
+    }
+
+    #[test]
+    fn parse_expr_rejects_trailing_input() {
+        assert!(parse_expr("i < n").is_ok());
+        assert!(parse_expr("i < n; j > 0").is_err());
     }
 }

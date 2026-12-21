@@ -1,0 +1,3 @@
+[proof]
+solver = "none"
+theory_files = ["specs.theory"]

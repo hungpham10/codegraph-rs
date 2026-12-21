@@ -1,0 +1,5 @@
+# `coveredFunc` has a contract; `uncoveredFunc` does not.
+fn coveredFunc {
+    requires n >= 0;
+    invariant loop(0): n >= 0;
+}

@@ -58,6 +58,7 @@ pub const RULE_MAX_COMPLEXITY: &str = "style.function.max_complexity";
 pub const RULE_NAMING: &str = "style.naming";
 pub const RULE_BOUNDARY: &str = "architecture.boundary";
 pub const RULE_MISSING_TEST: &str = "testing.missing_test";
+pub const RULE_MISSING_SPEC: &str = "proof.missing_spec";
 pub const RULE_COVERAGE: &str = "testing.coverage";
 pub const RULE_DENY_CALL: &str = "security.deny_call";
 pub const RULE_DENY_SYMBOL: &str = "security.deny_symbol";
