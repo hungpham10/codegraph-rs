@@ -47,6 +47,12 @@ dropped (no `.codegraph` index required, no staleness).
 | `architecture.boundary` | Resolved call-graph edges across denied layer boundaries (layers = path globs) | blocking |
 | `testing.missing_test` | Business logic (layer or min-size selectors) with no reference from `test_paths` files — via the call-name index | required |
 
+Rules are per symbol (`check`, `check_calls`, `check_flow`) or per directory
+(`check_dir(dir, files)`), which sees every file in the directory with its
+symbols. Builtin rules are language-agnostic; stack-specific layout rules are
+project-local scripts under `.codegraph/rules/` (the `goshop` fixture is a
+worked example).
+
 `--diff` scopes evaluation to symbols overlapping diff hunks
 (`parse_unified_diff`, hunk new-line ranges) — change-aware validation.
 

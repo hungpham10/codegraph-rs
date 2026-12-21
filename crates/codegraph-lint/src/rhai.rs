@@ -34,6 +34,7 @@ use crate::policy::{Policy, Severity};
 const CHECK: &str = "check";
 const CHECK_CALLS: &str = "check_calls";
 const CHECK_FLOW: &str = "check_flow";
+const CHECK_DIR: &str = "check_dir";
 const DESCRIBE: &str = "describe";
 
 /// Symbol kinds handed to `check` (code-like decls; parameters, modules, files
@@ -57,6 +58,7 @@ struct HookSet {
     check: bool,
     check_calls: bool,
     check_flow: bool,
+    check_dir: bool,
     describe: bool,
 }
 
@@ -282,6 +284,7 @@ fn compile_rule(engine: &Engine, _id: &str, src: &str) -> anyhow::Result<RhaiRul
             CHECK => hooks.check = true,
             CHECK_CALLS => hooks.check_calls = true,
             CHECK_FLOW => hooks.check_flow = true,
+            CHECK_DIR => hooks.check_dir = true,
             DESCRIBE => hooks.describe = true,
             _ => {}
         }
@@ -290,6 +293,12 @@ fn compile_rule(engine: &Engine, _id: &str, src: &str) -> anyhow::Result<RhaiRul
 }
 
 // ==================== Symbol → rhai value conversion ====================
+
+/// Heuristic used by layout/naming rules: a symbol is exported when its name
+/// starts with an uppercase letter (Go, Rust, Java, C#).
+fn is_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
 
 /// Build the `sym` map passed to `check` hooks. `pub(crate)` so tests can craft
 /// synthetic symbols without a real index.
@@ -310,6 +319,7 @@ pub(crate) fn symbol_map(s: &Symbol, root: &Path) -> Map {
         Dynamic::from(s.doc.clone().unwrap_or_default()),
     );
     m.insert("language".into(), Dynamic::from(s.language.clone()));
+    m.insert("exported".into(), Dynamic::from(is_exported(&s.name)));
     let anns: Array = s
         .annotations
         .iter()
@@ -347,14 +357,29 @@ fn marker_names(chain: &[u64]) -> Array {
 
 // ==================== Result interpretation ====================
 
-/// Interpret a flagged value into `(message, hint, severity-from-map)`.
-fn interpret_result(
-    d: &Dynamic,
-    sym_name: &str,
-    rule_id: &str,
-) -> (String, String, Option<Severity>) {
+/// A rule's answer for one candidate. `file`/`line`/`symbol` let a rule point
+/// the violation somewhere more specific than the candidate itself (directory
+/// rules use it to blame the file that contains the offending symbol).
+struct Outcome {
+    message: String,
+    hint: String,
+    severity: Option<Severity>,
+    file: Option<String>,
+    line: Option<u32>,
+    symbol: Option<String>,
+}
+
+/// Interpret a flagged value into an [`Outcome`].
+fn interpret_result(d: &Dynamic, sym_name: &str, rule_id: &str) -> Outcome {
     if let Some(s) = d.clone().try_cast::<String>() {
-        return (s, default_hint(sym_name, rule_id), None);
+        return Outcome {
+            message: s,
+            hint: default_hint(sym_name, rule_id),
+            severity: None,
+            file: None,
+            line: None,
+            symbol: None,
+        };
     }
     if let Some(m) = d.clone().try_cast::<Map>() {
         let msg = map_str(&m, "message");
@@ -363,26 +388,40 @@ fn interpret_result(
             .get("severity")
             .and_then(|v| v.clone().try_cast::<String>())
             .and_then(|s| Severity::parse_label(&s));
-        let msg = if msg.is_empty() {
-            format!("rule `{rule_id}` flagged `{sym_name}`")
-        } else {
-            msg
-        };
-        return (
-            msg,
-            if hint.is_empty() {
+        return Outcome {
+            message: if msg.is_empty() {
+                format!("rule `{rule_id}` flagged `{sym_name}`")
+            } else {
+                msg
+            },
+            hint: if hint.is_empty() {
                 default_hint(sym_name, rule_id)
             } else {
                 hint
             },
-            sev,
-        );
+            severity: sev,
+            file: m
+                .get("file")
+                .and_then(|v| v.clone().try_cast::<String>())
+                .filter(|s| !s.is_empty()),
+            line: m
+                .get("line")
+                .and_then(|v| v.clone().try_cast::<i64>())
+                .and_then(|n| u32::try_from(n).ok()),
+            symbol: m
+                .get("symbol")
+                .and_then(|v| v.clone().try_cast::<String>())
+                .filter(|s| !s.is_empty()),
+        };
     }
-    (
-        format!("rule `{rule_id}` flagged `{sym_name}`"),
-        default_hint(sym_name, rule_id),
-        None,
-    )
+    Outcome {
+        message: format!("rule `{rule_id}` flagged `{sym_name}`"),
+        hint: default_hint(sym_name, rule_id),
+        severity: None,
+        file: None,
+        line: None,
+        symbol: None,
+    }
 }
 
 fn default_hint(sym_name: &str, rule_id: &str) -> String {
@@ -418,6 +457,7 @@ pub async fn run(
     let needs_all = insts.iter().any(|i| i.hooks.check);
     let needs_calls = insts.iter().any(|i| i.hooks.check_calls);
     let needs_flow = insts.iter().any(|i| i.hooks.check_flow);
+    let needs_dir = insts.iter().any(|i| i.hooks.check_dir);
 
     let mut violations: Vec<Violation> = Vec::new();
 
@@ -429,7 +469,7 @@ pub async fn run(
                     continue;
                 }
                 if let Some(d) = lib.invoke(inst, CHECK, &s.name, (sym.clone(),)) {
-                    emit(&mut violations, inst, &s, policy, &d);
+                    emit(&mut violations, inst, &s, root, policy, &d);
                 }
             }
         }
@@ -457,7 +497,7 @@ pub async fn run(
                         callee_maps(callers.as_ref().unwrap(), root),
                     );
                     if let Some(d) = lib.invoke(inst, CHECK_CALLS, &s.name, args) {
-                        emit(&mut violations, inst, &s, policy, &d);
+                        emit(&mut violations, inst, &s, root, policy, &d);
                     }
                 }
                 if inst.hooks.check_flow {
@@ -469,14 +509,116 @@ pub async fn run(
                     }
                     let args = (symbol_map(&s, root), markers.clone().unwrap());
                     if let Some(d) = lib.invoke(inst, CHECK_FLOW, &s.name, args) {
-                        emit(&mut violations, inst, &s, policy, &d);
+                        emit(&mut violations, inst, &s, root, policy, &d);
                     }
                 }
             }
         }
     }
 
+    if needs_dir {
+        for (dir, files) in dir_context(index, scope, root) {
+            let files_dyn: Dynamic = Dynamic::from(
+                files
+                    .iter()
+                    .map(|m| Dynamic::from(m.clone()))
+                    .collect::<Array>(),
+            );
+            for inst in &insts {
+                if !inst.hooks.check_dir || !in_scope_dir(inst, &dir) {
+                    continue;
+                }
+                if let Some(d) = lib.invoke(inst, CHECK_DIR, &dir, (dir.clone(), files_dyn.clone()))
+                {
+                    emit_dir(&mut violations, inst, &dir, &files, policy, &d);
+                }
+            }
+        }
+    }
+
     Ok(violations)
+}
+
+/// Group every file in the index by its directory and attach that file's
+/// symbols, so `check_dir` rules can reason about a package as a whole.
+///
+/// Directories are only returned when `scope` selects at least one file in
+/// them, but the file list handed to the rule always covers the whole
+/// directory — otherwise a `--diff` run would report "missing test file" just
+/// because the test file was not part of the diff.
+fn dir_context(
+    index: &GraphIndex,
+    scope: &CheckScope,
+    root: &Path,
+) -> std::collections::BTreeMap<String, Vec<Map>> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let mut by_file: HashMap<String, Vec<codegraph_core::Symbol>> = HashMap::new();
+    for s in collect_symbols(index, RULE_SYMBOL_KINDS, &CheckScope::All, root) {
+        by_file.entry(rel_path(&s.file, root)).or_default().push(s);
+    }
+    let mut by_file_maps: HashMap<String, Array> = HashMap::new();
+    for (rel, mut syms) in by_file {
+        syms.sort_by(|a, b| (a.line, &a.name).cmp(&(b.line, &b.name)));
+        by_file_maps.insert(
+            rel,
+            syms.iter()
+                .map(|s| Dynamic::from(symbol_map(s, root)))
+                .collect(),
+        );
+    }
+
+    let mut all: BTreeMap<String, Vec<Map>> = BTreeMap::new();
+    let mut in_scope: HashSet<String> = HashSet::new();
+    for f in index.files() {
+        let rel = rel_path(&f.path, root);
+        let dir = parent_dir(&rel);
+        let mut m = Map::new();
+        m.insert("path".into(), Dynamic::from(rel.clone()));
+        m.insert("language".into(), Dynamic::from(f.language.clone()));
+        m.insert(
+            "symbols".into(),
+            Dynamic::from(by_file_maps.get(&rel).cloned().unwrap_or_default()),
+        );
+        if file_in_scope(&rel, scope, root) {
+            in_scope.insert(dir.clone());
+        }
+        all.entry(dir).or_default().push(m);
+    }
+    all.retain(|dir, _| in_scope.contains(dir));
+    for files in all.values_mut() {
+        files.sort_by_key(|m| {
+            m.get("path")
+                .and_then(|v| v.clone().try_cast::<String>())
+                .unwrap_or_default()
+        });
+    }
+    all
+}
+
+/// Repo-relative parent directory ("" for files at the root), always using `/`.
+fn parent_dir(rel_file: &str) -> String {
+    match rel_file.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Whether a repo-relative file is selected by `scope`.
+fn file_in_scope(rel: &str, scope: &CheckScope, root: &Path) -> bool {
+    match scope {
+        CheckScope::All => true,
+        CheckScope::Paths(paths) => {
+            let target = Path::new(root).join(rel);
+            paths
+                .iter()
+                .any(|p| target.starts_with(Path::new(root).join(p)))
+        }
+        CheckScope::Diff(parsed) => parsed
+            .files
+            .iter()
+            .any(|fd| fd.path.trim_start_matches("a/").trim_start_matches("b/") == rel),
+    }
 }
 
 fn in_scope(inst: &RuleInstance, s: &Symbol, root: &Path) -> bool {
@@ -491,21 +633,66 @@ fn emit(
     violations: &mut Vec<Violation>,
     inst: &RuleInstance,
     s: &Symbol,
+    root: &Path,
     policy: &Policy,
     d: &Dynamic,
 ) {
-    let (message, hint, result_sev) = interpret_result(d, &s.name, &inst.rule_id);
-    let severity = result_sev
+    let out = interpret_result(d, &s.name, &inst.rule_id);
+    let severity = out
+        .severity
         .or(inst.severity)
         .unwrap_or_else(|| policy.severity_of(&inst.rule_id));
     violations.push(Violation {
         rule: inst.rule_id.clone(),
         severity,
-        file: s.file.clone(),
-        line: s.line,
-        symbol: s.name.clone(),
-        message,
-        fix_hint: hint,
+        file: out.file.unwrap_or_else(|| rel_path(&s.file, root)),
+        line: out.line.unwrap_or(s.line),
+        symbol: out.symbol.unwrap_or_else(|| s.name.clone()),
+        message: out.message,
+        fix_hint: out.hint,
+    });
+}
+
+/// Directory scoping: `paths`/`exclude` match the repo-relative directory.
+/// Both the bare path and its trailing-slash form are tried so `pkgs/**`
+/// behaves the same whether the pattern expects a file or a directory.
+fn in_scope_dir(inst: &RuleInstance, dir: &str) -> bool {
+    let slashed = format!("{dir}/");
+    let hit = |set: &GlobSet| set.matches(dir) || set.matches(&slashed);
+    if hit(&inst.exclude) {
+        return false;
+    }
+    inst.paths.is_empty() || hit(&inst.paths)
+}
+
+/// Emit a directory-level violation: point at the directive's `file`/`line`
+/// when the rule supplied one, else at the first file in the directory.
+fn emit_dir(
+    violations: &mut Vec<Violation>,
+    inst: &RuleInstance,
+    dir: &str,
+    files: &[Map],
+    policy: &Policy,
+    d: &Dynamic,
+) {
+    let out = interpret_result(d, dir, &inst.rule_id);
+    let first_file = files
+        .first()
+        .and_then(|m| m.get("path"))
+        .and_then(|v| v.clone().try_cast::<String>())
+        .unwrap_or_else(|| dir.to_string());
+    let severity = out
+        .severity
+        .or(inst.severity)
+        .unwrap_or_else(|| policy.severity_of(&inst.rule_id));
+    violations.push(Violation {
+        rule: inst.rule_id.clone(),
+        severity,
+        file: out.file.unwrap_or(first_file),
+        line: out.line.unwrap_or(1),
+        symbol: out.symbol.unwrap_or_else(|| dir.to_string()),
+        message: out.message,
+        fix_hint: out.hint,
     });
 }
 
@@ -665,7 +852,7 @@ mod tests {
         let s = fake_sym("big", SymbolKind::Function, 1, 10, "fn big() {}");
         let sym = symbol_map(&s, Path::new("."));
         let d = lib.invoke(&inst, CHECK, &s.name, (sym,)).unwrap();
-        let (msg, _, _) = interpret_result(&d, &s.name, RULE_MAX_LINES);
+        let msg = interpret_result(&d, &s.name, RULE_MAX_LINES).message;
         assert!(msg.contains("lines"), "msg was: {msg}");
     }
 
@@ -683,7 +870,7 @@ mod tests {
         );
         let sym = symbol_map(&s, Path::new("."));
         let d = lib.invoke(&inst, CHECK, &s.name, (sym,)).unwrap();
-        let (msg, _, _) = interpret_result(&d, &s.name, RULE_MAX_PARAMS);
+        let msg = interpret_result(&d, &s.name, RULE_MAX_PARAMS).message;
         assert!(msg.contains("parameters"), "msg was: {msg}");
     }
 
@@ -711,7 +898,7 @@ mod tests {
             Array::new(),
         );
         let d = lib.invoke(&inst, CHECK_CALLS, &s.name, args).unwrap();
-        let (msg, _, _) = interpret_result(&d, &s.name, RULE_DENY_CALL);
+        let msg = interpret_result(&d, &s.name, RULE_DENY_CALL).message;
         assert!(msg.contains("eval"), "msg was: {msg}");
     }
 
@@ -728,7 +915,7 @@ mod tests {
         let s = fake_sym("PASSWORD", SymbolKind::Constant, 1, 1, "PASSWORD = \"x\"");
         let sym = symbol_map(&s, Path::new("."));
         let d = lib.invoke(&inst, CHECK, &s.name, (sym,)).unwrap();
-        let (msg, _, _) = interpret_result(&d, &s.name, RULE_DENY_SYMBOL);
+        let msg = interpret_result(&d, &s.name, RULE_DENY_SYMBOL).message;
         assert!(msg.contains("PASSWORD"), "msg was: {msg}");
     }
 

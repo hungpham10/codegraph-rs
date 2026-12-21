@@ -112,11 +112,78 @@ max_lines = 120
 | `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
 | `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
 
+Builtin rules are language-agnostic. Layout conventions that are specific to a
+project or stack (Go `cmd/` entrypoints, package test files, …) are written as
+project-local rules under `.codegraph/rules/`; see "Directory rules" below and
+the `codegraph-development-workflow` skill.
+
 Severity model (least → most serious): `info`, `warning`, `required`,
 `blocking`. Layers are mapped from file-path globs; boundary edges are
 evaluated against the resolved call graph (caller file layer → callee file
 layer). "Logic" for the testing rule is anything matching a `logic_selectors`
 entry (a layer, or a minimum function size).
+
+### Directory rules (`check_dir`)
+
+Most rules are per symbol (`check(sym)`), but layout and package rules need to
+see a whole directory. A rule script may instead define:
+
+```rhai
+fn check_dir(dir, files) { ... }   // once per directory
+```
+
+- `dir` — repo-relative directory (`""` for files at the repo root).
+- `files` — every file in that directory (not just the files in `--diff`
+  scope), each a map:
+  `{ path, language, symbols: [{ name, kind, line, end_line, exported, ... }] }`.
+  `exported` is true when the name starts with an uppercase letter.
+
+Return `false`/`()` to pass, a string for a default violation, or a map
+`{ message, hint, severity, file, line, symbol }`. `file`/`line`/`symbol`
+override where the violation points, so a rule can blame the exact function
+while still being evaluated per directory. `paths`/`exclude` on the policy
+entry match the directory path (`paths = ["cmd/**"]`).
+
+Because the file list always covers the whole directory, `--diff` runs do not
+report a package as untested just because its `_test.go` was outside the diff.
+
+### Example: project-local layout rules
+
+Builtin rules stay language-agnostic, so repo conventions live with the repo:
+drop scripts in `.codegraph/rules/` and reference them from the policy.
+
+```rhai
+// .codegraph/rules/architecture.entrypoint.main.rhai
+const ADVICE = "Each entrypoint directory defines exactly one `main` function.";
+
+fn check_dir(dir, files) {
+    let mains = [];
+    for f in files {
+        for s in f.symbols {
+            if s.kind == "function" && s.name == "main" { mains.push(s); }
+        }
+    }
+    if mains.len() == 1 { return false; }
+    if mains.len() == 0 {
+        return #{ message: "entrypoint `" + dir + "` defines no `main`",
+                  hint: "add `package main` with `func main()`" };
+    }
+    #{ message: "entrypoint `" + dir + "` defines " + mains.len() + " `main` functions",
+       hint: "give each program its own directory",
+       file: mains[1].file, line: mains[1].line }
+}
+```
+
+```toml
+# .codegraph/policy.toml
+[[rhai.rule]]
+use = "architecture.entrypoint.main"
+paths = ["cmd/*", "cmd/**"]
+```
+
+`tests/fixtures/goshop` in `crates/codegraph-lint` is a complete example: four
+local rules covering entrypoints, shared packages, package test files, and
+test-file contents.
 
 ## Scope resolution
 

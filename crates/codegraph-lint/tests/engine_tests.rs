@@ -414,3 +414,107 @@ async fn cleanshop_coverage_is_full() {
         .iter()
         .any(|v| v.rule == "testing.coverage"));
 }
+
+/// Directory rules (`check_dir`): entrypoint layout, package test files, and
+/// test-file contents. The `goshop` fixture mirrors a Go workspace with
+/// `cmd/<name>/` programs over `pkgs/<pkg>/` shared code.
+#[tokio::test]
+async fn goshop_flags_entrypoints_packages_and_test_contents() {
+    let (root, idx) = index_for("goshop").await;
+    let p = fixture_policy(&root);
+    let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
+
+    let hits: Vec<(String, String)> = report
+        .violations
+        .iter()
+        .map(|v| (v.rule.clone(), v.file.replace('\\', "/")))
+        .collect();
+
+    let has = |rule: &str, file_suffix: &str| {
+        hits.iter()
+            .any(|(r, f)| r == rule && f.ends_with(file_suffix))
+    };
+
+    // cmd/server has one main → clean; cmd/broken has none; cmd/two has two.
+    assert!(
+        has("architecture.entrypoint.main", "cmd/broken/util.go"),
+        "missing main not flagged: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .any(|(r, f)| r == "architecture.entrypoint.main" && f.starts_with("cmd/two/")),
+        "duplicate main not flagged: {hits:?}"
+    );
+    assert!(
+        !hits
+            .iter()
+            .any(|(r, f)| r == "architecture.entrypoint.main" && f.contains("cmd/server")),
+        "cmd/server has exactly one main: {hits:?}"
+    );
+
+    // Shared packages must not define main.
+    assert!(
+        has("architecture.entrypoint.no_main", "pkgs/withmain/main.go"),
+        "main in package not flagged: {hits:?}"
+    );
+
+    // pkgs/notests has no test file; pkgs/ok does.
+    assert!(
+        has("testing.package.has_test", "pkgs/notests/lib.go"),
+        "package without tests not flagged: {hits:?}"
+    );
+    assert!(
+        !hits
+            .iter()
+            .any(|(r, f)| r == "testing.package.has_test" && f.contains("pkgs/ok")),
+        "pkgs/ok has a test file: {hits:?}"
+    );
+
+    // Exported helper + method in a test file flag; unexported helpers do not.
+    let test_file_flagged = report
+        .violations
+        .iter()
+        .any(|v| v.rule == "testing.file.only_tests" && v.file.ends_with("pkgs/index/idx_test.go"));
+    assert!(
+        test_file_flagged,
+        "test-file contents not flagged: {hits:?}"
+    );
+    let flagged_symbols: Vec<&str> = report
+        .violations
+        .iter()
+        .filter(|v| v.rule == "testing.file.only_tests")
+        .map(|v| v.symbol.as_str())
+        .collect();
+    assert!(
+        flagged_symbols.contains(&"ExportedHelper") && flagged_symbols.contains(&"Reset"),
+        "expected exported helper + method, got {flagged_symbols:?}"
+    );
+    assert!(
+        !flagged_symbols.contains(&"helper") && !flagged_symbols.contains(&"TestHelper"),
+        "unexported helper and test funcs are allowed: {flagged_symbols:?}"
+    );
+}
+
+/// `--diff` scoping still sees a directory's whole file list, so an unchanged
+/// test file keeps a package from being reported as untested.
+#[tokio::test]
+async fn goshop_diff_scope_keeps_unchanged_test_files_in_view() {
+    let (root, idx) = index_for("goshop").await;
+    let p = fixture_policy(&root);
+    let diff = parse_unified_diff(
+        "--- a/pkgs/ok/ok.go\n+++ b/pkgs/ok/ok.go\n@@ -1,3 +1,4 @@\n package ok\n \n func Helper() int {\n+\t// touched\n",
+    )
+    .unwrap();
+
+    let report = evaluate(&idx, &CheckScope::Diff(diff), &p, &root)
+        .await
+        .unwrap();
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.rule == "testing.package.has_test" && v.file.ends_with("pkgs/ok/ok.go")),
+        "unchanged ok_test.go still counts: {:?}",
+        report.violations
+    );
+}
