@@ -1,0 +1,21 @@
+version = 1
+
+[rhai]
+rule_dirs = [".codegraph/rules"]
+
+[[rhai.rule]]
+use = "architecture.entrypoint.main"
+paths = ["cmd/*", "cmd/**"]
+
+[[rhai.rule]]
+use = "architecture.entrypoint.no_main"
+paths = ["pkgs/**"]
+
+[[rhai.rule]]
+use = "testing.package.has_test"
+paths = ["pkgs/**"]
+params = { suffix = ".go", test_suffix = "_test.go" }
+
+[[rhai.rule]]
+use = "testing.file.only_tests"
+paths = ["**/*_test.go"]

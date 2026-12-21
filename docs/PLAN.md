@@ -12,7 +12,7 @@ when behavior changes, update the spec with it.
 | [configuration.md](configuration.md) | Users / ops | `.codegraph/config.toml` reference: languages, `[[effect_rules]]` + defaults, storage backends & sharding, `[sandbox]`, `[embedding]`, ignore files, CLI flags, watcher |
 | [mcp.md](mcp.md) | Users / ops | Running the MCP server (stdio + Streamable HTTP), client configuration per agent, the 27-tool catalog, common arguments, token conventions |
 | [sandbox.md](sandbox.md) | Users / agents | Behavior sandbox: `[sandbox]` config, the Rhai mock contract with examples, run semantics, `codegraph_sandbox` / `codegraph_diff_simulate` / `codegraph_origin_simulate` |
-| [codesmell.md](codesmell.md) | Users / agents | The CodeSmell team-convention linter: `.codesmell/policy.toml` schema, rules, CLI, agent workflow |
+| [codegraph-lint.md](codegraph-lint.md) | Users / agents | The `codegraph lint` team-convention linter: `.codegraph/policy.toml` schema, rules, CLI, agent workflow |
 | [benchmarks/storage-perf.md](benchmarks/storage-perf.md) | Devs | Storage benchmark snapshot (in-memory vs sqlite vs lmdb) |
 | [specs/](specs/) | Devs | Per-component design specs, kept in sync with the code |
 
@@ -30,11 +30,11 @@ when behavior changes, update the spec with it.
 | 08 | [Installer](specs/08-installer.md) — multi-agent client setup, idempotence | done |
 | 09 | [CLI & watcher](specs/09-cli-watcher.md) — init/deinit/embed/serve, debounced full re-index | done |
 | 10 | [Release & CI](specs/10-release.md) — CI jobs, distribution, features, publish order | done |
-| 11 | [CodeSmell](specs/11-codesmell.md) — convention linter over in-memory CodeGraph facts | done (MVP) |
+| 11 | [codegraph lint](specs/11-codegraph-lint.md) — convention linter over in-memory CodeGraph facts | done (MVP) |
 
 ## Roadmap / fast-follow
 
-- **CodeSmell**: convention discovery (statistics → candidate policies with
+- **`codegraph lint`**: convention discovery (statistics → candidate policies with
   confidence), coverage threshold enforcement, policy history/evolution,
   runtime/engineering policies (timeouts/retries via effect classification).
 - **MCP HTTP hardening**: enforce `--api-key` bearer auth, mount `/health` /

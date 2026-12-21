@@ -1,0 +1,253 @@
+# `codegraph lint` — team convention linter
+
+`codegraph lint` is a team-specific engineering convention and code-quality
+policy engine. It runs like a linter (`codegraph lint check`) and answers one question:
+
+> Does this code look and behave like code that this team would normally write
+> and maintain?
+
+It is designed for both developers and LLM coding agents: the agent reads the
+conventions pack **before** writing code (`codegraph lint guide`) and fixes every
+reported violation **after** (`codegraph lint check`). Each violation carries a
+`fix_hint`, so the LLM repairs code instead of guessing.
+
+The linter does not re-implement code analysis — it consumes the facts produced
+by CodeGraph (symbols, kinds, line spans, call graph, call sites). Each run
+parses the repository fresh into an in-memory CodeGraph, so there is no index
+to maintain and no staleness: just run it.
+
+```text
+Code → CodeGraph (in-memory) → Facts → codegraph lint → Violations + fix hints
+```
+
+## Install / build
+
+```bash
+cargo build -p codegraph        # the `codegraph lint` subcommand ships in this binary
+cargo install --path crates/codegraph
+```
+
+## Quick start
+
+```bash
+codegraph lint init                  # write .codegraph/policy.toml (commented starter)
+codegraph lint guide                 # print the conventions pack for the LLM / team
+codegraph lint check                 # lint the whole repository
+codegraph lint check src/services    # lint a subtree
+git diff | codegraph lint check --diff -   # lint only changed symbols
+codegraph lint policy                # print the effective resolved policy
+```
+
+Suggested `AGENTS.md` / `CLAUDE.md` snippet (also printed by `codegraph lint init`):
+
+```markdown
+## CodeGraph lint conventions
+Run `codegraph lint guide` before writing or modifying code, and `codegraph lint check`
+(or `codegraph lint check --diff -`) after, then fix every violation by severity.
+```
+
+## Policy file
+
+`.codegraph/policy.toml` (TOML; loaded by walking up from the current
+directory). Every section is optional — an empty policy simply checks nothing.
+
+```toml
+version = 1
+
+[style.function]
+max_lines = 60          # function body length (end_line - line + 1)
+max_parameters = 4      # real parameters parsed from the signature (self excluded)
+max_nesting = 4         # best-effort depth from control-flow markers
+
+[[style.naming.rule]]
+kind = "class"          # SymbolKind: function/method/class/...
+pattern = "*Service"    # glob matched against the symbol name
+paths = ["src/services/**"]   # optional scoping
+
+[[style.naming.rule]]
+kind = "method"
+pattern = "*Async"            # async methods must end in Async
+signature_contains = "async"  # condition: only applies to async declarations
+
+[[architecture.layer]]
+name = "controller"
+paths = ["src/controllers/**", "**/*Controller.java"]
+
+[[architecture.layer]]
+name = "repository"
+paths = ["src/repositories/**", "**/*Repository.java"]
+
+[[architecture.boundary]]
+deny = ["controller -> repository"]      # enforced
+allow = ["controller -> service"]        # informational in MVP
+
+[testing]
+require_tests_for_changed_logic = true
+test_paths = ["tests/**", "**/*_test.go", "**/*_test.rs", "**/test_*.py", "**/*Test.java"]
+logic_selectors = [{ layers = ["service"] }, { min_lines = 20 }]
+
+[testing.coverage]   # call-graph coverage estimate + threshold
+line = 80
+test_paths = ["tests/**", "**/*_test.rs", "**/*_test.go", "**/test_*.py"]
+layers = [{ name = "service", paths = ["src/services/**"] }]
+selectors = [{ layers = ["service"] }, { min_lines = 20 }]
+
+[severity]                    # per-rule severity overrides
+"style.function.max_lines" = "warning"
+
+[[override]]                  # scoped relaxation (e.g. legacy code)
+paths = ["legacy/**"]
+[override.style.function]
+max_lines = 120
+```
+
+## Rules
+
+| Rule id | Category | Checks | Default severity |
+|---|---|---|---|
+| `style.function.max_lines` | Style | Function length in lines | `warning` |
+| `style.function.max_parameters` | Style | Parameter count from the signature (`self` excluded) | `warning` |
+| `style.function.max_nesting` | Style | Nesting depth heuristic from flow markers | `warning` |
+| `style.naming` | Style | Name matches the configured glob per kind | `warning` |
+| `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
+| `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
+
+Builtin rules are language-agnostic. Layout conventions that are specific to a
+project or stack (Go `cmd/` entrypoints, package test files, …) are written as
+project-local rules under `.codegraph/rules/`; see "Directory rules" below and
+the `codegraph-development-workflow` skill.
+
+Severity model (least → most serious): `info`, `warning`, `required`,
+`blocking`. Layers are mapped from file-path globs; boundary edges are
+evaluated against the resolved call graph (caller file layer → callee file
+layer). "Logic" for the testing rule is anything matching a `logic_selectors`
+entry (a layer, or a minimum function size).
+
+### Directory rules (`check_dir`)
+
+Most rules are per symbol (`check(sym)`), but layout and package rules need to
+see a whole directory. A rule script may instead define:
+
+```rhai
+fn check_dir(dir, files) { ... }   // once per directory
+```
+
+- `dir` — repo-relative directory (`""` for files at the repo root).
+- `files` — every file in that directory (not just the files in `--diff`
+  scope), each a map:
+  `{ path, language, symbols: [{ name, kind, line, end_line, exported, ... }] }`.
+  `exported` is true when the name starts with an uppercase letter.
+
+Return `false`/`()` to pass, a string for a default violation, or a map
+`{ message, hint, severity, file, line, symbol }`. `file`/`line`/`symbol`
+override where the violation points, so a rule can blame the exact function
+while still being evaluated per directory. `paths`/`exclude` on the policy
+entry match the directory path (`paths = ["cmd/**"]`).
+
+Because the file list always covers the whole directory, `--diff` runs do not
+report a package as untested just because its `_test.go` was outside the diff.
+
+### Example: project-local layout rules
+
+Builtin rules stay language-agnostic, so repo conventions live with the repo:
+drop scripts in `.codegraph/rules/` and reference them from the policy.
+
+```rhai
+// .codegraph/rules/architecture.entrypoint.main.rhai
+const ADVICE = "Each entrypoint directory defines exactly one `main` function.";
+
+fn check_dir(dir, files) {
+    let mains = [];
+    for f in files {
+        for s in f.symbols {
+            if s.kind == "function" && s.name == "main" { mains.push(s); }
+        }
+    }
+    if mains.len() == 1 { return false; }
+    if mains.len() == 0 {
+        return #{ message: "entrypoint `" + dir + "` defines no `main`",
+                  hint: "add `package main` with `func main()`" };
+    }
+    #{ message: "entrypoint `" + dir + "` defines " + mains.len() + " `main` functions",
+       hint: "give each program its own directory",
+       file: mains[1].file, line: mains[1].line }
+}
+```
+
+```toml
+# .codegraph/policy.toml
+[[rhai.rule]]
+use = "architecture.entrypoint.main"
+paths = ["cmd/*", "cmd/**"]
+```
+
+`tests/fixtures/goshop` in `crates/codegraph-lint` is a complete example: four
+local rules covering entrypoints, shared packages, package test files, and
+test-file contents.
+
+## Scope resolution
+
+Policies resolve per file, following file → directory → repository order:
+`[[override]]` blocks whose `paths` globs match a file are shallow-merged over
+the base policy (scalars replace; rules/layers are appended). Use this to
+relax rules in legacy areas without weakening them repo-wide.
+
+## CLI reference
+
+```
+codegraph lint check    [paths...] [--diff <file|->] [--format human|json] [--fail-on info|warning|required|blocking]
+codegraph lint coverage [paths...] [--diff <file|->] [--format human|json] [--fail-on ...]
+codegraph lint guide    [path]
+codegraph lint init     [--pack <name>]
+codegraph lint policy
+codegraph lint pack     list|add <name>|pull <name>|update
+```
+
+`--registry <path|git-url>` (on `codegraph lint`) points at a pack registry.
+
+Policy and pack dirs live under `.codegraph/` (`policy.toml`, `rules/`,
+`packs/`). Coverage thresholds can instead live in `.codegraph/config.toml`
+(`[lint.coverage]`), so one file configures both the index and the
+linter.
+
+- `--format json` emits the full report (`violations[]` with
+  `rule/severity/file/line/symbol/message/fix_hint`, plus a `summary`), for
+  machine and LLM consumption.
+- `--fail-on` sets the severity threshold that makes the process exit `1`
+  (default: `required`, i.e. missing tests and boundary violations fail;
+  warnings alone do not).
+- `--diff` accepts a unified diff (file path or `-` for stdin) and evaluates
+  only symbols overlapping the diff hunks — cheap change-aware validation.
+
+Human output is rustc-style:
+
+```
+error[architecture.boundary]: `place_order` (controller) calls `save_order` (repository): edge `controller -> repository` is denied
+  --> src/controllers/order_controller.rs:6
+  hint: route `place_order` through an allowed layer instead of calling `repository` directly
+```
+
+## Agent workflow
+
+```text
+codegraph lint guide            (read conventions)
+  → LLM writes code
+  → codegraph lint check --diff -
+  → fix violations (sorted blocking → info, each with a fix_hint)
+  → re-check until clean
+```
+
+## Relationship with CodeGraph
+
+CodeGraph understands the software (AST, symbols, call graph, flows);
+Test-coverage estimate & threshold: see [docs/codegraph-lint-coverage.md](codegraph-lint-coverage.md).
+
+The linter evaluates those facts against the team's engineering conventions.
+It builds a fresh in-memory CodeGraph per run — the persistent
+`.codegraph` index is not required.
+
+## Not implemented yet (fast-follow)
+
+- Convention discovery (statistics → candidate policies with confidence)
+- Policy history / evolution
+- Runtime/engineering policies (timeouts, retries via effect classification)

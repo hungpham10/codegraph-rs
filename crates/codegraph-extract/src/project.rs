@@ -23,13 +23,29 @@ pub fn project_db_path(root: &Utf8Path) -> Utf8PathBuf {
     project_dir(root).join(DB_FILE)
 }
 
+/// Nội dung `.codegraph/.gitignore`: chặn dữ liệu index sinh ra (db, cache, …)
+/// nhưng giữ lại config + policy linter để team commit và dùng chung.
+///
+/// `rules`/`packs` phải được re-include cả thư mục lẫn nội dung (`dir/**`) —
+/// git không đi vào một thư mục đã bị ignore, nên chỉ `!rules/` là không đủ.
+const PROJECT_GITIGNORE: &str = "\
+*
+!.gitignore
+!config.toml
+!policy.toml
+!rules
+!rules/**
+!packs
+!packs/**
+";
+
 /// Khởi tạo `.codegraph/` trong `root` (idempotent): tạo thư mục, viết
 /// `.gitignore`, `version`, và `config.toml` (chỉ khi chưa có). Trả về đường
 /// dẫn thư mục `.codegraph`.
 pub fn init_project(root: &Utf8Path) -> Result<Utf8PathBuf> {
     let dir = project_dir(root);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(".gitignore"), "*\n")?;
+    std::fs::write(dir.join(".gitignore"), PROJECT_GITIGNORE)?;
     std::fs::write(dir.join("version"), env!("CARGO_PKG_VERSION"))?;
     let config_path = dir.join("config.toml");
     if !config_path.exists() {
@@ -53,7 +69,12 @@ mod tests {
         assert!(first.join("version").is_file());
         assert!(first.join("config.toml").is_file());
         let gitignore = std::fs::read_to_string(first.join(".gitignore")).unwrap();
-        assert_eq!(gitignore, "*\n");
+        // Index data ignored; shared config + lint policy stay tracked.
+        assert!(gitignore.starts_with("*\n"));
+        assert!(gitignore.contains("!config.toml"));
+        assert!(gitignore.contains("!policy.toml"));
+        assert!(gitignore.contains("!rules/**"));
+        assert!(gitignore.contains("!packs/**"));
 
         // Lần gọi thứ hai — không lỗi, config.toml giữ nguyên.
         let config = std::fs::read_to_string(first.join("config.toml")).unwrap();

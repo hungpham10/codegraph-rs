@@ -769,6 +769,7 @@ dependencies = [
  "codegraph-graph",
  "codegraph-graphql",
  "codegraph-installer",
+ "codegraph-lint",
  "codegraph-mcp",
  "ignore",
  "indicatif",
@@ -776,6 +777,7 @@ dependencies = [
  "notify-debouncer-full",
  "serde_json",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -995,6 +997,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "codegraph-lint"
+version = "2.2.20"
+dependencies = [
+ "anyhow",
+ "camino",
+ "clap",
+ "codegraph-core",
+ "codegraph-extract",
+ "codegraph-graph",
+ "dirs 5.0.1",
+ "globset",
+ "regex",
+ "rhai",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "codegraph-mcp"
 version = "2.2.20"
 dependencies = [
@@ -1076,27 +1099,6 @@ dependencies = [
  "rust-embed",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "codesmell"
-version = "2.2.20"
-dependencies = [
- "anyhow",
- "camino",
- "clap",
- "codegraph-core",
- "codegraph-extract",
- "codegraph-graph",
- "dirs 5.0.1",
- "globset",
- "regex",
- "rhai",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
 ]
 
 [[package]]

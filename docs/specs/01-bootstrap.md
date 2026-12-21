@@ -21,7 +21,7 @@ crates/
   codegraph-bench/      Criterion benches (search, storage, pipeline) + CodSpeed
   codegraph-installer/  Multi-agent client installer (Claude Code, Cursor, Codex, opencode)
   codegraph/            CLI binary (init/deinit/embed/serve) + file watcher
-  codesmell/            Team-convention linter consuming CodeGraph facts (lib + CLI)
+  codegraph-lint/       Team-convention linter consuming CodeGraph facts (lib + CLI)
 ```
 
 ## Conventions
@@ -49,4 +49,4 @@ The original plan had 9 crates including `codegraph-db` and
 `codegraph-resolve`; both were folded away — storage moved into
 `codegraph-graph` behind a `Storage` trait (spec 03), and resolution became an
 ingest phase of `GraphIndex` (spec 05). `codegraph-api`, `codegraph-sboxes`
-and `codesmell` (spec 11) were added later.
+and `codegraph-lint` (spec 11) were added later.
