@@ -21,6 +21,21 @@ async fn index_for(name: &str) -> (PathBuf, codegraph_graph::GraphIndex) {
     (root, idx)
 }
 
+/// Load a fixture's policy, failing loudly when the file is missing.
+///
+/// `.codegraph/` is gitignored at the repo root; without this assertion a
+/// fixture policy that never got committed makes `load_policy` return defaults
+/// and the tests fail with confusing "no violations" messages.
+fn fixture_policy(root: &Path) -> policy::Policy {
+    let (p, found) = policy::load_policy(root);
+    assert!(
+        found.is_some(),
+        "fixture policy missing: {}/.codegraph/policy.toml (is it ignored by git?)",
+        root.display()
+    );
+    p
+}
+
 fn rules_for(report: &codegraph_lint::engine::CheckReport, symbol: &str) -> HashSet<String> {
     report
         .violations
@@ -33,7 +48,7 @@ fn rules_for(report: &codegraph_lint::engine::CheckReport, symbol: &str) -> Hash
 #[tokio::test]
 async fn rustshop_flags_every_rule_category() {
     let (root, idx) = index_for("rustshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
     let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
 
     let place = rules_for(&report, "place_order");
@@ -57,7 +72,7 @@ async fn rustshop_flags_every_rule_category() {
 #[tokio::test]
 async fn rustshop_diff_scope_narrows_to_changed_file() {
     let (root, idx) = index_for("rustshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
 
     // A hunk covering only `compute_big` (lines 6..41) of price_service.rs.
     let diff = "\
@@ -81,7 +96,7 @@ diff --git a/src/services/price_service.rs b/src/services/price_service.rs
 #[tokio::test]
 async fn cleanshop_has_no_violations() {
     let (root, idx) = index_for("cleanshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
     let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
     assert!(
         report.violations.is_empty(),
@@ -93,7 +108,7 @@ async fn cleanshop_has_no_violations() {
 #[tokio::test]
 async fn secshop_flags_declarative_and_custom_rules() {
     let (root, idx) = index_for("secshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
     let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
 
     // declarative deny_symbol (constant name pattern)
@@ -328,7 +343,7 @@ fn include_from_git_registry_resolves_offline_after_update() {
 #[tokio::test]
 async fn rustshop_coverage_estimate_and_threshold_violation() {
     let (root, idx) = index_for("rustshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
     let cfg = p
         .testing
         .coverage
@@ -361,7 +376,7 @@ async fn rustshop_coverage_estimate_and_threshold_violation() {
 #[tokio::test]
 async fn rustshop_coverage_met_when_threshold_is_low() {
     let (root, idx) = index_for("rustshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
     let mut low = p.clone();
     low.testing.coverage.as_mut().unwrap().line = Some(50);
 
@@ -382,7 +397,7 @@ async fn rustshop_coverage_met_when_threshold_is_low() {
 #[tokio::test]
 async fn cleanshop_coverage_is_full() {
     let (root, idx) = index_for("cleanshop").await;
-    let (p, _) = policy::load_policy(&root);
+    let p = fixture_policy(&root);
     let cfg = p
         .testing
         .coverage

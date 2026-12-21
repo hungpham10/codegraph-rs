@@ -2,6 +2,8 @@
 **/*.rs.bk
 Cargo.lock.bak
 .codegraph/
+# Test fixtures exercise the real `.codegraph/policy.toml` lookup path.
+!crates/codegraph-lint/tests/fixtures/**/.codegraph/
 .DS_Store
 .idea/
 bun.lock
