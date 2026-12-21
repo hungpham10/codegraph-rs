@@ -2,7 +2,7 @@
 //!
 //! A contract is data, not a program. It lowers to [`Spec`], which is the shape
 //! the proof engine already consumes, so nothing is compiled or re-implemented.
-//! The surface syntax lives in `theory/parse.rs`; this module owns the lowering
+//! The surface syntax lives in `theory/grammar.lalrpop`; this module owns the lowering
 //! and the two constructs the engine cannot check yet (`old`, `result`), which
 //! are rejected here instead of silently producing a wrong verdict.
 

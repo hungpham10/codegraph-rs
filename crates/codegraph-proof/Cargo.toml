@@ -10,6 +10,10 @@ description = "Proof checking layer for CodeGraph flow graphs — graph-property
 [dependencies]
 codegraph-core = { path = "../codegraph-core" }
 codegraph-graph = { path = "../codegraph-graph", features = ["sqlite"] }
+# `logos` owns tokenization, so lalrpop-util's built-in `lexer` feature (and its
+# regex-automata dependency) is off; `std` would pull it back in.
+lalrpop-util = { version = "0.23", default-features = false }
+logos = "0.15"
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }
@@ -30,3 +34,6 @@ sqlite = ["codegraph-graph/sqlite"]
 # Z3 backend, statically linked from a prebuilt release archive so binaries do
 # not depend on a system libz3 at build or run time.
 solver-z3 = ["z3", "z3/gh-release", "codegraph-graph/sqlite"]
+
+[build-dependencies]
+lalrpop = "0.23"
