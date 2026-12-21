@@ -110,13 +110,74 @@ max_lines = 120
 | `style.function.max_nesting` | Style | Nesting depth heuristic from flow markers | `warning` |
 | `style.naming` | Style | Name matches the configured glob per kind | `warning` |
 | `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
+| `architecture.entrypoint.main` | Architecture | Directory scoped as an entrypoint defines exactly one `main` | `blocking` |
+| `architecture.entrypoint.no_main` | Architecture | Directory scoped as shared code defines no `main` | `blocking` |
 | `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
+| `testing.package.has_test` | Testing | Directory with source files has no test file | `required` |
+| `testing.file.only_tests` | Testing | Test file declares a function that is not a test | `warning` |
 
 Severity model (least → most serious): `info`, `warning`, `required`,
 `blocking`. Layers are mapped from file-path globs; boundary edges are
 evaluated against the resolved call graph (caller file layer → callee file
 layer). "Logic" for the testing rule is anything matching a `logic_selectors`
 entry (a layer, or a minimum function size).
+
+### Directory rules (`check_dir`)
+
+Most rules are per symbol (`check(sym)`), but layout and package rules need to
+see a whole directory. A rule script may instead define:
+
+```rhai
+fn check_dir(dir, files) { ... }   // once per directory
+```
+
+- `dir` — repo-relative directory (`""` for files at the repo root).
+- `files` — every file in that directory (not just the files in `--diff`
+  scope), each a map:
+  `{ path, language, symbols: [{ name, kind, line, end_line, exported, ... }] }`.
+  `exported` is true when the name starts with an uppercase letter.
+
+Return `false`/`()` to pass, a string for a default violation, or a map
+`{ message, hint, severity, file, line, symbol }`. `file`/`line`/`symbol`
+override where the violation points, so a rule can blame the exact function
+while still being evaluated per directory. `paths`/`exclude` on the policy
+entry match the directory path (`paths = ["cmd/**"]`).
+
+Because the file list always covers the whole directory, `--diff` runs do not
+report a package as untested just because its `_test.go` was outside the diff.
+
+### Go layout pack
+
+`codegraph lint pack add golang` installs the Go layout fragment
+(`.codegraph/packs/golang.policy.toml`), which scopes the four rules above to
+the conventional Go tree:
+
+```toml
+[[rhai.rule]]
+use = "architecture.entrypoint.main"
+paths = ["cmd/*", "cmd/**"]
+
+[[rhai.rule]]
+use = "architecture.entrypoint.no_main"
+paths = ["pkgs/**", "pkg/**", "internal/**"]
+exclude = ["cmd/**", "internal/cmd/**"]
+
+[[rhai.rule]]
+use = "testing.package.has_test"
+paths = ["pkgs/**", "pkg/**", "internal/**"]
+params = { suffix = ".go", test_suffix = "_test.go" }
+
+[[rhai.rule]]
+use = "testing.file.only_tests"
+paths = ["**/*_test.go"]
+params = { prefixes = ["Test", "Benchmark", "Example", "Fuzz"], allow_unexported_helpers = true }
+```
+
+Adjust the globs to the repo's layout. `testing.file.only_tests` allows
+`init`, `Test*/Benchmark*/Example*/Fuzz*`, and (by default) unexported helper
+functions; exported helpers and methods in test files flag. Enable
+`testing.missing_test` with `test_paths = ["**/*_test.go"]` when per-function
+tests should gate the build.
 
 ## Scope resolution
 

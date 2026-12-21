@@ -1,0 +1,40 @@
+# Golang layout pack — installed by `codegraph lint pack add golang`.
+# Edit freely; delete `.codegraph/packs/golang.policy.toml` to remove the pack.
+#
+# Keeps a Go repo's program layout separable: entrypoints live in `cmd/<name>/`
+# with exactly one `main`, shared packages have no `main`, every package ships a
+# test file, and test files contain test functions rather than production code.
+# Adjust the `paths` globs to your layout (e.g. `pkg/**` instead of `pkgs/**`).
+
+[severity]
+"architecture.entrypoint.main" = "blocking"
+"architecture.entrypoint.no_main" = "blocking"
+"testing.package.has_test" = "required"
+"testing.file.only_tests" = "warning"
+
+[[rhai.rule]]
+use = "architecture.entrypoint.main"
+paths = ["cmd/*", "cmd/**"]
+
+[[rhai.rule]]
+use = "architecture.entrypoint.no_main"
+paths = ["pkgs/**", "pkg/**", "internal/**"]
+exclude = ["cmd/**", "internal/cmd/**"]
+
+[[rhai.rule]]
+use = "testing.package.has_test"
+paths = ["pkgs/**", "pkg/**", "internal/**"]
+exclude = ["cmd/**", "internal/cmd/**", "**/testdata/**"]
+params = { suffix = ".go", test_suffix = "_test.go" }
+
+[[rhai.rule]]
+use = "testing.file.only_tests"
+paths = ["**/*_test.go"]
+params = { prefixes = ["Test", "Benchmark", "Example", "Fuzz"], allow_unexported_helpers = true }
+
+# Per-function tests are noisier than a package-level requirement: enable this
+# once the repo has tests for the code it already ships.
+# [[rhai.rule]]
+# use = "testing.missing_test"
+# paths = ["pkgs/**", "pkg/**"]
+# params = { require = true, test_paths = ["**/*_test.go"], selectors = [{ min_lines = 10 }] }

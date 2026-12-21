@@ -46,6 +46,15 @@ dropped (no `.codegraph` index required, no staleness).
 | `style.naming` | Name matches a glob per `SymbolKind`, optionally gated on `signature_contains` (e.g. async methods → `*Async`) | warning |
 | `architecture.boundary` | Resolved call-graph edges across denied layer boundaries (layers = path globs) | blocking |
 | `testing.missing_test` | Business logic (layer or min-size selectors) with no reference from `test_paths` files — via the call-name index | required |
+| `architecture.entrypoint.main` | `check_dir`: a directory scoped as an entrypoint defines exactly one `main` | blocking |
+| `architecture.entrypoint.no_main` | `check_dir`: a directory scoped as shared code defines no `main` | blocking |
+| `testing.package.has_test` | `check_dir`: a directory with source files has at least one test file | required |
+| `testing.file.only_tests` | Test file declares a function that is not `Test*/Benchmark*/Example*/Fuzz*` (or an allowed helper/method) | warning |
+
+Rules are per symbol (`check`, `check_calls`, `check_flow`) or per directory
+(`check_dir(dir, files)`), which sees every file in the directory with its
+symbols. The `golang` pack scopes the four layout rules above to
+`cmd/<name>/` entrypoints and shared packages.
 
 `--diff` scopes evaluation to symbols overlapping diff hunks
 (`parse_unified_diff`, hunk new-line ranges) — change-aware validation.
