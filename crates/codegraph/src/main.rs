@@ -1092,6 +1092,15 @@ async fn cmd_init(
 ) -> Result<()> {
     let dir = codegraph_extract::init_project(root)?;
     eprintln!("initialized {}", dir);
+    let capabilities = codegraph_core::Capabilities {
+        solver_z3: cfg!(feature = "solver-z3"),
+        dynamic_modules: false,
+    };
+    for (graph, error) in
+        codegraph_extract::ExtractConfig::load(root).plan_diagnostics(capabilities)
+    {
+        eprintln!("warning: {}: {error}", graph.as_str());
+    }
     // RDBMS cần repo_id (partition key) — sinh ngẫu nhiên nếu thiếu (self-heal).
     let _ = codegraph_extract::ExtractConfig::ensure_repo_id(root);
 

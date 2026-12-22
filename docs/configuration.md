@@ -165,6 +165,64 @@ An unknown `kind` logs a warning and falls back to the defaults.
 > The old `[walker]` table documented in earlier versions was never read by the
 > indexer. Use `[source.<name>]`.
 
+### Config layout: V1 and V2 (modules)
+
+Two layouts are accepted. Without `version`, the flat layout documented on this
+page is read. `version = 2` groups settings by graph and binds one module per
+role:
+
+```toml
+version = 2
+
+# Declare an implementation. Built-ins need no entry; `path` makes it a dynlib.
+[modules.acme-pg]
+kind = "storage"          # storage | extractor | flow | solver
+path = "/opt/acme/libacme_codegraph_storage.so"
+abi = 1
+[modules.acme-pg.settings]
+dsn = "postgres://db1/codegraph"
+schema = "acme"
+
+[codegraph.storage]
+module = "acme-pg"
+[codegraph.extractor]
+module = "tree-sitter"
+[codegraph.flow]
+module = "symbolic"
+solver = "z3"             # z3 requires a build with `--features solver-z3`
+[codegraph.flow.settings]
+timeout_ms = 5000
+
+[docgraph]
+paths = ["infra/**/*.tf"]
+[docgraph.storage]
+module = "sqlite"         # docs dataset; defaults to the code index module
+[docgraph.extractor]
+module = "docs"
+
+[bingraph.extractor]
+module = "binary"
+```
+
+Built-in ids:
+
+| Role | ids |
+|---|---|
+| storage | `sqlite`, `lmdb`, `redis`, `postgres`, `mysql`, `memory` |
+| extractor | `tree-sitter` (code), `docs`, `binary` |
+| flow | `symbolic` |
+| solver | `none`, `z3` |
+
+`docgraph` and `bingraph` inherit the code index's storage module when they do
+not name one, so `[codegraph.storage] module = "lmdb"` also moves the docs and
+binary datasets to LMDB. A graph only binds roles it uses; binding `flow` under
+`docgraph` or `bingraph` is a config error.
+
+`codegraph init` rewrites a flat config as `version = 2` in place, keeping
+values and table comments, and warns about bindings that do not resolve. Running
+it again leaves a V2 file untouched. `codegraph init --no-index` performs the
+same migration without rebuilding the index.
+
 ### `[storage]`
 
 Selects the storage backend for the semantic graph.

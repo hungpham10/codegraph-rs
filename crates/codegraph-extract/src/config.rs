@@ -7,10 +7,17 @@ use std::fs;
 use crate::languages::flows::FlowClassifier;
 #[cfg(feature = "binary")]
 use codegraph_binary::BinaryConfig;
-use codegraph_core::{EffectCallPattern, EffectRule, EffectType, StorageRoute};
+use codegraph_core::{
+    Capabilities, EffectCallPattern, EffectRule, EffectType, FeaturePlan, GraphKind, Settings,
+    StorageRoute,
+};
 
 use crate::languages::effects::EffectClassifier;
 use crate::project::{project_db_path, project_dir};
+
+pub mod migrate;
+mod v1;
+mod v2;
 
 /// How `.h` header files should be parsed when both C and C++ extractors are available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,49 +65,6 @@ impl StorageKind {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ConfigFile {
-    #[serde(default)]
-    languages: LanguagesSection,
-    /// File-source filters — bảng `[source.<name>]`. Index code dùng section
-    /// đầu tiên có `kind = "code"` (kind mặc định là `code`).
-    #[serde(default)]
-    source: BTreeMap<String, SourceSectionRaw>,
-    /// Project extra effect rules — xét trước bảng default (override).
-    /// Mỗi rule có thể khai báo `effect`, `marker`, hoặc cả hai (≥1 trong hai).
-    /// Key `[[flow_rules]]` đã gộp vào `[[effect_rules]]` — key cũ bị bỏ qua +
-    /// warn trong `load_from`.
-    #[serde(default)]
-    effect_rules: Vec<EffectRuleRaw>,
-    /// Backend storage (mặc định sqlite).
-    #[serde(default)]
-    storage: StorageSection,
-    /// Embedding backend cho semantic search (fastembed / hashing) + cache model.
-    #[serde(default)]
-    embedding: EmbeddingSection,
-    /// Rerank `codegraph_context` bằng Jev (TypeSafe SystemOne) — opt-in.
-    #[serde(default)]
-    jev: JevSection,
-    /// Document graph — ingest tài liệu cấu trúc lúc `codegraph init`.
-    #[serde(default)]
-    docgraph: DocGraphSection,
-    /// Binary graph — dataset riêng cho symbol binary (`[bingraph]`).
-    #[cfg(feature = "binary")]
-    #[serde(default)]
-    bingraph: BinGraphSection,
-
-    /// Phân tích binary (radare2) — feature `binary`.
-    #[cfg(feature = "binary")]
-    #[serde(default)]
-    binary: Option<codegraph_binary::BinaryConfig>,
-    /// Proof solver configuration — `[proof]`.
-    #[serde(default)]
-    proof: ProofConfig,
-    /// convention linter (`codegraph lint`) config — `[lint]`.
-    #[serde(default)]
-    lint: LintConfig,
-}
-
 /// Một bảng `[source.<name>]` trong `.codegraph/config.toml`.
 ///
 /// Indexer code chọn section `kind = "code"` (kind mặc định); các kind khác
@@ -133,23 +97,6 @@ struct SourceSectionRaw {
     /// Tên file ignore tuỳ biến (mặc định `.codegraphignore`).
     #[serde(default)]
     ignore_filename: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct StorageSection {
-    /// `"sqlite"`, `"lmdb"`, `"redis"`, `"memory"`, `"postgres"`, `"mysql"`.
-    #[serde(default, rename = "type")]
-    type_: Option<String>,
-    /// DSN override — ví dụ `lmdb:///data/codegraph.db`.
-    #[serde(default)]
-    dsn: Option<String>,
-    /// `repo_id` (u64) dùng làm partition key cho backend RDBMS
-    /// (Postgres/MySQL, multi-tenant). Tự sinh bởi `codegraph init` nếu thiếu.
-    #[serde(default)]
-    repo_id: Option<u64>,
-    /// Danh sách DSN shard cho backend RDBMS. Shard = `repo_id % len(dsns)`.
-    #[serde(default)]
-    dsns: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -196,6 +143,12 @@ pub struct DocGraphStorageSection {
     /// DSN override (vd `sqlite:///tmp/docs.db`).
     #[serde(default)]
     pub dsn: Option<String>,
+    /// Module id (`[docgraph.storage] module`); `None` = inherit the code index.
+    #[serde(default)]
+    pub module: Option<String>,
+    /// Module-owned settings.
+    #[serde(default)]
+    pub settings: codegraph_core::Settings,
 }
 
 /// Section `[bingraph]` — cấu hình binary graph: dataset riêng (mặc định
@@ -486,7 +439,7 @@ pub fn list_effect_rules(root: &Utf8Path) -> Vec<EffectRuleView> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let Some(arr) = doc.get("effect_rules").and_then(|i| i.as_array_of_tables()) {
+    if let Some(arr) = effect_rules_ref(&doc) {
         for t in arr.iter() {
             let (matcher, text) = t
                 .get("call")
@@ -591,12 +544,7 @@ pub fn add_effect_rule(root: &Utf8Path, rule: NewEffectRule<'_>) -> Result<(), S
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| format!("config.toml không parse được: {e}"))?;
-    if !doc.contains_key("effect_rules") {
-        doc["effect_rules"] = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
-    }
-    let arr = doc["effect_rules"]
-        .as_array_of_tables_mut()
-        .ok_or("effect_rules phải là array-of-tables")?;
+    let arr = effect_rules_or_create(&mut doc)?;
     let mut call = toml_edit::Table::new();
     call.insert(rule.matcher, toml_edit::value(rule.text));
     let mut rule_table = toml_edit::Table::new();
@@ -622,6 +570,52 @@ pub fn add_effect_rule(root: &Utf8Path, rule: NewEffectRule<'_>) -> Result<(), S
     Ok(())
 }
 
+/// Where `[[effect_rules]]` lives depends on the layout: top level for V1,
+/// under `[codegraph]` for V2.
+fn effect_rules_ref(doc: &toml_edit::DocumentMut) -> Option<&toml_edit::ArrayOfTables> {
+    if doc.get("version").and_then(|version| version.as_integer()) == Some(2) {
+        doc.get("codegraph")?
+            .as_table()?
+            .get("effect_rules")?
+            .as_array_of_tables()
+    } else {
+        doc.get("effect_rules")?.as_array_of_tables()
+    }
+}
+
+fn effect_rules_mut(doc: &mut toml_edit::DocumentMut) -> Option<&mut toml_edit::ArrayOfTables> {
+    if doc.get("version").and_then(|version| version.as_integer()) == Some(2) {
+        doc.get_mut("codegraph")?
+            .as_table_mut()?
+            .get_mut("effect_rules")?
+            .as_array_of_tables_mut()
+    } else {
+        doc.get_mut("effect_rules")?.as_array_of_tables_mut()
+    }
+}
+
+fn effect_rules_or_create(
+    doc: &mut toml_edit::DocumentMut,
+) -> Result<&mut toml_edit::ArrayOfTables, String> {
+    let v2 = doc.get("version").and_then(|version| version.as_integer()) == Some(2);
+    let table = if v2 {
+        doc.as_table_mut()
+            .entry("codegraph")
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_mut()
+            .ok_or("`[codegraph]` phải là table")?
+    } else {
+        doc.as_table_mut()
+    };
+    table
+        .entry("effect_rules")
+        .or_insert(toml_edit::Item::ArrayOfTables(
+            toml_edit::ArrayOfTables::new(),
+        ))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| "effect_rules phải là array-of-tables".to_string())
+}
+
 /// Xoá rule theo index (0-based, theo thứ tự `list_effect_rules`).
 pub fn remove_effect_rule(root: &Utf8Path, index: usize) -> Result<bool, String> {
     let path = effect_config_path(root);
@@ -629,9 +623,7 @@ pub fn remove_effect_rule(root: &Utf8Path, index: usize) -> Result<bool, String>
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| format!("config.toml không parse được: {e}"))?;
-    let arr = doc["effect_rules"]
-        .as_array_of_tables_mut()
-        .ok_or("config không có [[effect_rules]]")?;
+    let arr = effect_rules_mut(&mut doc).ok_or("config không có [[effect_rules]]")?;
     if index >= arr.len() {
         return Ok(false);
     }
@@ -666,6 +658,8 @@ struct EffectRuleRaw {
 /// Project-level extraction settings (`.codegraph/config.toml`).
 #[derive(Debug, Clone, Default)]
 pub struct ExtractConfig {
+    /// Config layout this was read from (1 = flat, 2 = modules).
+    pub config_version: u32,
     pub header_language: HeaderLanguage,
     /// Classifier effect của project — config rules override bảng default.
     pub effect_classifier: EffectClassifier,
@@ -692,12 +686,18 @@ pub struct ExtractConfig {
     pub lint: LintConfig,
     /// Bộ lọc file walk — đọc từ `[source.<name>]` (section `kind = "code"`).
     pub source: SourceSettings,
+    /// Declared modules (`[modules.<id>]`), empty for a V1 file.
+    pub modules: BTreeMap<String, codegraph_core::ModuleSpec>,
+    /// Per-graph role bindings; a missing graph uses defaults.
+    pub bindings: BTreeMap<codegraph_core::GraphKind, codegraph_core::RoleBindings>,
 }
 
 /// Storage backend đã parse từ `[storage]` trong config.
 #[derive(Debug, Clone, Default)]
 pub struct StorageConfig {
     pub kind: StorageKind,
+    /// Module id from `[codegraph.storage] module` (None = derive from `kind`).
+    pub module: Option<String>,
     /// DSN override (`None` = dựng từ `kind` + project path).
     pub dsn: Option<String>,
     /// `repo_id` (u64) — partition key cho backend RDBMS. `None` nếu chưa sinh
@@ -778,6 +778,99 @@ pub struct LintSelector {
     pub min_lines: u32,
 }
 
+/// Parse config text, choosing the layout from `version` (or, when absent,
+/// from the presence of a `[codegraph]`/`[modules]` table).
+///
+/// Strict on purpose: callers that cannot tolerate a typo (tests, `init`'s
+/// migration) get the error; `load` warns and falls back.
+pub fn parse_config(text: &str) -> Result<ExtractConfig, String> {
+    let value: toml::Value = toml::from_str(text).map_err(|e| format!("invalid TOML: {e}"))?;
+    let version = value
+        .get("version")
+        .and_then(|version| version.as_integer());
+    let looks_like_v2 = value.get("modules").is_some() || value.get("codegraph").is_some();
+    match version {
+        Some(1) => {
+            let file: v1::ConfigV1 = value.try_into().map_err(|e| format!("{e}"))?;
+            Ok(file.normalize())
+        }
+        Some(2) => {
+            let file: v2::ConfigV2 = value.try_into().map_err(|e| format!("{e}"))?;
+            file.normalize()
+        }
+        Some(other) => Err(format!(
+            "unsupported config version {other}; this binary reads 1 and 2"
+        )),
+        None if looks_like_v2 => {
+            let file: v2::ConfigV2 = value.try_into().map_err(|e| format!("{e}"))?;
+            file.normalize()
+        }
+        None => {
+            let file: v1::ConfigV1 = value.try_into().map_err(|e| format!("{e}"))?;
+            Ok(file.normalize())
+        }
+    }
+}
+
+/// Canonical module id for a storage `type` value.
+fn normalize_storage_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "sqlite" => "sqlite".into(),
+        "lmdb" => "lmdb".into(),
+        "redis" | "rediss" => "redis".into(),
+        "postgres" | "postgresql" | "pg" => "postgres".into(),
+        "mysql" | "maria" | "mariadb" => "mysql".into(),
+        "memory" | "in-memory" | "in_memory" => "memory".into(),
+        // V1 had no module concept: an unknown `type` fell back to sqlite.
+        // Keep that tolerance so existing misconfigured files behave the same.
+        _ => "sqlite".into(),
+    }
+}
+
+/// Legacy storage fields → module settings.
+fn storage_settings_value(
+    dsn: Option<String>,
+    repo_id: Option<u64>,
+    dsns: Vec<String>,
+) -> Settings {
+    let mut settings = Settings::new();
+    if let Some(dsn) = dsn {
+        settings.insert("dsn".into(), serde_json::json!(dsn));
+    }
+    if let Some(repo_id) = repo_id {
+        settings.insert("repo_id".into(), serde_json::json!(repo_id));
+    }
+    if !dsns.is_empty() {
+        settings.insert("dsns".into(), serde_json::json!(dsns));
+    }
+    settings
+}
+
+fn embedding_config(section: &EmbeddingSection) -> codegraph_graph::EmbeddingConfig {
+    codegraph_graph::EmbeddingConfig::from_raw(
+        section.backend.as_deref(),
+        section.model.as_deref(),
+        section.cache_dir.as_deref(),
+        section.vss_extension.as_deref(),
+        section.execution_provider.as_deref(),
+    )
+}
+
+fn jev_config(section: &JevSection) -> codegraph_core::JevConfig {
+    codegraph_core::JevConfig::from_raw(
+        section.enabled,
+        section.endpoint.as_deref(),
+        section.model.as_deref(),
+        section.api_key_env.as_deref(),
+        section.timeout_ms,
+        section.max_candidates,
+        section.min_probability,
+        section.repo.as_deref(),
+        section.doc_include_values,
+        section.doc_value_chars,
+    )
+}
+
 impl ExtractConfig {
     pub fn load(root: &Utf8Path) -> Self {
         Self::load_from(&DiskSource::for_config(root.to_path_buf()))
@@ -799,64 +892,56 @@ impl ExtractConfig {
         let Ok(text) = String::from_utf8(bytes) else {
             return Self::default();
         };
-        let file = match toml::from_str::<ConfigFile>(&text) {
-            Ok(file) => file,
+        // Key `[[flow_rules]]` cũ đã gộp vào `[[effect_rules]]`.
+        if text.contains("flow_rules") {
+            tracing::warn!("`[[flow_rules]]` đã gộp vào `[[effect_rules]]` — rule cũ bị bỏ qua");
+        }
+        match parse_config(&text) {
+            Ok(config) => config,
             Err(e) => {
                 tracing::warn!(
                     "parse `{}` thất bại: {e} — dùng default (config bị bỏ qua toàn bộ)",
                     codegraph_source::CONFIG_REL_PATH
                 );
-                return Self::default();
+                Self::default()
             }
-        };
-        // Key `[[flow_rules]]` cũ đã gộp vào `[[effect_rules]]`.
-        if text.contains("flow_rules") {
-            tracing::warn!("`[[flow_rules]]` đã gộp vào `[[effect_rules]]` — rule cũ bị bỏ qua");
         }
-        let (effect_classifier, flow_classifier) = build_classifiers(file.effect_rules);
-        Self {
-            header_language: parse_header_language(file.languages.headers.as_deref()),
-            effect_classifier,
-            flow_classifier,
-            embedding: codegraph_graph::EmbeddingConfig::from_raw(
-                file.embedding.backend.as_deref(),
-                file.embedding.model.as_deref(),
-                file.embedding.cache_dir.as_deref(),
-                file.embedding.vss_extension.as_deref(),
-                file.embedding.execution_provider.as_deref(),
-            ),
-            jev: codegraph_core::JevConfig::from_raw(
-                file.jev.enabled,
-                file.jev.endpoint.as_deref(),
-                file.jev.model.as_deref(),
-                file.jev.api_key_env.as_deref(),
-                file.jev.timeout_ms,
-                file.jev.max_candidates,
-                file.jev.min_probability,
-                file.jev.repo.as_deref(),
-                file.jev.doc_include_values,
-                file.jev.doc_value_chars,
-            ),
-            storage: StorageConfig {
-                kind: file
-                    .storage
-                    .type_
-                    .as_deref()
-                    .map(StorageKind::parse)
-                    .unwrap_or_default(),
-                dsn: file.storage.dsn,
-                repo_id: file.storage.repo_id,
-                dsns: file.storage.dsns,
-            },
-            docgraph: file.docgraph,
-            #[cfg(feature = "binary")]
-            bingraph: file.bingraph,
-            #[cfg(feature = "binary")]
-            binary: file.binary.unwrap_or_default(),
-            proof: file.proof,
-            source: resolve_source_settings(file.source),
-            lint: file.lint,
+    }
+
+    /// Resolution errors for every graph, without failing the whole load.
+    ///
+    /// `load` stays lenient so a typo never bricks a workspace; `codegraph
+    /// init` reports these instead.
+    pub fn plan_diagnostics(
+        &self,
+        capabilities: codegraph_core::Capabilities,
+    ) -> Vec<(codegraph_core::GraphKind, String)> {
+        codegraph_core::GraphKind::ALL
+            .into_iter()
+            .filter_map(|graph| match self.feature_plan(graph, capabilities) {
+                Ok(_) => None,
+                Err(e) => Some((graph, e)),
+            })
+            .collect()
+    }
+
+    /// Resolved modules for one graph, with defaults filled in.
+    ///
+    /// Document and binary graphs inherit the code index's storage module when
+    /// they do not name one, which is what V1 did by deriving their dataset
+    /// from `[storage] type`.
+    pub fn feature_plan(
+        &self,
+        graph: GraphKind,
+        capabilities: Capabilities,
+    ) -> Result<FeaturePlan, String> {
+        let mut bindings = self.bindings.get(&graph).cloned().unwrap_or_default();
+        if graph != GraphKind::Code && bindings.storage.module.is_none() {
+            if let Some(code) = self.bindings.get(&GraphKind::Code) {
+                bindings.storage.module = code.storage.module.clone();
+            }
         }
+        codegraph_core::resolve_plan(graph, &bindings, &self.modules, capabilities)
     }
 
     /// DSN hoàn chỉnh (kèm scheme) cho backend storage — dùng làm input trực
@@ -875,12 +960,14 @@ impl ExtractConfig {
         if let Some(dsn) = &self.storage.dsn {
             return Some(dsn.clone());
         }
-        match self.storage.kind {
-            StorageKind::Sqlite => Some(format!("sqlite://{}", project_db_path(root))),
-            StorageKind::Lmdb => Some(format!("lmdb://{}", project_dir(root).join("db.lmdb"))),
-            StorageKind::Redis => None,
-            StorageKind::Memory => None,
-            StorageKind::Postgres | StorageKind::MySql => None,
+        // An extension module owns its own location; only built-in local
+        // backends can derive a default path.
+        match self.storage.module.as_deref() {
+            None | Some("sqlite") => Some(format!("sqlite://{}", project_db_path(root))),
+            Some("lmdb") => Some(format!("lmdb://{}", project_dir(root).join("db.lmdb"))),
+            // redis / postgres / mysql need an explicit DSN; an extension module
+            // owns its own location.
+            Some(_) => None,
         }
     }
 
@@ -900,6 +987,18 @@ impl ExtractConfig {
         // (module context không phụ thuộc `codegraph-extract`, nên truyền qua
         // global giống embedding).
         codegraph_core::set_jev_config(self.jev.clone());
+        if let Some(module) = &self.storage.module {
+            if !matches!(
+                module.as_str(),
+                "sqlite" | "lmdb" | "redis" | "postgres" | "mysql" | "memory"
+            ) {
+                tracing::warn!(
+                    "storage module `{module}` is declared but not wired into the runtime yet; \
+                     this graph opens in-memory"
+                );
+                return None;
+            }
+        }
         match self.storage.kind {
             StorageKind::Memory => Some(StorageRoute::Memory),
             StorageKind::Postgres | StorageKind::MySql => {
@@ -1214,6 +1313,15 @@ fn parse_header_language(raw: Option<&str>) -> HeaderLanguage {
 
 /// Default `config.toml` written on `codegraph init`.
 pub const DEFAULT_CONFIG_TOML: &str = r#"# CodeGraph project configuration
+#
+# Two layouts are supported:
+# - this one (flat sections: [storage], [proof], [docgraph], …), and
+# - `version = 2`, where each graph binds role modules:
+#     [modules.acme-pg]        kind = "storage"
+#     [codegraph.storage]      module = "acme-pg"
+#     [codegraph.flow]         solver = "z3"
+#     [docgraph.extractor]     module = "docs"
+# `codegraph init` rewrites a flat file as `version = 2` in place.
 # See https://github.com/Cleboost/codegraph-rs
 
 [languages]
@@ -1578,17 +1686,14 @@ mod tests {
 
     #[test]
     fn parse_config_headers() {
-        let cfg = toml::from_str::<ConfigFile>(
+        let cfg = parse_config(
             r#"
 [languages]
 headers = "cpp"
 "#,
         )
         .unwrap();
-        assert_eq!(
-            parse_header_language(cfg.languages.headers.as_deref()),
-            HeaderLanguage::Cpp
-        );
+        assert_eq!(cfg.header_language, HeaderLanguage::Cpp);
     }
 
     /// `[source.repo]` phải được deserialize (trước đây serde bỏ qua cả bảng)
@@ -2146,5 +2251,294 @@ solver_rlimit = 42
         assert_eq!(ProofSolver::parse("NONE").unwrap(), ProofSolver::None);
         assert_eq!(ProofSolver::parse("").unwrap(), ProofSolver::None);
         assert!(ProofSolver::parse("bitwuzla").is_err());
+    }
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+
+    const CAPS: Capabilities = Capabilities {
+        solver_z3: false,
+        dynamic_modules: false,
+    };
+
+    fn v1_plan(config: &ExtractConfig, graph: GraphKind) -> FeaturePlan {
+        config.feature_plan(graph, CAPS).expect("plan resolves")
+    }
+
+    #[test]
+    fn v1_and_v2_normalize_to_the_same_plans() {
+        let v1 = parse_config(
+            r#"
+[storage]
+type = "lmdb"
+
+[proof]
+solver = "none"
+solver_timeout_ms = 1234
+
+[docgraph]
+paths = ["docs/*.md"]
+
+[source.repo]
+kind = "code"
+include = ["rs"]
+"#,
+        )
+        .expect("v1 parses");
+
+        let v2 = parse_config(
+            r#"
+version = 2
+
+[codegraph.storage]
+module = "lmdb"
+
+[codegraph.flow]
+solver = "none"
+[codegraph.flow.settings]
+timeout_ms = 1234
+
+[codegraph.source.repo]
+kind = "code"
+include = ["rs"]
+
+[docgraph]
+paths = ["docs/*.md"]
+"#,
+        )
+        .expect("v2 parses");
+
+        assert_eq!(v1.config_version, 1);
+        assert_eq!(v2.config_version, 2);
+        for graph in GraphKind::ALL {
+            assert_eq!(
+                v1_plan(&v1, graph),
+                v2.feature_plan(graph, CAPS).expect("plan resolves"),
+                "plans differ for {}",
+                graph.as_str()
+            );
+        }
+        assert_eq!(
+            v1.proof.resolve().expect("proof"),
+            v2.proof.resolve().expect("proof")
+        );
+        assert_eq!(v1.source, v2.source);
+    }
+
+    #[test]
+    fn docs_and_binary_inherit_the_code_storage_module() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[codegraph.storage]
+module = "lmdb"
+"#,
+        )
+        .expect("parses");
+
+        assert_eq!(
+            cfg.feature_plan(GraphKind::Docs, CAPS)
+                .expect("docs plan")
+                .storage
+                .module
+                .as_deref(),
+            Some("lmdb")
+        );
+        assert_eq!(
+            cfg.feature_plan(GraphKind::Binary, CAPS)
+                .expect("binary plan")
+                .storage
+                .module
+                .as_deref(),
+            Some("lmdb")
+        );
+    }
+
+    #[test]
+    fn v2_rejects_an_unknown_module_with_the_known_ids() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[codegraph.storage]
+module = "nope"
+"#,
+        )
+        .expect("parses");
+        let error = cfg
+            .feature_plan(GraphKind::Code, CAPS)
+            .expect_err("unknown module");
+        assert!(error.contains("unknown storage module `nope`"), "{error}");
+        assert!(error.contains("sqlite"), "{error}");
+    }
+
+    #[test]
+    fn v2_rejects_a_disabled_module() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[modules.acme-pg]
+kind = "storage"
+enabled = false
+
+[codegraph.storage]
+module = "acme-pg"
+"#,
+        )
+        .expect("parses");
+        let error = cfg
+            .feature_plan(GraphKind::Code, CAPS)
+            .expect_err("disabled module");
+        assert!(error.contains("disabled"), "{error}");
+    }
+
+    #[test]
+    fn v2_rejects_a_module_used_in_the_wrong_role() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[modules.acme-pg]
+kind = "storage"
+
+[codegraph.extractor]
+module = "acme-pg"
+"#,
+        )
+        .expect("parses");
+        let error = cfg
+            .feature_plan(GraphKind::Code, CAPS)
+            .expect_err("role mismatch");
+        assert!(error.contains("declared as storage"), "{error}");
+    }
+
+    #[test]
+    fn flow_module_requires_a_bound_solver() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[modules.acme-flow]
+kind = "flow"
+requires = ["solver"]
+
+[codegraph.flow]
+module = "acme-flow"
+"#,
+        )
+        .expect("parses");
+        let error = cfg
+            .feature_plan(GraphKind::Code, CAPS)
+            .expect_err("missing solver");
+        assert!(error.contains("requires a solver"), "{error}");
+
+        let bound = parse_config(
+            r#"
+version = 2
+[modules.acme-flow]
+kind = "flow"
+requires = ["solver"]
+
+[codegraph.flow]
+module = "acme-flow"
+solver = "z3"
+"#,
+        )
+        .expect("parses");
+        let plan = bound
+            .feature_plan(
+                GraphKind::Code,
+                Capabilities {
+                    solver_z3: true,
+                    dynamic_modules: false,
+                },
+            )
+            .expect("solver bound");
+        assert_eq!(plan.flow.expect("flow").solver.as_deref(), Some("z3"));
+    }
+
+    #[test]
+    fn z3_without_the_feature_is_an_error() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[codegraph.flow]
+solver = "z3"
+"#,
+        )
+        .expect("parses");
+        let error = cfg
+            .feature_plan(GraphKind::Code, CAPS)
+            .expect_err("z3 not compiled");
+        assert!(error.contains("--features solver-z3"), "{error}");
+    }
+
+    #[test]
+    fn docgraph_cannot_bind_flow() {
+        let error = parse_config(
+            r#"
+version = 2
+[docgraph.flow]
+module = "symbolic"
+"#,
+        )
+        .expect_err("docgraph has no flow");
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn module_paths_must_be_absolute() {
+        let error = parse_config(
+            r#"
+version = 2
+[modules.acme]
+kind = "storage"
+path = "plugins/acme.so"
+"#,
+        )
+        .expect_err("relative path");
+        assert!(error.contains("must be absolute"), "{error}");
+    }
+
+    #[test]
+    fn unsupported_version_is_rejected() {
+        let error = parse_config("version = 3\n").expect_err("version 3");
+        assert!(error.contains("unsupported config version 3"), "{error}");
+    }
+
+    #[test]
+    fn unknown_top_level_sections_do_not_reject_the_file() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[sandbox]
+mock_dirs = ["sandbox/mocks"]
+"#,
+        )
+        .expect("parses");
+        assert_eq!(cfg.config_version, 2);
+    }
+
+    #[test]
+    fn declared_modules_carry_kind_and_settings() {
+        let cfg = parse_config(
+            r#"
+version = 2
+[modules.acme-pg]
+kind = "storage"
+path = "/opt/acme/libacme.so"
+abi = 1
+[modules.acme-pg.settings]
+schema = "acme"
+"#,
+        )
+        .expect("parses");
+        let spec = cfg.modules.get("acme-pg").expect("declared");
+        assert_eq!(spec.kind, codegraph_core::ModuleKind::Storage);
+        assert!(!spec.builtin);
+        assert_eq!(spec.abi, Some(1));
+        assert_eq!(
+            spec.settings.get("schema"),
+            Some(&serde_json::json!("acme"))
+        );
     }
 }
