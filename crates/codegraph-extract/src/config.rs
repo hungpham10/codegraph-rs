@@ -690,6 +690,8 @@ pub struct ExtractConfig {
     pub modules: BTreeMap<String, codegraph_core::ModuleSpec>,
     /// Per-graph role bindings; a missing graph uses defaults.
     pub bindings: BTreeMap<codegraph_core::GraphKind, codegraph_core::RoleBindings>,
+    /// Shared `[attributes]`, env-substituted; opaque to CodeGraph.
+    pub attributes: BTreeMap<String, String>,
 }
 
 /// Storage backend đã parse từ `[storage]` trong config.
@@ -778,12 +780,100 @@ pub struct LintSelector {
     pub min_lines: u32,
 }
 
+/// How unresolved `$VAR` references in `[attributes]` are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttributeMode {
+    /// Missing variables are an error (`parse_config`, `init`, tests).
+    Strict,
+    /// Missing variables drop the attribute with a warning (`load`).
+    Lenient,
+}
+
+/// Substitute `$VAR` / `${VAR}` from the process environment.
+///
+/// Values are opaque to CodeGraph and never logged; an unresolved reference
+/// means an enterprise module would open with an empty secret, so strict mode
+/// fails instead.
+pub(crate) fn resolve_attributes(
+    raw: BTreeMap<String, String>,
+    mode: AttributeMode,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut resolved = BTreeMap::new();
+    for (key, value) in raw {
+        match substitute_env(&value) {
+            Ok(value) => {
+                resolved.insert(key, value);
+            }
+            Err(variable) => match mode {
+                AttributeMode::Strict => {
+                    return Err(format!(
+                        "[attributes] {key}: environment variable `{variable}` is not set"
+                    ));
+                }
+                AttributeMode::Lenient => {
+                    tracing::warn!(
+                        "[attributes] {key}: environment variable `{variable}` is not set — attribute dropped"
+                    );
+                }
+            },
+        }
+    }
+    Ok(resolved)
+}
+
+fn substitute_env(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            out.push(bytes[index] as char);
+            index += 1;
+            continue;
+        }
+        if index + 1 < bytes.len() && bytes[index + 1] == b'$' {
+            out.push('$');
+            index += 2;
+            continue;
+        }
+        let (name, next) = if index + 1 < bytes.len() && bytes[index + 1] == b'{' {
+            let start = index + 2;
+            let Some(end) = value[start..].find('}') else {
+                return Err(value[index + 1..].to_string());
+            };
+            (&value[start..start + end], start + end + 1)
+        } else {
+            let start = index + 1;
+            let end = value[start..]
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .map(|offset| start + offset)
+                .unwrap_or(value.len());
+            (&value[start..end], end)
+        };
+        if name.is_empty() {
+            out.push('$');
+            index += 1;
+            continue;
+        }
+        match std::env::var(name) {
+            Ok(env) => out.push_str(&env),
+            Err(_) => return Err(name.to_string()),
+        }
+        index = next;
+    }
+    Ok(out)
+}
+
 /// Parse config text, choosing the layout from `version` (or, when absent,
 /// from the presence of a `[codegraph]`/`[modules]` table).
 ///
 /// Strict on purpose: callers that cannot tolerate a typo (tests, `init`'s
 /// migration) get the error; `load` warns and falls back.
 pub fn parse_config(text: &str) -> Result<ExtractConfig, String> {
+    parse_config_with(text, AttributeMode::Strict)
+}
+
+fn parse_config_with(text: &str, mode: AttributeMode) -> Result<ExtractConfig, String> {
     let value: toml::Value = toml::from_str(text).map_err(|e| format!("invalid TOML: {e}"))?;
     let version = value
         .get("version")
@@ -792,22 +882,22 @@ pub fn parse_config(text: &str) -> Result<ExtractConfig, String> {
     match version {
         Some(1) => {
             let file: v1::ConfigV1 = value.try_into().map_err(|e| format!("{e}"))?;
-            Ok(file.normalize())
+            file.normalize(mode)
         }
         Some(2) => {
             let file: v2::ConfigV2 = value.try_into().map_err(|e| format!("{e}"))?;
-            file.normalize()
+            file.normalize(mode)
         }
         Some(other) => Err(format!(
             "unsupported config version {other}; this binary reads 1 and 2"
         )),
         None if looks_like_v2 => {
             let file: v2::ConfigV2 = value.try_into().map_err(|e| format!("{e}"))?;
-            file.normalize()
+            file.normalize(mode)
         }
         None => {
             let file: v1::ConfigV1 = value.try_into().map_err(|e| format!("{e}"))?;
-            Ok(file.normalize())
+            file.normalize(mode)
         }
     }
 }
@@ -896,7 +986,7 @@ impl ExtractConfig {
         if text.contains("flow_rules") {
             tracing::warn!("`[[flow_rules]]` đã gộp vào `[[effect_rules]]` — rule cũ bị bỏ qua");
         }
-        match parse_config(&text) {
+        match parse_config_with(&text, AttributeMode::Lenient) {
             Ok(config) => config,
             Err(e) => {
                 tracing::warn!(
@@ -1381,6 +1471,12 @@ headers = "auto"
 # respect_ignore = true       # tôn trọng .gitignore / .git/info/exclude
 # skip_hidden = true          # bỏ file/thư mục ẩn
 # ignore_filename = ".codegraphignore"
+
+# [attributes]
+# Shared, opaque values passed to every module (enterprise license keys, endpoints).
+# `$VAR` / `${VAR}` come from the environment; a missing variable is an error.
+# license_key = "$CODEGRAPH_LICENSE"
+# api_base = "https://internal.example/api"
 
 [storage]
 # Backend lưu index: "sqlite", "lmdb", "redis", "memory", "postgres", hoặc "mysql".
@@ -2503,6 +2599,53 @@ path = "plugins/acme.so"
     fn unsupported_version_is_rejected() {
         let error = parse_config("version = 3\n").expect_err("version 3");
         assert!(error.contains("unsupported config version 3"), "{error}");
+    }
+
+    #[test]
+    fn attributes_are_env_substituted_in_both_layouts() {
+        std::env::set_var("CG_ATTR_LICENSE_7", "lic-123");
+        std::env::set_var("CG_ATTR_REGION_7", "eu-west");
+
+        let v1 = parse_config(
+            r#"
+[attributes]
+license_key = "$CG_ATTR_LICENSE_7"
+region = "${CG_ATTR_REGION_7}"
+literal = "no-$$dollar"
+"#,
+        )
+        .expect("v1 parses");
+        let v2 = parse_config(
+            r#"
+version = 2
+[attributes]
+license_key = "$CG_ATTR_LICENSE_7"
+region = "${CG_ATTR_REGION_7}"
+literal = "no-$$dollar"
+"#,
+        )
+        .expect("v2 parses");
+
+        assert_eq!(v1.attributes, v2.attributes);
+        assert_eq!(v1.attributes["license_key"], "lic-123");
+        assert_eq!(v1.attributes["region"], "eu-west");
+        assert_eq!(v1.attributes["literal"], "no-$dollar");
+    }
+
+    #[test]
+    fn missing_attribute_variable_fails_strict_and_drops_lenient() {
+        let text = r#"
+version = 2
+[attributes]
+license_key = "$CG_ATTR_ABSENT_7"
+region = "eu-west"
+"#;
+        let error = parse_config(text).expect_err("strict rejects");
+        assert!(error.contains("CG_ATTR_ABSENT_7"), "{error}");
+
+        let config = parse_config_with(text, AttributeMode::Lenient).expect("lenient parses");
+        assert!(!config.attributes.contains_key("license_key"));
+        assert_eq!(config.attributes["region"], "eu-west");
     }
 
     #[test]

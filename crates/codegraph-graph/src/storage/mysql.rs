@@ -19,6 +19,7 @@ use sqlx::{MySqlPool, Row};
 pub struct MySqlStorage {
     pool: MySqlPool,
     repo_id: u64,
+    repository: codegraph_core::RepositoryRef,
 }
 
 fn db_err(e: sqlx::Error) -> StorageError {
@@ -30,6 +31,12 @@ fn ser_err(e: impl std::fmt::Display) -> StorageError {
 }
 
 impl MySqlStorage {
+    /// Attach the repository identity the host resolved for this handle.
+    pub fn with_repository(mut self, repository: codegraph_core::RepositoryRef) -> Self {
+        self.repository = repository;
+        self
+    }
+
     /// Mở pool + seed per-repo runtime rows. `repo_id` do config/sharding quyết
     /// định (không lấy từ DSN).
     pub async fn open(dsn: &str, repo_id: u64) -> Result<Self> {
@@ -38,7 +45,11 @@ impl MySqlStorage {
             .connect(dsn)
             .await
             .map_err(db_err)?;
-        let s = Self { pool, repo_id };
+        let s = Self {
+            pool,
+            repo_id,
+            repository: codegraph_core::RepositoryRef::default().with_repo_id(repo_id),
+        };
         s.ensure_repo_seeded().await?;
         Ok(s)
     }
@@ -947,7 +958,11 @@ impl BloomStorage for MySqlStorage {
 // Blanket marker — `Storage` is `CategoryStorage + 5 sub-traits + EntityStorage + Send + Sync`,
 // so this empty impl makes the MySQL backend satisfy `Storage` automatically.
 #[async_trait]
-impl Storage for MySqlStorage {}
+impl Storage for MySqlStorage {
+    fn repository(&self) -> Option<&codegraph_core::RepositoryRef> {
+        Some(&self.repository)
+    }
+}
 
 /// Probe version index trên đĩa (dùng cho `SharedGraphIndex::ensure_fresh`).
 #[cfg(feature = "mysql")]

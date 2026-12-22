@@ -576,4 +576,13 @@ pub trait Storage:
     fn cache_occupancy(&self) -> Vec<(String, usize)> {
         Vec::new()
     }
+
+    /// The repository this handle was opened for, for backends that partition
+    /// by repository (Postgres, MySQL, and their cache decorator).
+    ///
+    /// File-backed and in-memory backends already imply their repository by
+    /// where they are opened, so they return `None` and keep no extra field.
+    fn repository(&self) -> Option<&codegraph_core::RepositoryRef> {
+        None
+    }
 }

@@ -31,6 +31,8 @@ pub(super) struct ConfigV2 {
     docgraph: Option<Docgraph>,
     #[serde(default)]
     bingraph: Option<Bingraph>,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
     /// Sections this version does not know (a V1 table left behind, or another
     /// tool's). Preserved and warned about instead of rejecting the file.
     #[serde(default, flatten)]
@@ -142,7 +144,7 @@ struct FlowRef {
 }
 
 impl ConfigV2 {
-    pub(super) fn normalize(self) -> Result<ExtractConfig, String> {
+    pub(super) fn normalize(self, mode: super::AttributeMode) -> Result<ExtractConfig, String> {
         if let Some(version) = self.version {
             if version != 2 {
                 return Err(format!(
@@ -157,6 +159,8 @@ impl ConfigV2 {
                  graph settings live under [codegraph], [docgraph] or [bingraph]"
             );
         }
+
+        let attributes = super::resolve_attributes(self.attributes, mode)?;
 
         let mut modules = BTreeMap::new();
         for (id, module) in self.modules {
@@ -284,6 +288,7 @@ impl ConfigV2 {
             source: resolve_source_settings(code.source),
             modules,
             bindings,
+            attributes,
         })
     }
 }

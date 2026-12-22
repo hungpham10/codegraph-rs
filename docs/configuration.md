@@ -223,6 +223,31 @@ values and table comments, and warns about bindings that do not resolve. Running
 it again leaves a V2 file untouched. `codegraph init --no-index` performs the
 same migration without rebuilding the index.
 
+### `[attributes]`
+
+Shared, opaque values handed to every module when it opens. This is the intended
+home for enterprise license keys, internal endpoints and deployment hints:
+
+```toml
+[attributes]
+license_key = "$CODEGRAPH_LICENSE"
+api_base    = "https://internal.example/api"
+region      = "eu-west"
+```
+
+- `$VAR` and `${VAR}` are substituted from the process environment; `$$` is a
+  literal `$`.
+- A missing variable is an error in strict parsing (`init`, tests). The lenient
+  load path used by running commands warns and drops that attribute.
+- Values are never logged, never returned by an MCP tool and never written to
+  the index.
+- Built-in modules ignore attributes; an extension module reads the ones it
+  needs at open.
+
+Repository identity is not configured here. A storage module owns its tenant
+mapping; the host passes the repository it is opening and reads the tenant back
+from the handle.
+
 ### `[storage]`
 
 Selects the storage backend for the semantic graph.
