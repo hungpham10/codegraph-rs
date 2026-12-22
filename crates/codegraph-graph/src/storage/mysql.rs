@@ -959,8 +959,8 @@ impl BloomStorage for MySqlStorage {
 // so this empty impl makes the MySQL backend satisfy `Storage` automatically.
 #[async_trait]
 impl Storage for MySqlStorage {
-    fn repository(&self) -> &codegraph_core::RepositoryRef {
-        &self.repository
+    fn repository(&self) -> Option<&codegraph_core::RepositoryRef> {
+        Some(&self.repository)
     }
 }
 

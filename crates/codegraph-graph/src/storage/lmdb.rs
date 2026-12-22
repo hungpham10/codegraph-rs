@@ -380,7 +380,6 @@ fn read_probe_version(handle: &ProbeHandle) -> lmdb::Result<Option<u64>> {
 
 /// LMDB backend: `Arc<Environment>` + handle (Copy) của từng DBI.
 pub struct LmdbStorage {
-    repository: codegraph_core::RepositoryRef,
     env: Arc<Environment>,
     nodes: Database,
     children: Database,
@@ -407,18 +406,11 @@ pub struct LmdbStorage {
 }
 
 impl LmdbStorage {
-    /// Attach the repository identity the host resolved for this handle.
-    pub fn with_repository(mut self, repository: codegraph_core::RepositoryRef) -> Self {
-        self.repository = repository;
-        self
-    }
-
     /// Mở (hoặc tạo mới nếu chưa có) LMDB tại thư mục `path`. Idempotent —
     /// sentinel/counter chỉ seed nếu chưa có nên reopen giữ nguyên dữ liệu.
     pub async fn open(path: &str) -> Result<Self> {
         let env = open_env(path)?;
-        let mut s = Self::from_env(env)?;
-        s.repository = codegraph_core::RepositoryRef::from_path(path);
+        let s = Self::from_env(env)?;
         s.init().await?;
         Ok(s)
     }
@@ -489,7 +481,6 @@ impl LmdbStorage {
             .create_db(Some(D_STATS), DatabaseFlags::empty())
             .map_err(e)?;
         Ok(Self {
-            repository: codegraph_core::RepositoryRef::default(),
             env,
             nodes,
             children,
@@ -694,11 +685,7 @@ impl CategoryStorage for LmdbStorage {
 // Blanket marker — `Storage` is `CategoryStorage + 5 sub-traits + EntityStorage + Send + Sync`,
 // so this empty impl makes the LMDB backend satisfy `Storage` automatically.
 #[async_trait]
-impl Storage for LmdbStorage {
-    fn repository(&self) -> &codegraph_core::RepositoryRef {
-        &self.repository
-    }
-}
+impl Storage for LmdbStorage {}
 
 #[cfg(feature = "bloom-search")]
 #[async_trait]

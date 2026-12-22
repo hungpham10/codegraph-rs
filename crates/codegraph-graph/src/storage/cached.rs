@@ -556,7 +556,7 @@ impl Storage for CachedStorage {
         self.caches.occupancy()
     }
 
-    fn repository(&self) -> &codegraph_core::RepositoryRef {
+    fn repository(&self) -> Option<&codegraph_core::RepositoryRef> {
         self.inner.repository()
     }
 }

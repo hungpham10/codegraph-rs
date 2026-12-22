@@ -1,34 +1,19 @@
-//! Every storage handle reports the repository it was opened for.
+//! Repository identity is a capability of repository-partitioned backends.
+//!
+//! Postgres and MySQL partition every table by `repo_id`, so their handles
+//! report the repository they were opened for. File-backed and in-memory
+//! backends already imply it by where they live, so they return `None`.
 
 #![cfg(feature = "sqlite")]
 
 use camino::Utf8Path;
-use codegraph_core::RepositoryRef;
 use codegraph_graph::{SqliteStorage, Storage};
 
 #[tokio::test]
-async fn sqlite_derives_the_repository_from_the_dataset_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
-    let db = root.join(".codegraph/db.sqlite");
-    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-
-    let storage = SqliteStorage::open(db.as_str()).await.unwrap();
-    let repo = storage.repository();
-    assert_eq!(repo.root.as_deref(), Some(root));
-    assert_eq!(repo.name, root.file_name().unwrap());
-    assert_eq!(repo.tenant, None);
-}
-
-#[tokio::test]
-async fn sqlite_accepts_an_enriched_repository() {
+async fn file_backed_storage_does_not_carry_a_repository_partition() {
     let dir = tempfile::tempdir().unwrap();
     let db = Utf8Path::from_path(dir.path()).unwrap().join("db.sqlite");
 
-    let storage = SqliteStorage::open(db.as_str())
-        .await
-        .unwrap()
-        .with_repository(RepositoryRef::new("acme/api").with_tenant("acme"));
-    assert_eq!(storage.repository().name, "acme/api");
-    assert_eq!(storage.repository().tenant.as_deref(), Some("acme"));
+    let storage = SqliteStorage::open(db.as_str()).await.unwrap();
+    assert!(storage.repository().is_none());
 }

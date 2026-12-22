@@ -165,13 +165,11 @@ pub(crate) struct MemoryData {
 pub struct InMemoryStorage {
     data: Arc<RwLock<MemoryData>>,
     next_id: Arc<AtomicUsize>,
-    repository: codegraph_core::RepositoryRef,
 }
 
 impl InMemoryStorage {
     pub fn new() -> Self {
         Self {
-            repository: codegraph_core::RepositoryRef::default(),
             data: Arc::new(RwLock::new(MemoryData {
                 nodes: vec![(vec![], EMPTY)], // sentinel
                 children: vec![vec![]],
@@ -760,11 +758,7 @@ impl EntityStorage for InMemoryStorage {
 use super::Storage;
 
 #[async_trait]
-impl Storage for InMemoryStorage {
-    fn repository(&self) -> &codegraph_core::RepositoryRef {
-        &self.repository
-    }
-}
+impl Storage for InMemoryStorage {}
 
 // ==================== Tests ====================
 

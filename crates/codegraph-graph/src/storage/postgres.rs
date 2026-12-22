@@ -970,8 +970,8 @@ impl BloomStorage for PostgresStorage {
 // so this empty impl makes the Postgres backend satisfy `Storage` automatically.
 #[async_trait]
 impl Storage for PostgresStorage {
-    fn repository(&self) -> &codegraph_core::RepositoryRef {
-        &self.repository
+    fn repository(&self) -> Option<&codegraph_core::RepositoryRef> {
+        Some(&self.repository)
     }
 }
 
