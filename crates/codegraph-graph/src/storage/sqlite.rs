@@ -60,6 +60,7 @@ fn db_err(e: sqlx::Error) -> StorageError {
 
 pub struct SqliteStorage {
     pool: SqlitePool,
+    repository: codegraph_core::RepositoryRef,
     /// `true` nếu extension sqlite-vss (`vss0`) đã load thành công và bảng
     /// `sg_vss` sẵn sàng — KNN semantic chạy qua `vss0` (HNSW ANN trong SQLite).
     /// `false` → KNN fallback sang `VectorIndex` in-memory (brute-force).
@@ -67,6 +68,12 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
+    /// Attach the repository identity the host resolved for this handle.
+    pub fn with_repository(mut self, repository: codegraph_core::RepositoryRef) -> Self {
+        self.repository = repository;
+        self
+    }
+
     /// Mở (hoặc tạo mới nếu chưa tồn tại) file sqlite tại `path`.
     ///
     /// Idempotent với file cũ — schema `CREATE TABLE IF NOT EXISTS` + sentinel
@@ -99,6 +106,7 @@ impl SqliteStorage {
             .await
             .map_err(db_err)?;
         let s = Self {
+            repository: codegraph_core::RepositoryRef::from_path(path),
             pool,
             vss_available: AtomicBool::new(false),
         };
@@ -1008,7 +1016,11 @@ impl EntityStorage for SqliteStorage {
 use super::Storage;
 
 #[async_trait]
-impl Storage for SqliteStorage {}
+impl Storage for SqliteStorage {
+    fn repository(&self) -> &codegraph_core::RepositoryRef {
+        &self.repository
+    }
+}
 
 // ==================== SqliteTx ====================
 

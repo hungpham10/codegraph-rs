@@ -57,6 +57,91 @@ impl ModuleKind {
     }
 }
 
+/// The repository a storage handle serves.
+///
+/// Community opens one repository per process and the name defaults to the
+/// root's directory name. Enterprise storage may fill `tenant` from its own
+/// source; the host reads it back through `Storage::repository()` and passes the
+/// enriched value to the other modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryRef {
+    /// Tenant identity, set by the storage module when it knows the mapping.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Repository slug; defaults to the root's directory name.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub root: Option<Utf8PathBuf>,
+    /// RDBMS partition key, when the backend uses one.
+    #[serde(default)]
+    pub repo_id: Option<u64>,
+}
+
+impl RepositoryRef {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            tenant: None,
+            name: name.into(),
+            root: None,
+            repo_id: None,
+        }
+    }
+
+    /// Derive the repository from a project root.
+    pub fn from_root(root: &camino::Utf8Path) -> Self {
+        let name = root
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(".");
+        Self {
+            tenant: None,
+            name: name.to_string(),
+            root: Some(root.to_path_buf()),
+            repo_id: None,
+        }
+    }
+
+    /// Derive from a DSN or filesystem path.
+    ///
+    /// A path under `<root>/.codegraph/` maps to `<root>`; anything else uses
+    /// the last path component as the name so a handle is never anonymous.
+    pub fn from_path(path: &str) -> Self {
+        let stripped = path
+            .strip_prefix("sqlite://")
+            .or_else(|| path.strip_prefix("lmdb://"))
+            .or_else(|| path.strip_prefix("file://"))
+            .unwrap_or(path);
+        let trimmed = stripped.trim_end_matches('/');
+        if let Some(index) = trimmed.find("/.codegraph/") {
+            let root = &trimmed[..index];
+            if !root.is_empty() {
+                return Self::from_root(camino::Utf8Path::new(root));
+            }
+        }
+        let name = trimmed
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or(trimmed);
+        Self {
+            tenant: None,
+            name: name.to_string(),
+            root: None,
+            repo_id: None,
+        }
+    }
+
+    pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
+        self
+    }
+
+    pub fn with_repo_id(mut self, repo_id: u64) -> Self {
+        self.repo_id = Some(repo_id);
+        self
+    }
+}
+
 /// Which graph a plan belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -404,4 +489,51 @@ fn merge_settings(base: Settings, overlay: Settings) -> Settings {
     let mut merged = base;
     merged.extend(overlay);
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_from_project_root() {
+        let repo = RepositoryRef::from_root(camino::Utf8Path::new("/srv/acme/api"));
+        assert_eq!(repo.name, "api");
+        assert_eq!(
+            repo.root.as_deref(),
+            Some(camino::Utf8Path::new("/srv/acme/api"))
+        );
+        assert_eq!(repo.tenant, None);
+    }
+
+    #[test]
+    fn repository_from_dataset_path_uses_the_project_root() {
+        let repo = RepositoryRef::from_path("sqlite:///srv/acme/.codegraph/db.sqlite");
+        assert_eq!(repo.name, "acme");
+        assert_eq!(
+            repo.root.as_deref(),
+            Some(camino::Utf8Path::new("/srv/acme"))
+        );
+
+        let lmdb = RepositoryRef::from_path("lmdb:///srv/acme/.codegraph/docs.lmdb");
+        assert_eq!(lmdb.name, "acme");
+    }
+
+    #[test]
+    fn repository_falls_back_to_the_last_component() {
+        assert_eq!(
+            RepositoryRef::from_path("/tmp/scratch.db").name,
+            "scratch.db"
+        );
+        assert_eq!(RepositoryRef::from_path("redis://cache:6379/3").name, "3");
+    }
+
+    #[test]
+    fn repository_carries_tenant_and_partition() {
+        let repo = RepositoryRef::new("api")
+            .with_tenant("acme")
+            .with_repo_id(7);
+        assert_eq!(repo.tenant.as_deref(), Some("acme"));
+        assert_eq!(repo.repo_id, Some(7));
+    }
 }

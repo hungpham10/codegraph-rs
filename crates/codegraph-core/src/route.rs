@@ -33,6 +33,27 @@ pub enum StorageRoute {
 }
 
 impl StorageRoute {
+    /// Repository identity carried by this route, when it has one.
+    ///
+    /// `Local` derives the name from the DSN/path; `Sharded` uses the recorded
+    /// root and `repo_id`; `Memory` has no repository.
+    pub fn repository(&self) -> Option<crate::RepositoryRef> {
+        match self {
+            StorageRoute::Memory => None,
+            StorageRoute::Local(dsn) => Some(crate::RepositoryRef::from_path(dsn)),
+            StorageRoute::Sharded { root, repo_id, .. } => {
+                let mut repo = match root {
+                    Some(root) => crate::RepositoryRef::from_root(camino::Utf8Path::new(root)),
+                    None => crate::RepositoryRef::new(
+                        repo_id.map(|id| format!("repo-{id}")).unwrap_or_default(),
+                    ),
+                };
+                repo.repo_id = *repo_id;
+                Some(repo)
+            }
+        }
+    }
+
     /// Shard mục tiêu khi chỉ tính bằng `repo_id % N` — dùng làm **điểm tra
     /// mapping** trong bảng `repos` (bản sao nằm trên mọi shard, nên đọc ở bất
     /// kỳ shard nào cũng tìm được) và làm shard gán cho repo CHƯA đăng ký.

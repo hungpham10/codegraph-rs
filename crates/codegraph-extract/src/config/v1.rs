@@ -43,6 +43,8 @@ pub(super) struct ConfigV1 {
     proof: ProofConfig,
     #[serde(default)]
     lint: LintConfig,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,7 +62,8 @@ struct StorageSection {
 
 impl ConfigV1 {
     /// Normalize into the runtime config and the module bindings it implies.
-    pub(super) fn normalize(self) -> ExtractConfig {
+    pub(super) fn normalize(self, mode: super::AttributeMode) -> Result<ExtractConfig, String> {
+        let attributes = super::resolve_attributes(self.attributes, mode)?;
         let (effect_classifier, flow_classifier) = build_classifiers(self.effect_rules);
 
         let storage_module =
@@ -112,7 +115,7 @@ impl ConfigV1 {
         bindings.insert(GraphKind::Docs, docs);
         bindings.insert(GraphKind::Binary, binary);
 
-        ExtractConfig {
+        Ok(ExtractConfig {
             config_version: 1,
             header_language: parse_header_language(self.languages.headers.as_deref()),
             effect_classifier,
@@ -136,7 +139,8 @@ impl ConfigV1 {
             source: resolve_source_settings(self.source),
             modules: BTreeMap::new(),
             bindings,
-        }
+            attributes,
+        })
     }
 }
 

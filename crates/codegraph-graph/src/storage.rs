@@ -576,4 +576,12 @@ pub trait Storage:
     fn cache_occupancy(&self) -> Vec<(String, usize)> {
         Vec::new()
     }
+
+    /// The repository this handle was opened for.
+    ///
+    /// A storage handle is repository-scoped: a module that fronts one database
+    /// for many repositories holds one handle per repository and pools
+    /// internally. This is how the host, the module host API and query tools
+    /// agree on identity without a repository argument on every operation.
+    fn repository(&self) -> &codegraph_core::RepositoryRef;
 }

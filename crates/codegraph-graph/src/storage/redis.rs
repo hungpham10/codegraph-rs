@@ -103,6 +103,7 @@ fn cmd(name: &str) -> redis::Cmd {
 pub struct RedisStorage {
     conn: Arc<Mutex<MultiplexedConnection>>,
     kb: KeyBuilder,
+    repository: codegraph_core::RepositoryRef,
 }
 
 impl RedisStorage {
@@ -118,6 +119,7 @@ impl RedisStorage {
         let s = Self {
             conn: Arc::new(Mutex::new(conn)),
             kb: KeyBuilder::new(prefix),
+            repository: codegraph_core::RepositoryRef::new(prefix),
         };
         s.init().await?;
         Ok(s)
@@ -128,6 +130,7 @@ impl RedisStorage {
         let s = Self {
             conn: Arc::new(Mutex::new(conn)),
             kb: KeyBuilder::new(prefix),
+            repository: codegraph_core::RepositoryRef::new(prefix),
         };
         s.init().await?;
         Ok(s)
@@ -142,6 +145,7 @@ impl RedisStorage {
         let s = Self {
             conn: Arc::new(Mutex::new(conn)),
             kb,
+            repository: codegraph_core::RepositoryRef::default(),
         };
         s.init().await?;
         Ok(s)
@@ -846,7 +850,11 @@ impl EntityStorage for RedisStorage {
 // Blanket marker — `Storage` is `CategoryStorage + 5 sub-traits + EntityStorage + Send + Sync`,
 // so this empty impl makes the Redis backend satisfy `Storage` automatically.
 #[async_trait]
-impl Storage for RedisStorage {}
+impl Storage for RedisStorage {
+    fn repository(&self) -> &codegraph_core::RepositoryRef {
+        &self.repository
+    }
+}
 
 // ==================== Redis Transaction ====================
 

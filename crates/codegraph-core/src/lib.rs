@@ -19,7 +19,7 @@ pub use jev::{
 };
 pub use module::{
     builtin, resolve_plan, Capabilities, Dataset, FeaturePlan, FlowBinding, GraphKind,
-    ModuleBinding, ModuleKind, ModuleSpec, RoleBindings, Settings,
+    ModuleBinding, ModuleKind, ModuleSpec, RepositoryRef, RoleBindings, Settings,
 };
 pub use route::StorageRoute;
 pub use semgraph::{
