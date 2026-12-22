@@ -555,6 +555,10 @@ impl Storage for CachedStorage {
     fn cache_occupancy(&self) -> Vec<(String, usize)> {
         self.caches.occupancy()
     }
+
+    fn repository(&self) -> Option<&codegraph_core::RepositoryRef> {
+        self.inner.repository()
+    }
 }
 
 /// Tx bọc: delegate mọi mutation, khi `commit` xong thì `clear_radix()`.

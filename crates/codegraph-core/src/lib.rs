@@ -5,6 +5,7 @@
 
 mod error;
 pub mod jev;
+pub mod module;
 mod prof;
 mod route;
 mod semgraph;
@@ -15,6 +16,10 @@ pub use error::{Error, Result};
 pub use jev::{
     jev_config, set_jev_config, JevConfig, DEFAULT_API_KEY_ENV, DEFAULT_ENDPOINT, DEFAULT_MODEL,
     NONE_OPTION,
+};
+pub use module::{
+    builtin, resolve_plan, Capabilities, Dataset, FeaturePlan, FlowBinding, GraphKind,
+    ModuleBinding, ModuleKind, ModuleSpec, RepositoryRef, RoleBindings, Settings,
 };
 pub use route::StorageRoute;
 pub use semgraph::{

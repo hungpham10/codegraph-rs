@@ -51,7 +51,27 @@ pub fn init_project(root: &Utf8Path) -> Result<Utf8PathBuf> {
     if !config_path.exists() {
         std::fs::write(&config_path, DEFAULT_CONFIG_TOML)?;
     }
+    // Existing projects are upgraded in place; new ones get the module layout
+    // from the template on this same pass.
+    migrate_config_in_place(&config_path);
     Ok(dir)
+}
+
+/// Rewrite a V1 `config.toml` as `version = 2`. Never fails `init`: a config
+/// that cannot be migrated is left alone with a warning.
+fn migrate_config_in_place(path: &Utf8Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    match crate::config::migrate::migrate_text(&text) {
+        Ok(migrated) if migrated != text => {
+            if let Err(error) = std::fs::write(path, migrated) {
+                tracing::warn!("could not migrate {path}: {error}");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("could not migrate {path}: {error}"),
+    }
 }
 
 #[cfg(test)]
@@ -76,13 +96,38 @@ mod tests {
         assert!(gitignore.contains("!rules/**"));
         assert!(gitignore.contains("!packs/**"));
 
-        // Lần gọi thứ hai — không lỗi, config.toml giữ nguyên.
+        // Template đã được migrate ngay trong lần init đầu.
         let config = std::fs::read_to_string(first.join("config.toml")).unwrap();
+        assert!(
+            config.lines().any(|line| line.trim() == "version = 2"),
+            "{config}"
+        );
+        assert!(config.contains("[codegraph.storage]"), "{config}");
+
+        // Lần gọi thứ hai — không lỗi, config.toml giữ nguyên.
         init_project(root).unwrap();
         assert_eq!(
             std::fs::read_to_string(first.join("config.toml")).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn init_migrates_a_flat_config_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let cfg_dir = project_dir(root);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "[storage]\ntype = \"lmdb\"\n").unwrap();
+
+        init_project(root).unwrap();
+
+        let text = std::fs::read_to_string(cfg_dir.join("config.toml")).unwrap();
+        assert!(text.starts_with("version = 2"), "{text}");
+        assert!(text.contains("module = \"lmdb\""), "{text}");
+        let config = crate::config::parse_config(&text).unwrap();
+        assert_eq!(config.config_version, 2);
+        assert_eq!(config.storage.module.as_deref(), Some("lmdb"));
     }
 
     #[test]

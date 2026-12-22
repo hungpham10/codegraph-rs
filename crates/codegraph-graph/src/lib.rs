@@ -784,7 +784,10 @@ impl GraphIndex {
                     {
                         let storage = crate::storage::postgres::PostgresStorage::open(dsn, repo_id)
                             .await
-                            .map_err(serr)?;
+                            .map_err(serr)?
+                            .with_repository(route.repository().unwrap_or_else(|| {
+                                codegraph_core::RepositoryRef::default().with_repo_id(repo_id)
+                            }));
                         storage
                             .ensure_registered(shard, route.root())
                             .await
@@ -805,7 +808,10 @@ impl GraphIndex {
                     {
                         let storage = crate::storage::mysql::MySqlStorage::open(dsn, repo_id)
                             .await
-                            .map_err(serr)?;
+                            .map_err(serr)?
+                            .with_repository(route.repository().unwrap_or_else(|| {
+                                codegraph_core::RepositoryRef::default().with_repo_id(repo_id)
+                            }));
                         storage
                             .ensure_registered(shard, route.root())
                             .await
