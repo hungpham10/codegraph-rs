@@ -90,13 +90,9 @@ impl RepositoryRef {
 
     /// Derive the repository from a project root.
     pub fn from_root(root: &camino::Utf8Path) -> Self {
-        let name = root
-            .file_name()
-            .filter(|name| !name.is_empty())
-            .unwrap_or(".");
         Self {
             tenant: None,
-            name: name.to_string(),
+            name: last_component(root.as_str()).to_string(),
             root: Some(root.to_path_buf()),
             repo_id: None,
         }
@@ -106,23 +102,19 @@ impl RepositoryRef {
     ///
     /// A path under `<root>/.codegraph/` maps to `<root>`; anything else uses
     /// the last path component as the name so a handle is never anonymous.
+    /// Both separators are accepted so a Windows dataset path resolves the same
+    /// way as a Unix one.
     pub fn from_path(path: &str) -> Self {
         let stripped = path
             .strip_prefix("sqlite://")
             .or_else(|| path.strip_prefix("lmdb://"))
             .or_else(|| path.strip_prefix("file://"))
             .unwrap_or(path);
-        let trimmed = stripped.trim_end_matches('/');
-        if let Some(index) = trimmed.find("/.codegraph/") {
-            let root = &trimmed[..index];
-            if !root.is_empty() {
-                return Self::from_root(camino::Utf8Path::new(root));
-            }
+        let trimmed = stripped.trim_end_matches(['/', '\\']);
+        if let Some(root) = codegraph_project_root(trimmed) {
+            return Self::from_root(camino::Utf8Path::new(root));
         }
-        let name = trimmed
-            .rsplit('/')
-            .find(|part| !part.is_empty())
-            .unwrap_or(trimmed);
+        let name = last_component(trimmed);
         Self {
             tenant: None,
             name: name.to_string(),
@@ -491,6 +483,32 @@ fn merge_settings(base: Settings, overlay: Settings) -> Settings {
     merged
 }
 
+/// Last path component, treating both separators as separators on every OS.
+fn last_component(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+/// Project root for a path inside `<root>/.codegraph/…`, on either separator.
+fn codegraph_project_root(path: &str) -> Option<&str> {
+    const DIR: &str = ".codegraph";
+    for (index, _) in path.match_indices(DIR) {
+        let before = &path[..index];
+        let after = &path[index + DIR.len()..];
+        let before_is_separator = before.ends_with(['/', '\\']);
+        let after_is_separator = after.is_empty() || after.starts_with(['/', '\\']);
+        if !before_is_separator || !after_is_separator {
+            continue;
+        }
+        let root = before.trim_end_matches(['/', '\\']);
+        if !root.is_empty() {
+            return Some(root);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +535,26 @@ mod tests {
 
         let lmdb = RepositoryRef::from_path("lmdb:///srv/acme/.codegraph/docs.lmdb");
         assert_eq!(lmdb.name, "acme");
+    }
+
+    #[test]
+    fn repository_from_windows_dataset_path() {
+        let repo = RepositoryRef::from_path(r"C:\Users\me\repo\.codegraph\db.sqlite");
+        assert_eq!(repo.name, "repo");
+        assert_eq!(
+            repo.root.as_deref(),
+            Some(camino::Utf8Path::new(r"C:\Users\me\repo"))
+        );
+    }
+
+    #[test]
+    fn repository_tolerates_mixed_separators() {
+        let repo = RepositoryRef::from_path(r"C:\Users\me\repo/.codegraph\db.sqlite");
+        assert_eq!(repo.name, "repo");
+        assert_eq!(
+            repo.root.as_deref(),
+            Some(camino::Utf8Path::new(r"C:\Users\me\repo"))
+        );
     }
 
     #[test]
