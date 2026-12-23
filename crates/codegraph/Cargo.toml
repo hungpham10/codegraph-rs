@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 codegraph-api       = { path = "../codegraph-api" }
+codegraph-hook      = { path = "../codegraph-hook" }
 codegraph-graph     = { path = "../codegraph-graph", features = ["sqlite", "lmdb", "bloom-search"] }
 codegraph-extract   = { path = "../codegraph-extract" }
 codegraph-mcp       = { path = "../codegraph-mcp", features = ["http"] }
@@ -53,6 +54,9 @@ solver-z3 = ["codegraph-mcp/solver-z3"]
 # feature này sẽ lỗi (ort coreml chỉ compile trên macOS). Metal EP chưa được
 # expose bởi bản ort hiện tại → "metal" config cũng map sang CoreML.
 apple-accel = ["codegraph-graph/apple-accel"]
+
+[dev-dependencies]
+tempfile = "3"
 
 # --- Native Linux packaging manifests (cargo-deb / cargo-rpm) ---
 

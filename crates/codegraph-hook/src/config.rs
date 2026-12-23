@@ -1,0 +1,192 @@
+//! Hook / tool module configuration.
+//!
+//! Reads `[hooks]` and `[modules.<id>]` (kind = "tool") from
+//! `.codegraph/config.toml`, merged over `DEFAULT_MODULES`. Kept deliberately
+//! small: PreToolUse only loads this table, never the full `ExtractConfig` or
+//! its classifiers.
+
+use camino::Utf8PathBuf;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Defaults shipped with every fresh init. Kept in sync with
+/// `crates/codegraph-extract/src/config/default_tool_modules.toml` by test.
+pub const DEFAULT_MODULES: &str = codegraph_extract::config::DEFAULT_TOOL_MODULES_TOML;
+
+/// Global hook settings.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct HooksConfig {
+    pub enabled: bool,
+    pub freshness: String,
+    pub max_matches: usize,
+}
+
+impl HooksConfig {
+    pub fn defaults() -> Self {
+        let Ok(value) = toml::from_str::<toml::Value>(DEFAULT_MODULES) else {
+            return Self {
+                enabled: true,
+                freshness: "strict".to_string(),
+                max_matches: 200,
+            };
+        };
+        parse_hooks(&value).unwrap_or(Self {
+            enabled: true,
+            freshness: "strict".to_string(),
+            max_matches: 200,
+        })
+    }
+}
+
+/// One tool module's raw settings (before validation).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ToolModuleRaw {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub settings: BTreeMap<String, Value>,
+}
+
+/// Default tool modules shipped with every init.
+pub fn default_modules() -> BTreeMap<String, ToolModuleRaw> {
+    let Ok(value) = toml::from_str::<toml::Value>(DEFAULT_MODULES) else {
+        return BTreeMap::new();
+    };
+    let mut modules = BTreeMap::new();
+    parse_modules(&value, &mut modules);
+    modules
+}
+
+/// Load `[hooks]` + tool `[modules.*]` from `.codegraph/config.toml`, merged
+/// over defaults. Malformed tables are skipped with a warning.
+pub fn load(root: &Utf8PathBuf) -> (HooksConfig, BTreeMap<String, ToolModuleRaw>) {
+    let mut hooks = HooksConfig::defaults();
+    let mut modules = default_modules();
+
+    // Emergency pass-through for one session.
+    if let Ok(raw) = std::env::var("CODEGRAPH_HOOKS") {
+        if matches!(raw.to_ascii_lowercase().as_str(), "off" | "0" | "false") {
+            hooks.enabled = false;
+            return (hooks, modules);
+        }
+    }
+
+    let config_path = root.join(".codegraph").join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
+        return (hooks, modules);
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+        tracing::warn!("hook config: {config_path} is not valid TOML — using defaults");
+        return (hooks, modules);
+    };
+
+    if let Some(parsed) = parse_hooks(&value) {
+        hooks = parsed;
+    }
+    parse_modules(&value, &mut modules);
+
+    (hooks, modules)
+}
+
+fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
+    let table = value.get("hooks")?.as_table()?;
+    Some(HooksConfig {
+        enabled: table
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        freshness: table
+            .get("freshness")
+            .and_then(|v| v.as_str())
+            .unwrap_or("strict")
+            .to_string(),
+        max_matches: table
+            .get("max_matches")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(200)
+            .max(0) as usize,
+    })
+}
+
+fn parse_modules(value: &toml::Value, modules: &mut BTreeMap<String, ToolModuleRaw>) {
+    let Some(mods) = value.get("modules").and_then(|v| v.as_table()) else {
+        return;
+    };
+    for (id, m) in mods {
+        let Ok(raw) = toml::from_str::<ToolModuleRaw>(&toml::to_string(m).unwrap_or_default())
+        else {
+            tracing::warn!("hook config: module {id} is malformed — skipping");
+            continue;
+        };
+        if raw.kind != "tool" && !modules.contains_key(id) {
+            continue;
+        }
+        // Merge over the default module key-by-key so a partial override keeps
+        // the other shipped settings.
+        if let Some(existing) = modules.get_mut(id) {
+            if let Some(enabled) = raw.enabled {
+                existing.enabled = Some(enabled);
+            }
+            for (k, v) in raw.settings {
+                existing.settings.insert(k, v);
+            }
+        } else {
+            modules.insert(id.clone(), raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use camino::Utf8Path;
+
+    #[test]
+    fn defaults_parse() {
+        let hooks = HooksConfig::defaults();
+        assert!(hooks.enabled);
+        assert_eq!(hooks.freshness, "strict");
+        assert_eq!(hooks.max_matches, 200);
+        let modules = default_modules();
+        assert!(modules.contains_key("grep"));
+        assert!(modules.contains_key("rg"));
+        assert!(modules.contains_key("find"));
+        assert!(modules.contains_key("sed"));
+        assert!(modules.contains_key("native-grep"));
+    }
+
+    #[test]
+    fn load_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".codegraph")).unwrap();
+        std::fs::write(
+            root.join(".codegraph").join("config.toml"),
+            r#"
+[modules.grep.settings]
+include_flow = false
+callers_depth = 2
+[hooks]
+enabled = false
+"#,
+        )
+        .unwrap();
+        let (hooks, modules) = load(&root.to_path_buf());
+        assert!(!hooks.enabled);
+        // Config overrides the default grep settings key-by-key.
+        let grep = modules.get("grep").unwrap();
+        assert_eq!(
+            grep.settings.get("callers_depth"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(
+            grep.settings.get("include_flow"),
+            Some(&serde_json::json!(false))
+        );
+        // Other defaults survive.
+        assert!(modules.contains_key("rg"));
+    }
+}

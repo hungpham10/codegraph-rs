@@ -14,6 +14,14 @@ One session per process. Bind before querying:
   session refuses all query tools.
 A startup `--path` is already bound.
 
+## Tool-enrichment hooks
+If the project installed hooks (`codegraph init`), real `grep`/`rg`/`find`/`sed`
+output may be followed by a `-- codegraph enrichment --` block. The lines above
+the block are the command's real output; the block adds the enclosing function,
+callers, callees, and flow. Treat it as CodeGraph context, not grep output.
+Re-index after edits: a stale index (`.codegraph/index.stamp`) disables the
+block.
+
 ## Answer directly
 For "how does X work" / trace / where-is-X, answer directly with 2-3 calls:
 `codegraph_context` first, then drill down (`codegraph_symbol`,

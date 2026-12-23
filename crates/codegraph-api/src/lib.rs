@@ -568,6 +568,19 @@ impl GraphApi {
         self.index().await.flow(id).await
     }
 
+    /// Symbol enclosing `file:line` — innermost function/method first, then
+    /// class/interface/enum/module. Used by tool-enrichment modules to map a
+    /// grep/rg line back to its enclosing code unit.
+    pub async fn symbol_at(&self, file: &str, line: u32) -> Option<Symbol> {
+        self.index().await.symbol_at(file, line)
+    }
+
+    /// Up to `limit` symbols whose range overlaps at least one line in `file`,
+    /// ordered by start line. Used by the `find` module to summarize a file.
+    pub async fn symbols_in_file(&self, file: &str, limit: usize) -> Vec<Symbol> {
+        self.index().await.symbols_in_file(file, limit)
+    }
+
     /// Explore interprocedural execution flow forward from `entry`, returning
     /// explored paths richest first. `max_paths` caps the list; `None` keeps all.
     pub async fn explore_flow(

@@ -15,6 +15,7 @@ Agents that consult the semantic graph instead of grepping the filesystem make *
 ## Why CodeGraph?
 
 - **Fewer tool calls** — agents navigate call chains (`codegraph_flow`), not grep
+- **Grep stays useful** — `codegraph init` installs hooks that append callers, callees, and flow to real `grep`/`rg`/`find`/`sed` output ([docs/hooks.md](docs/hooks.md))
 - **Local & fast** — full re-index 139 files in ~190 ms, nothing leaves your machine
 - **Works everywhere** — 17 languages, 6 storage backends, ~38 MCP tools, one binary
 - **Semantic, not syntactic** — symbols have global IDs; edges derived from call chains with markers (`LOOP`, `IF_TRUE`, `RETURN`, …)
@@ -35,6 +36,11 @@ codegraph serve --mcp --http --addr 0.0.0.0:8123
 ```
 
 Reset generated index data without losing `config.toml` with `codegraph clean` (or remove the whole `.codegraph/` with `codegraph deinit`).
+
+`codegraph init` also installs tool-enrichment hooks for Claude Code and Grok
+Build when those agent folders exist: the agent's real `grep`/`rg`/`find`/`sed`
+output is preserved and followed by enclosing-function, callers, callees, and
+flow context. Pass `--no-hooks` to skip. See [docs/hooks.md](docs/hooks.md).
 
 The agent binds the workspace with `codegraph_init {"path": ...}` and gets tools like `codegraph_search_symbol`, `codegraph_flow`, `codegraph_callers`, `codegraph_impact`, `codegraph_context` — all querying over MCP.
 
@@ -163,6 +169,7 @@ binaries → radare2 (r2pipe) ──┘
 | Storage & GraphIndex | `docs/specs/03-db-layer.md` |
 | MCP Server & Tools | `docs/specs/07-mcp-server.md` |
 | CLI & Watcher | `docs/specs/09-cli-watcher.md` |
+| Tool-Enrichment Hooks | `docs/hooks.md` |
 | Semgraph Model | `docs/specs/02-core-types.md` |
 | Installer Details | `docs/specs/08-installer.md` |
 | **Full Comparison** | `docs/comparison.md` |
@@ -172,6 +179,7 @@ binaries → radare2 (r2pipe) ──┘
 | Binary Analysis (radare2) | `docs/binary-analysis.md` |
 | Linter | `docs/codegraph-lint.md` |
 | Linter Coverage | `docs/codegraph-lint-coverage.md` |
+| Lint rule API (Rhai) | `docs/rhai-rules.md` |
 | Spec Language (contracts) | `docs/spec-language-design.md` |
 | Why Rust (Rewrite Story) | `docs/why-rust.md` |
 | Development Guide | `docs/development.md` |

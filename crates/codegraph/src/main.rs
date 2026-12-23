@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use codegraph_extract::{ExtractStats, Orchestrator};
-use codegraph_graph::{parse_unified_diff, GraphIndex};
+use codegraph_graph::{parse_unified_diff, GraphIndex, SharedGraphIndex};
 use codegraph_lint::engine::{evaluate, CheckScope};
 use codegraph_lint::guide;
 use codegraph_lint::index::build_index;
@@ -11,6 +11,7 @@ use codegraph_lint::packs::Registry;
 use codegraph_lint::policy;
 use codegraph_lint::rhai::RhaiRuleLib;
 use codegraph_mcp::CodegraphServer;
+use serde_json::{json, Value};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +60,9 @@ enum Cmd {
         /// Skipped if the file already exists with other content.
         #[arg(long)]
         agent: Option<String>,
+        /// Skip installing Claude Code / Grok Build tool-enrichment hooks.
+        #[arg(long, default_value_t = false)]
+        no_hooks: bool,
     },
     /// Remove the .codegraph/ directory.
     Deinit,
@@ -100,6 +104,17 @@ enum Cmd {
         /// Remove the global (user-home) registration instead of project-local.
         #[arg(long, default_value_t = false)]
         global: bool,
+    },
+    /// Agent hook handler (Claude Code / Grok Build). Reads one hook payload
+    /// from stdin and prints a decision or enrichment; always exits 0.
+    #[command(hide = true)]
+    Hook {
+        /// Agent dialect (auto, claude, grok). Auto reads the payload keys.
+        #[arg(long, default_value = "auto")]
+        agent: String,
+        /// Print the decision/enrichment trace to stderr.
+        #[arg(long, default_value_t = false)]
+        explain: bool,
     },
     /// Diagnose the environment: OS, codegraph version, whether the workspace is
     /// initialized, index stats, and external tools (git/tar) on PATH.
@@ -981,7 +996,8 @@ async fn main() -> Result<()> {
             no_index,
             progress,
             agent,
-        } => cmd_init(&root, !no_index, progress, agent.as_deref()).await,
+            no_hooks,
+        } => cmd_init(&root, !no_index, progress, agent.as_deref(), no_hooks).await,
         Cmd::Deinit => cmd_deinit(&root),
         Cmd::Clean => cmd_clean(&root),
         Cmd::Lint { command, registry } => cmd_lint(&root, command, registry.as_deref()).await,
@@ -996,6 +1012,7 @@ async fn main() -> Result<()> {
             no_skills,
         } => cmd_install(&root, &target, global, no_skills),
         Cmd::Uninstall { target, global } => cmd_uninstall(&root, &target, global),
+        Cmd::Hook { agent, explain } => cmd_hook(&root, &agent, explain).await,
 
         #[cfg(feature = "fastembed")]
         Cmd::Embed { model, cache_dir } => cmd_embed(&model, cache_dir.as_deref()).await,
@@ -1083,12 +1100,14 @@ async fn open_doc_graph(root: &Utf8Path) -> Result<codegraph_docs::DocumentGraph
 }
 
 /// `codegraph init`: tạo `.codegraph/` + config, index ngay nếu `do_index`
-/// (progress bar khi `show_progress`). không gọi installer nữa.
+/// (progress bar khi `show_progress`), rồi cài hook làm giàu output cho các
+/// agent đã cài (Claude Code / Grok Build) trừ khi `no_hooks`.
 async fn cmd_init(
     root: &Utf8Path,
     do_index: bool,
     show_progress: bool,
     agent: Option<&str>,
+    no_hooks: bool,
 ) -> Result<()> {
     let dir = codegraph_extract::init_project(root)?;
     eprintln!("initialized {}", dir);
@@ -1125,6 +1144,22 @@ async fn cmd_init(
         );
     }
     ingest_configured_docs(root).await?;
+
+    if !no_hooks {
+        let binary = current_exe_path().unwrap_or_else(|_| Utf8PathBuf::from("codegraph"));
+        match codegraph_installer::hooks::install(root, &binary) {
+            Ok(paths) if !paths.is_empty() => {
+                for path in paths {
+                    eprintln!("hook config → {path}");
+                }
+                eprintln!(
+                    "• hooks run `codegraph hook`; trust the project in Claude Code / Grok to activate them"
+                );
+            }
+            Ok(_) => eprintln!("• hooks: no Claude Code / Grok config detected (skipped)"),
+            Err(e) => eprintln!("warning: hook installation failed: {e}"),
+        }
+    }
     Ok(())
 }
 
@@ -1528,7 +1563,268 @@ fn cmd_uninstall(root: &Utf8Path, target: &str, global: bool) -> Result<()> {
             }
         }
     }
+    match codegraph_installer::hooks::uninstall(root) {
+        Ok(paths) => {
+            for path in paths {
+                eprintln!("✓ hooks removed → {path}");
+            }
+        }
+        Err(e) => eprintln!("warning: hook uninstall failed: {e}"),
+    }
     Ok(())
+}
+
+/// `codegraph hook`: read one agent hook payload from stdin and emit a
+/// decision (PreToolUse) or enrichment (PostToolUse). Always exits 0; any
+/// failure is a silent pass-through.
+async fn cmd_hook(root: &Utf8Path, _agent: &str, explain: bool) -> Result<()> {
+    let payload = match codegraph_hook::HookPayload::read_stdin() {
+        Ok(p) => p,
+        Err(e) => {
+            if explain {
+                eprintln!("codegraph hook: {e}");
+            }
+            return Ok(());
+        }
+    };
+    if payload.is_empty() {
+        return Ok(());
+    }
+
+    // Prefer the payload's workspace root when it is an initialized project;
+    // otherwise fall back to the CLI root (cwd / --path).
+    let payload_root = payload
+        .root()
+        .map(|p| Utf8PathBuf::from(p.as_str().to_string()));
+    let root = match payload_root {
+        Some(p) if is_initialized(&p) => p,
+        _ => root.to_owned(),
+    };
+    if !is_initialized(&root) {
+        return Ok(());
+    }
+
+    if payload.event.eq_ignore_ascii_case("PreToolUse") {
+        match codegraph_hook::decide_pretooluse(&root, &payload) {
+            Ok(codegraph_hook::Action::Normalize(n)) => {
+                let mut input = payload.tool_input.clone();
+                if let Some(cmd) = n.command {
+                    if let Some(obj) = input.as_object_mut() {
+                        obj.insert("command".into(), Value::String(cmd));
+                    } else {
+                        input = json!({ "command": cmd });
+                    }
+                }
+                if let Some(ti) = n.tool_input {
+                    input = ti;
+                }
+                if explain {
+                    for line in &n.explain {
+                        eprintln!("{line}");
+                    }
+                }
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "updatedInput": input,
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if explain {
+                    eprintln!("codegraph hook: {e}");
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if !payload.event.eq_ignore_ascii_case("PostToolUse") {
+        return Ok(());
+    }
+
+    let Some(result) = payload.tool_result.clone() else {
+        return Ok(());
+    };
+    let output = collect_text(&result);
+    if output.is_empty() {
+        return Ok(());
+    }
+    if explain {
+        eprintln!(
+            "codegraph hook: event={} root={} output_len={}",
+            payload.event,
+            root,
+            output.len()
+        );
+    }
+
+    // Never enrich from a stale index: the hook falls back to the real output.
+    if !codegraph_hook::stamp::is_fresh(&root) {
+        if explain {
+            eprintln!(
+                "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
+            );
+        }
+        return Ok(());
+    }
+
+    let api = match open_graph_api(&root).await {
+        Ok(api) => api,
+        Err(e) => {
+            if explain {
+                eprintln!("codegraph hook: index unavailable: {e}");
+            }
+            return Ok(());
+        }
+    };
+
+    let enrichment =
+        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output).await {
+            Ok(Some(e)) => e,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                if explain {
+                    eprintln!("codegraph hook: enrichment failed: {e}");
+                }
+                return Ok(());
+            }
+        };
+
+    if explain {
+        for line in &enrichment.explain {
+            eprintln!("{line}");
+        }
+    }
+    let Some(block) = enrichment.block.filter(|b| !b.is_empty()).or_else(|| {
+        enrichment
+            .json
+            .as_ref()
+            .and_then(|j| serde_json::to_string(j).ok())
+    }) else {
+        return Ok(());
+    };
+
+    // Oversized results arrive as a plain string and cannot be echoed back;
+    // fall back to additionalContext in that case.
+    let truncated = result
+        .as_object()
+        .map(|m| {
+            m.get("toolResultTruncated")
+                .or_else(|| m.get("tool_response_truncated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    // Prefer appending to the model-facing text in the result itself; fall
+    // back to additionalContext when the shape is unknown or truncated.
+    let mut updated = result.clone();
+    if !truncated && append_text(&mut updated, &block) {
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": updated,
+            }
+        });
+        println!("{out}");
+    } else {
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": block,
+            }
+        });
+        println!("{out}");
+    }
+    Ok(())
+}
+
+/// Build a `GraphApi` for the workspace's configured storage route.
+async fn open_graph_api(root: &Utf8Path) -> Result<codegraph_api::GraphApi> {
+    let _ = codegraph_extract::ExtractConfig::ensure_repo_id(root);
+    let route = codegraph_extract::ExtractConfig::load(root).storage_route(root);
+    let shared = SharedGraphIndex::open_route(route).await?;
+    Ok(codegraph_api::GraphApi::new_with_index(Arc::new(shared)))
+}
+
+/// Collect model-facing text from a tool result (string, object, or array).
+fn collect_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(collect_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => {
+            const KEYS: &[&str] = &[
+                "output_for_prompt",
+                "stdout",
+                "output",
+                "content",
+                "text",
+                "result",
+            ];
+            for key in KEYS {
+                if let Some(v) = map.get(*key) {
+                    let text = collect_text(v);
+                    if !text.is_empty() {
+                        return text;
+                    }
+                }
+            }
+            // Last resort: concatenate string fields.
+            let mut out = String::new();
+            for v in map.values() {
+                let text = collect_text(v);
+                if !text.is_empty() {
+                    out.push_str(&text);
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Append `block` to the first text field found. Returns false when no text
+/// field exists.
+fn append_text(value: &mut Value, block: &str) -> bool {
+    match value {
+        Value::String(s) => {
+            s.push_str(block);
+            true
+        }
+        Value::Array(items) => items.iter_mut().any(|v| append_text(v, block)),
+        Value::Object(map) => {
+            const KEYS: &[&str] = &[
+                "output_for_prompt",
+                "stdout",
+                "output",
+                "content",
+                "text",
+                "result",
+            ];
+            for key in KEYS {
+                if let Some(v) = map.get_mut(*key) {
+                    if append_text(v, block) {
+                        return true;
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                if append_text(v, block) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// `codegraph embed --model <x>`: pre-download model vào global cache để

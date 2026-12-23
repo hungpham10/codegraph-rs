@@ -33,6 +33,12 @@ pub(super) struct ConfigV2 {
     bingraph: Option<Bingraph>,
     #[serde(default)]
     attributes: BTreeMap<String, String>,
+    /// Tool-enrichment hook settings (`[hooks]`), consumed by `codegraph-hook`
+    /// rather than the graph runtime. Declared here so the section is not
+    /// reported as unknown.
+    #[serde(default)]
+    #[allow(dead_code)]
+    hooks: Option<toml::Value>,
     /// Sections this version does not know (a V1 table left behind, or another
     /// tool's). Preserved and warned about instead of rejecting the file.
     #[serde(default, flatten)]
