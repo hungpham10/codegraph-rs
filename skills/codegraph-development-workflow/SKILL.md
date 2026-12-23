@@ -130,98 +130,20 @@ For claim syntax, verdict semantics, mock contract, and scope limits, see the `c
 ## Encode repo conventions as lint rules
 
 When a workspace has conventions an agent must follow (layout, naming, test
-structure), encode them in that workspace — not in codegraph. Builtin rules are
-language-agnostic; a repo's own rules live in `.codegraph/`:
+structure), encode them in that workspace — not in codegraph. Builtin rules stay
+language-agnostic; a repo's own rules are a Rhai script in `.codegraph/rules/`,
+enabled from `.codegraph/policy.toml`, and committed with the repo.
 
-```
-.codegraph/policy.toml        # enables + scopes rules ([[rhai.rule]])
-.codegraph/rules/<id>.rhai    # the rules themselves
-.codegraph/packs/*.toml       # optional fragments merged into the policy
-```
-
-Write a rule as a rhai script whose id is its file stem, then reference it:
-
-```rhai
-// .codegraph/rules/architecture.entrypoint.main.rhai
-const ADVICE = "Each entrypoint directory defines exactly one `main` function.";
-
-fn describe(params) { "Each entrypoint directory defines exactly one `main`." }
-
-fn check_dir(dir, files) {            // once per directory
-    let mains = [];
-    for f in files {                  // every file in the dir, with its symbols
-        for s in f.symbols {
-            if s.kind == "function" && s.name == "main" { mains.push(s); }
-        }
-    }
-    if mains.len() == 1 { return false; }
-    if mains.len() == 0 {
-        return #{ message: "entrypoint `" + dir + "` defines no `main`",
-                  hint: "add `package main` with `func main()`" };
-    }
-    #{ message: "entrypoint `" + dir + "` defines " + mains.len() + " `main` functions",
-       hint: "give each program its own directory",
-       file: mains[1].file, line: mains[1].line }
-}
-```
-
-```toml
-# .codegraph/policy.toml
-[[rhai.rule]]
-use = "architecture.entrypoint.main"
-paths = ["cmd/*", "cmd/**"]
-```
-
-Hook selection:
-
-| Need | Hook | Scope matches |
-|---|---|---|
-| One symbol (function, method, class, field) | `check(sym)` | the symbol's file |
-| Callers/callees of a function | `check_calls(sym, callees, callers)` | the function's file |
-| Control-flow markers | `check_flow(sym, markers)` | the function's file |
-| A whole package/directory (layout, required files) | `check_dir(dir, files)` | the directory path |
-
-`check_dir` receives every file in the directory — including files outside a
-`--diff` scope — so "package has a test file" does not false-positive when the
-test file is unchanged. Each file map is
-`{ path, language, symbols: [{ name, kind, line, end_line, exported, ... }] }`.
-
-For methods, `sym.type_name` is the receiver type and `sym.type_file` is the
-file that declares it (both empty when unknown). Use `type_file` to tell a mock
-from production code: a method whose receiver type is declared in a test file
-implements a test helper, whatever the type is called.
-
-```rhai
-fn check(sym) {
-    if sym.kind != "method" { return false; }
-    // Mock/fake declared in a test file: not production surface.
-    if (sym.type_file ?? "").ends_with("_test.go") { return false; }
-    #{ message: "test file declares method `" + sym.name + "`" }
-}
-```
-
-Naming heuristics (`fake*`, `mock*`) miss helpers called `prepareConn`; the
-declaring file is the reliable signal.
-
-Return `false` to pass, a string for a default violation, or a map with
-`message`, `hint`, `severity`, and optional `file`/`line`/`symbol` overrides.
-`params` on the policy entry becomes the script's `params` map, so one script
-serves several configurations.
-
-Example conventions worth encoding (each is a few lines of rhai):
-
-- `cmd/<name>/` defines exactly one `main`; shared packages define none.
-- Every package with source files ships a test file (`suffix` / `test_suffix`).
-- Test files declare only `Test*/Benchmark*/Example*/Fuzz*` functions (plus
-  `init` and, by choice, unexported helpers).
-- Naming or layering rules specific to the repo (`paths` globs per layer).
+Triggers: one `main` per `cmd/<name>/`, every package ships a test file, test
+files contain only test functions, repo-specific layering or naming.
 
 Workflow: write the rule → `codegraph lint check --diff -` → fix violations →
-`codegraph lint guide` prints the enabled rules for future agents. Keep the
-policy in version control; `codegraph init`'s `.codegraph/.gitignore` already
-tracks `config.toml`, `policy.toml`, `rules/`, and `packs/` while ignoring the
-index. A complete worked example lives in
-`crates/codegraph-lint/tests/fixtures/goshop`.
+`codegraph lint guide` prints the enabled rules for future agents. `codegraph
+init`'s `.gitignore` tracks `config.toml`, `policy.toml`, `rules/`, and `packs/`,
+so commit those.
+
+The hook contract, `sym`/`files` fields, params, pitfalls and worked examples are
+in [`codegraph-lint-rules`](../codegraph-lint-rules/SKILL.md).
 
 ## Hygiene
 

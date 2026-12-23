@@ -150,7 +150,7 @@ Ordered lowercase marker names for the function's flow chain, for example
 `["loop", "if_true", "call_enter", "call_exit", "loop_back"]`. Common values:
 `loop`, `loop_back`, `if_true`, `if_false`, `branch_end`, `return`, `break`,
 `continue`, `switch_case`, `switch_end`, `try_start`, `try_end`, `catch_start`,
-`finally_start`, `finally_end`, `throw`, `recursive_call`.
+`finally_start`, `finally_end`, `throw`, `go`, `defer`, `recursive_call`.
 
 ### `check_dir(dir, files)`
 
@@ -243,12 +243,12 @@ fn check_calls(sym, callees, callers) {
 ### Flow check
 
 ```rhai
-const ADVICE = "Library code must not `goto`; return or restructure instead.";
+const ADVICE = "Library code must not spawn goroutines; return and let the caller decide.";
 
 fn check_flow(sym, markers) {
     if !(sym.file.starts_with("src/lib/")) { return false; }
-    if markers.contains("goto") {
-        return "library function `" + sym.name + "` uses `goto`";
+    if markers.contains("go") {
+        return "library function `" + sym.name + "` spawns a goroutine";
     }
     false
 }
