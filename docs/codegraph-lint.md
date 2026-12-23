@@ -130,6 +130,44 @@ evaluated against the resolved call graph (caller file layer → callee file
 layer). "Logic" for the testing rule is anything matching a `logic_selectors`
 entry (a layer, or a minimum function size).
 
+### Writing rules (Rhai API)
+
+A rule is a Rhai script. The engine injects the facts CodeGraph already knows and
+reads back "pass" or a violation; four hooks are available:
+
+| Hook | Facts |
+|---|---|
+| `check(sym)` | symbol map: name, kind, scope, file, line/end_line, signature, doc, language, exported, type_name, annotations, plus `type_file` (methods) and `has_spec` (when theory files are configured) |
+| `check_calls(sym, callees, callers)` | symbol plus direct call edges, each `{ name, file }` |
+| `check_flow(sym, markers)` | symbol plus the ordered lowercase flow markers (`loop`, `if_true`, …) |
+| `check_dir(dir, files)` | directory and its files, each with `path`, `language`, `symbols` |
+
+A hook returns `false`/`()` to pass, a string for a default violation, or a map
+`{ message, hint, severity, file, line, symbol }`. Two host functions are
+registered: `glob(pattern, text)` and `regex_match(pattern, text)`; everything
+else is the Rhai standard library.
+
+```rhai
+const ADVICE = "Functions stay below 60 lines.";
+
+fn describe(params) {
+    "Functions stay below " + (params.max ?? 60).to_string() + " lines."
+}
+
+fn check(sym) {
+    if sym.kind != "function" && sym.kind != "method" { return false; }
+    let max = params.max ?? 60;
+    if sym.end_line - sym.line + 1 <= max { return false; }
+    #{ message: "`" + sym.name + "` is too long",
+       hint: "split it into smaller functions" }
+}
+```
+
+The complete authoring reference — every field and type, severity labels, the
+policy entry fields (`use`, `id`, `params`, `paths`, `exclude`, `severity`),
+worked examples for each hook, debugging, and links to the Rhai book — is
+[`rhai-rules.md`](rhai-rules.md).
+
 ### Directory rules (`check_dir`)
 
 Most rules are per symbol (`check(sym)`), but layout and package rules need to
