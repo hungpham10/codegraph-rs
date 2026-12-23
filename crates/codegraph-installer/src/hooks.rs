@@ -3,6 +3,11 @@
 //! `codegraph init` writes a tiny wrapper under `.codegraph/hooks/` and merges
 //! hook entries into the agent configs that exist. Entries are matched by the
 //! wrapper filename so uninstall can remove only CodeGraph's own hooks.
+//!
+//! Agent hook entries are Unix-only for now; the wrapper itself is harmless on
+//! Windows, where the helper functions are compiled but unused.
+
+#![cfg_attr(target_os = "windows", allow(dead_code))]
 
 use crate::targets::jsonutil;
 use anyhow::Result;
@@ -23,7 +28,7 @@ pub fn install(root: &Utf8Path, binary: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
 pub fn install_with_home(
     root: &Utf8Path,
     binary: &Utf8Path,
-    home: Option<&Path>,
+    _home: Option<&Path>,
 ) -> Result<Vec<Utf8PathBuf>> {
     let mut written = Vec::new();
     let wrapper = write_wrapper(root, binary)?;
@@ -33,7 +38,7 @@ pub fn install_with_home(
     {
         let project_claude = root.join(".claude");
         let has_claude =
-            project_claude.is_dir() || home.map(|h| h.join(".claude").is_dir()).unwrap_or(false);
+            project_claude.is_dir() || _home.map(|h| h.join(".claude").is_dir()).unwrap_or(false);
         if has_claude {
             let settings = root.join(".claude").join("settings.local.json");
             if install_claude(&settings)? {
@@ -43,7 +48,7 @@ pub fn install_with_home(
 
         let project_grok = root.join(".grok");
         let has_grok =
-            project_grok.is_dir() || home.map(|h| h.join(".grok").is_dir()).unwrap_or(false);
+            project_grok.is_dir() || _home.map(|h| h.join(".grok").is_dir()).unwrap_or(false);
         if has_grok {
             let hooks = root.join(".grok").join("hooks").join("codegraph.json");
             if install_grok(&hooks)? {
