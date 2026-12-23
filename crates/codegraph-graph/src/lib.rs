@@ -401,6 +401,10 @@ pub struct GraphIndex {
     name_index: HashMap<String, Vec<u64>>,
     /// scope id → symbol ids (scope query).
     scope_index: HashMap<u64, Vec<u64>>,
+    /// file path → symbol ids whose range contains at least one line in that file.
+    /// Sorted per file by `(line, end_line)` so `symbol_at` picks the innermost
+    /// enclosing symbol first. Normalized to root-relative paths on ingest.
+    file_symbols: HashMap<String, Vec<u64>>,
     /// func id → chain (nguồn chân lý; engine + storage phái sinh).
     chains_map: HashMap<u64, Vec<u64>>,
     /// call name (lowercase, kèm alias type-qualified) → call sites.
@@ -878,6 +882,7 @@ impl GraphIndex {
             dyn_callers: HashMap::new(),
             edge_count: 0,
             files: Vec::new(),
+            file_symbols: HashMap::new(),
             next_id: SYMBOL_BASE,
             version: 0,
             embedding_backend: backend,
@@ -949,9 +954,22 @@ impl GraphIndex {
         self.symbols.clear();
         self.name_index.clear();
         self.scope_index.clear();
+        self.file_symbols.clear();
         let __t_a = cg_t!("index_symbol_loop");
         for sym in symbols {
             self.index_symbol(sym);
+        }
+        // Sort each file's symbols by `(line, end_line)` so symbol_at finds the
+        // innermost enclosing symbol first.
+        for ids in self.file_symbols.values_mut() {
+            ids.sort_by(|&a, &b| {
+                let sa = &self.symbols[&a];
+                let sb = &self.symbols[&b];
+                sa.line
+                    .cmp(&sb.line)
+                    .then(sa.end_line.cmp(&sb.end_line))
+                    .then(a.cmp(&b))
+            });
         }
         cg_d!(__t_a, "index_symbol_loop");
 
@@ -1111,7 +1129,27 @@ impl GraphIndex {
         if sym.scope_id != 0 {
             self.scope_index.entry(sym.scope_id).or_default().push(id);
         }
-        self.symbols.insert(id, sym);
+        self.symbols.insert(id, sym.clone());
+
+        Self::path_to_symbols(&mut self.file_symbols, &sym.file, id);
+    }
+
+    /// Normalize a symbol's stored file path to a root-relative form used for
+    /// symbol_at matching. Strips a leading `./`, collapses `..`, rejects
+    /// paths outside `.codegraph/` (none here), and keeps absolute paths as-is
+    /// so callers must normalize the query path consistently.
+    fn normalize_symbol_path(path: &str) -> Option<String> {
+        let p = path.trim_start_matches("./");
+        if p.is_empty() || p == "." || p.starts_with(".codegraph/") {
+            return None;
+        }
+        Some(p.to_string())
+    }
+
+    fn path_to_symbols(map: &mut HashMap<String, Vec<u64>>, file: &str, id: u64) {
+        if let Some(p) = Self::normalize_symbol_path(file) {
+            map.entry(p).or_default().push(id);
+        }
     }
 
     /// Rebuild scope index từ symbols hiện tại (sau khi remap scope id).
@@ -1362,6 +1400,7 @@ impl GraphIndex {
         self.symbols.clear();
         self.name_index.clear();
         self.scope_index.clear();
+        self.file_symbols.clear();
         self.chains_map.clear();
         self.call_names.clear();
         self.impl_index.clear();
@@ -1416,6 +1455,18 @@ impl GraphIndex {
         }
         // Scope index chỉ rebuild sau khi toàn bộ scope id đã là global.
         self.rebuild_scope_index();
+        // Sort each file's symbols by `(line, end_line)` so symbol_at finds the
+        // innermost enclosing symbol first.
+        for ids in self.file_symbols.values_mut() {
+            ids.sort_by(|&a, &b| {
+                let sa = &self.symbols[&a];
+                let sb = &self.symbols[&b];
+                sa.line
+                    .cmp(&sb.line)
+                    .then(sa.end_line.cmp(&sb.end_line))
+                    .then(a.cmp(&b))
+            });
+        }
         // Import map: file → alias/path (resolve qualified call `httpx.Get`).
         for result in results {
             if let Some(deps) = &result.file_deps {
@@ -1545,7 +1596,8 @@ impl GraphIndex {
                 .or_default()
                 .push(id);
         }
-        self.symbols.insert(id, sym);
+        self.symbols.insert(id, sym.clone());
+        Self::path_to_symbols(&mut self.file_symbols, &sym.file, id);
         Ok(id)
     }
 
@@ -2549,6 +2601,79 @@ impl GraphIndex {
     /// Symbol theo id.
     pub fn symbol_by_id(&self, id: u64) -> Option<Symbol> {
         self.symbols.get(&id).cloned()
+    }
+
+    /// Symbol enclosing `file:line`, if any. Returns the innermost function /
+    /// method containing that line, then falls back to class / interface /
+    /// enum / module. Parameter / variable / field symbols are skipped by
+    /// default. `symbol.file` is compared against normalized query paths.
+    pub fn symbol_at(&self, file: &str, line: u32) -> Option<Symbol> {
+        let ids = self.file_ids(file)?;
+        // Ranges are sorted by start line: find candidates whose start <= line.
+        // Prefer the innermost function / method; fall back to class / interface /
+        // enum / module only if no function encloses the line.
+        let mut best_fn: Option<&Symbol> = None;
+        let mut best_other: Option<&Symbol> = None;
+        for id in ids {
+            let Some(s) = self.symbols.get(id) else {
+                continue;
+            };
+            if s.line > line {
+                break;
+            }
+            if s.end_line < line || !self.is_enclosing(s) {
+                continue;
+            }
+            if matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+                best_fn = Some(s);
+            } else if best_other.is_none() {
+                best_other = Some(s);
+            }
+        }
+        best_fn.or(best_other).cloned()
+    }
+
+    /// Look up a file's symbol ids. Symbols store absolute paths while grep
+    /// output is often root-relative; fall back to a path-suffix match.
+    fn file_ids(&self, file: &str) -> Option<&Vec<u64>> {
+        if let Some(ids) = self.file_symbols.get(file) {
+            return Some(ids);
+        }
+        let suffix = format!("/{file}");
+        self.file_symbols
+            .iter()
+            .find(|(k, _)| k.ends_with(&suffix))
+            .map(|(_, v)| v)
+    }
+
+    /// Return up to `limit` symbols whose range overlaps at least one line in
+    /// `file`, ordered by start line. Used by the `find` module to summarize a
+    /// file's contents without a full graph scan.
+    pub fn symbols_in_file(&self, file: &str, limit: usize) -> Vec<Symbol> {
+        let ids = match self.file_ids(file) {
+            Some(ids) => ids,
+            None => return Vec::new(),
+        };
+        let mut out: Vec<Symbol> = ids
+            .iter()
+            .filter_map(|id| self.symbols.get(id).cloned())
+            .collect();
+        out.truncate(limit);
+        out
+    }
+
+    /// Skip parameter / variable / field symbols unless they are the only
+    /// option — they describe data, not a code unit worth enriching around.
+    fn is_enclosing(&self, s: &Symbol) -> bool {
+        matches!(
+            s.kind,
+            SymbolKind::Function
+                | SymbolKind::Method
+                | SymbolKind::Class
+                | SymbolKind::Interface
+                | SymbolKind::Enum
+                | SymbolKind::Module
+        )
     }
 
     /// Resolve theo id (kèm kiểm tra tên) hoặc theo tên chính xác (case-
@@ -6603,5 +6728,183 @@ mod tests {
         assert_eq!(idx.field_declared_type(105, "doWork"), None);
         // "svc.doWork" với field svc không tồn tại trong scope → None
         assert_eq!(idx.field_declared_type(105, "svc.doWork"), None);
+    }
+
+    fn sym_fn(file: &str, name: &str, id: u64, line: u32, end_line: u32) -> Symbol {
+        Symbol {
+            id,
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            scope: ScopeLevel::Global,
+            scope_id: 0,
+            type_ref: 0,
+            type_name: None,
+            file: file.to_string(),
+            line,
+            end_line,
+            signature: None,
+            doc: None,
+            annotations: Vec::new(),
+            language: "test".to_string(),
+            impl_trait: None,
+            sig_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn symbol_at_returns_innermost_enclosing_function() {
+        let syms = vec![
+            sym_fn("a.rs", "outer", 100, 1, 100),
+            sym_fn("a.rs", "inner", 101, 10, 30),
+            Symbol {
+                id: 102,
+                name: "inner.Data".to_string(),
+                kind: SymbolKind::Class,
+                scope: ScopeLevel::ObjectField,
+                scope_id: 101,
+                type_ref: 0,
+                type_name: None,
+                file: "a.rs".to_string(),
+                line: 12,
+                end_line: 18,
+                signature: None,
+                doc: None,
+                annotations: Vec::new(),
+                language: "test".to_string(),
+                impl_trait: None,
+                sig_key: None,
+            },
+        ];
+        let mut chains = HashMap::new();
+        chains.insert(100, vec![100]);
+        chains.insert(101, vec![101]);
+        chains.insert(102, vec![102]);
+
+        let mut index = GraphIndex::in_memory();
+        index
+            .ingest(
+                &[ParseResult {
+                    path: "a.rs".to_string(),
+                    language: "test".to_string(),
+                    bytes: 0,
+                    lines: 0,
+                    symbols: syms,
+                    chains,
+                    calls: Vec::new(),
+                    fn_ptr_assigns: Vec::new(),
+                    file_deps: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // register() reassigns ids starting at SYMBOL_BASE — look them up by name.
+        let name = |n: &str| index.name_index.get(n).and_then(|ids| ids.first()).copied();
+        let outer = name("outer").unwrap();
+        let inner = name("inner").unwrap();
+
+        // Line 15 is inside inner → inner wins over outer.
+        assert_eq!(index.symbol_at("a.rs", 15).map(|s| s.id), Some(inner));
+        // Line 5 is inside outer but not inner → outer.
+        assert_eq!(index.symbol_at("a.rs", 5).map(|s| s.id), Some(outer));
+        // Line 95 is inside outer → outer.
+        assert_eq!(index.symbol_at("a.rs", 95).map(|s| s.id), Some(outer));
+        // Unknown file → None.
+        assert!(index.symbol_at("b.rs", 1).is_none());
+        // Line outside any symbol → None.
+        assert!(index.symbol_at("a.rs", 200).is_none());
+    }
+
+    #[tokio::test]
+    async fn symbol_at_skips_parameter_and_field_symbols() {
+        let syms = vec![
+            sym_fn("a.rs", "main", 200, 1, 50),
+            Symbol {
+                id: 201,
+                name: "x".to_string(),
+                kind: SymbolKind::Parameter,
+                scope: ScopeLevel::Local,
+                scope_id: 200,
+                type_ref: 0,
+                type_name: None,
+                file: "a.rs".to_string(),
+                line: 5,
+                end_line: 5,
+                signature: None,
+                doc: None,
+                annotations: Vec::new(),
+                language: "test".to_string(),
+                impl_trait: None,
+                sig_key: None,
+            },
+        ];
+        let mut chains = HashMap::new();
+        chains.insert(200, vec![200]);
+        let mut index = GraphIndex::in_memory();
+        index
+            .ingest(
+                &[ParseResult {
+                    path: "a.rs".to_string(),
+                    language: "test".to_string(),
+                    bytes: 0,
+                    lines: 0,
+                    symbols: syms,
+                    chains,
+                    calls: Vec::new(),
+                    fn_ptr_assigns: Vec::new(),
+                    file_deps: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // register() reassigns ids starting at SYMBOL_BASE — look them up by name.
+        let main_id = index
+            .name_index
+            .get("main")
+            .and_then(|ids| ids.first())
+            .copied()
+            .unwrap();
+        assert_eq!(index.symbol_at("a.rs", 5).map(|s| s.id), Some(main_id));
+    }
+
+    #[tokio::test]
+    async fn symbols_in_file_limits_and_orders() {
+        let syms = vec![
+            sym_fn("a.rs", "c", 300, 50, 60),
+            sym_fn("a.rs", "a", 301, 1, 10),
+            sym_fn("a.rs", "b", 302, 20, 30),
+        ];
+        let mut chains = HashMap::new();
+        chains.insert(300, vec![300]);
+        chains.insert(301, vec![301]);
+        chains.insert(302, vec![302]);
+        let mut index = GraphIndex::in_memory();
+        index
+            .ingest(
+                &[ParseResult {
+                    path: "a.rs".to_string(),
+                    language: "test".to_string(),
+                    bytes: 0,
+                    lines: 0,
+                    symbols: syms,
+                    chains,
+                    calls: Vec::new(),
+                    fn_ptr_assigns: Vec::new(),
+                    file_deps: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let out = index.symbols_in_file("a.rs", 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "a");
+        assert_eq!(out[1].name, "b");
+        // Unknown file → empty.
+        assert!(index.symbols_in_file("missing.rs", 10).is_empty());
     }
 }

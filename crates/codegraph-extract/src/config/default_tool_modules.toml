@@ -1,0 +1,92 @@
+# ── Tool enrichment modules ──────────────────────────────────────────────
+# A `kind = "tool"` module routes a shell command or native tool to a handler
+# that normalizes its output and appends CodeGraph call-graph context. The real
+# command always runs; enrichment is additive and fail-open.
+#
+# Settings are merged key-by-key over the shipped defaults, so a project can
+# override e.g. `include_flow` without restating the rest.
+
+[modules.grep]
+kind = "tool"
+enabled = true
+[modules.grep.settings]
+programs = ["grep", "egrep", "fgrep"]
+normalize = true
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"
+format = "block"
+max_matches = 200
+max_symbols = 20
+max_callers = 10
+max_callees = 10
+max_flow_steps = 20
+
+[modules.rg]
+kind = "tool"
+enabled = true
+[modules.rg.settings]
+programs = ["rg"]
+normalize = true
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"
+format = "block"
+max_matches = 200
+max_symbols = 20
+max_callers = 10
+max_callees = 10
+max_flow_steps = 20
+
+[modules.find]
+kind = "tool"
+enabled = true
+[modules.find.settings]
+programs = ["find"]
+normalize = false
+action = "enrich"
+include_file_symbols = true
+max_file_symbols = 5
+max_files = 50
+
+[modules.sed]
+kind = "tool"
+enabled = true
+[modules.sed.settings]
+programs = ["sed"]
+normalize = false
+action = "enrich"
+enrich_ranges = true
+
+[modules.native-grep]
+kind = "tool"
+enabled = true
+[modules.native-grep.settings]
+tools = ["Grep", "grep"]
+normalize = true
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"
+format = "block"
+max_matches = 200
+max_symbols = 20
+max_callers = 10
+max_callees = 10
+max_flow_steps = 20
+
+[hooks]
+enabled = true
+freshness = "strict"
+max_matches = 200

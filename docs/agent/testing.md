@@ -21,6 +21,8 @@ cargo test -p codegraph-mcp
 cargo test -p codegraph-sboxes
 cargo test -p codegraph-bench
 cargo test -p codegraph-installer
+cargo test -p codegraph-hook
+cargo test -p codegraph --test hook                 # CLI hook integration
 cargo test -p codegraph-extract --features lang-python   # một ngôn ngữ
 ```
 
@@ -35,7 +37,9 @@ cargo test -p codegraph-extract --features lang-python   # một ngôn ngữ
 
 ## Lưu ý
 
-- `cargo test -p codegraph` chạy **0 test** — CLI chưa có test. Đừng coi đó là đã verify.
+- `cargo test -p codegraph` chạy integration tests trong
+  `crates/codegraph/tests/` (hiện có `hook.rs`); đừng coi `--lib` là đã verify CLI.
+  Hook tests cần binary `codegraph` do Cargo build (`CARGO_BIN_EXE_codegraph`).
 - 4 test `storage::redis` fail khi chạy `cargo test --workspace` song song (port contention, pre-existing). Chạy standalone để xác nhận: `cargo test -p codegraph-graph --test redis`.
 - Backend cần service thật + env:
   `TEST_REDIS_DSN=redis://127.0.0.1:6379` (feature `redis`);

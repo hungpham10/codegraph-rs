@@ -1,0 +1,22 @@
+[package]
+name = "codegraph-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CodeGraph tool-enrichment hook: routes agent shell/tool calls into CodeGraph modules."
+
+[dependencies]
+codegraph-api = { path = "../codegraph-api" }
+codegraph-core = { path = "../codegraph-core" }
+codegraph-extract = { path = "../codegraph-extract" }
+camino = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

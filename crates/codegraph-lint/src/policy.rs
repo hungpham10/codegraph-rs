@@ -62,6 +62,7 @@ pub const RULE_MISSING_SPEC: &str = "proof.missing_spec";
 pub const RULE_COVERAGE: &str = "testing.coverage";
 pub const RULE_DENY_CALL: &str = "security.deny_call";
 pub const RULE_DENY_SYMBOL: &str = "security.deny_symbol";
+pub const RULE_NO_PUBLIC_MODULE: &str = "modules.no_public";
 
 // ==================== Rule entries ====================
 

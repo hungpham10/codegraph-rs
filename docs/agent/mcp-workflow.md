@@ -25,9 +25,26 @@ verify: codegraph_search_flow / codegraph_flow
 | Vừa sửa code, index chưa re-index | `read` để xác nhận |
 | Đọc toàn bộ implementation của 1 file lớn | `read` sau khi `codegraph_symbol` khoanh vùng |
 
+## Tool-enrichment hooks
+
+`codegraph init` cài hook cho Claude Code / Grok Build (`.claude/settings.local.json`,
+`.grok/hooks/codegraph.json`). Khi agent chạy `grep`/`rg`/`find`/`sed`, output
+thật vẫn giữ nguyên và được nối thêm block `-- codegraph enrichment --`:
+function chứa dòng, callers, callees, flow. Hook không thay thế command.
+
+- Index stale (file đổi mtime/size so với `.codegraph/index.stamp`) → hook bỏ
+  enrichment, trả output gốc. Re-index (`codegraph init` / `codegraph_index`)
+  trước khi tin context.
+- `include_symbol = false` trong `[modules.grep.settings]` giữ header
+  `path:line-range` mà bỏ tên function.
+- Debug: `codegraph hook --explain < payload.json`; tắt: `--no-hooks` khi init
+  hoặc `CODEGRAPH_HOOKS=off`.
+- Chi tiết: [docs/hooks.md](../hooks.md).
+
 ## Index freshness
 
-- Index chỉ đổi khi chạy `codegraph_index` (hoặc watcher trong `serve --mcp`).
+- Index chỉ đổi khi chạy `codegraph_index` hoặc `codegraph init` (không có watcher trong tree hiện tại).
+- Hook enrichment đọc `.codegraph/index.stamp`; file đổi mtime/size → bỏ block, trả output gốc.
 - Sau refactor schema/config, kết quả cũ có thể sai. Re-index trước khi tin.
 - `.codegraph/` nằm trong `.gitignore` — không commit.
 

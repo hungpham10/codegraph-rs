@@ -1,5 +1,6 @@
 //! Multi-agent installer. One target per file in `targets/`.
 
+pub mod hooks;
 pub mod skills;
 pub mod targets;
 pub mod workflow;

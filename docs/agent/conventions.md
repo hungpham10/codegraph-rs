@@ -8,6 +8,7 @@ codegraph-extract     tree-sitter parsers, LangSpec + 15 language modules, confi
 codegraph-graph       GraphIndex: registry + 2 engines + pluggable storage + embeddings
 codegraph-context     Markdown/JSON context formatter
 codegraph-api         GraphApi (async query surface) trên SharedGraphIndex
+codegraph-hook        Tool-enrichment hook: exact argv/tool routing + call-graph context
 codegraph-graphql     GraphQL HTTP API (queries + mutations)
 codegraph-sboxes      Behavior sandbox: Cranelift JIT + Rhai mocks
 codegraph-mcp         MCP server (rmcp) + tool registry/dispatch + session
@@ -17,7 +18,7 @@ codegraph-binary      Binary graph qua radare2
 codegraph-docs        Document graph (HCL/YAML/JSON/TOML)
 codegraph-source      Source abstraction (DiskSource, GitSource, registry)
 codegraph-web         Web UI assets
-codegraph             CLI (init/deinit/embed/serve) + watcher
+codegraph             CLI (init/deinit/embed/serve/hook) + hook install
 ```
 
 ## Đặt code mới

@@ -69,6 +69,9 @@ impl Orchestrator {
     ) -> Result<ExtractStats> {
         let config = ExtractConfig::load(root);
         let files = walker::walk(root, &self.parsers, &config);
+        // Snapshot file mtimes before parsing so the stamp reflects exactly what
+        // this index run read (a later edit must make it stale).
+        let stamped_files = collect_stamps(&files);
 
         // Create progress bar if requested (nếu progress `None` → invisible bar).
         let pb0 = if let Some(ref bar) = progress {
@@ -135,6 +138,11 @@ impl Orchestrator {
             .as_ref()
             .map(|bar| Arc::new(IngestBar(bar.clone())) as Arc<dyn IngestProgress>);
         index.ingest(&parsed, ingest_progress).await?;
+
+        // Write the freshness stamp only after a successful ingest. The hook
+        // refuses to enrich from a stale index, so this must reflect the files
+        // read above.
+        write_index_stamp(root, &stamped_files, index.version());
 
         // Finish the progress bar on success.
         if let Some(bar) = progress {
@@ -205,6 +213,76 @@ impl IngestProgress for IngestBar {
 
     fn advance(&self, n: usize) {
         self.0.inc(n as u64);
+    }
+}
+
+/// One indexed file's mtime/size, captured before parsing.
+#[derive(Debug, Clone, serde::Serialize)]
+struct StampedFile {
+    path: String,
+    mtime_ms: u64,
+    size: u64,
+}
+
+/// `.codegraph/index.stamp` — the hook compares the filesystem against this
+/// before trusting the index for enrichment.
+#[derive(Debug, Clone, serde::Serialize)]
+struct IndexStamp<'a> {
+    schema: u32,
+    binary_version: &'a str,
+    built_at_unix_ms: u64,
+    index_version: u64,
+    root: &'a str,
+    files: &'a [StampedFile],
+}
+
+fn collect_stamps(files: &[walker::FileMatch]) -> Vec<StampedFile> {
+    use std::time::UNIX_EPOCH;
+    files
+        .iter()
+        .filter_map(|f| {
+            let md = std::fs::metadata(f.path.as_std_path()).ok()?;
+            let mtime_ms = md
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis() as u64;
+            Some(StampedFile {
+                path: f.path.to_string(),
+                mtime_ms,
+                size: md.len(),
+            })
+        })
+        .collect()
+}
+
+fn write_index_stamp(root: &Utf8Path, files: &[StampedFile], index_version: u64) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = crate::project_dir(root);
+    // Temp/diff trees have no `.codegraph/`; nothing to stamp there.
+    if !dir.exists() {
+        return;
+    }
+    let built_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let stamp = IndexStamp {
+        schema: 1,
+        binary_version: env!("CARGO_PKG_VERSION"),
+        built_at_unix_ms: built_at,
+        index_version,
+        root: root.as_str(),
+        files,
+    };
+    let Ok(text) = serde_json::to_string(&stamp) else {
+        tracing::warn!("index stamp: serialization failed");
+        return;
+    };
+    let path = crate::project_dir(root).join("index.stamp");
+    if let Err(e) = std::fs::write(path.as_std_path(), text) {
+        tracing::warn!("index stamp: write {} failed: {e}", path);
     }
 }
 
