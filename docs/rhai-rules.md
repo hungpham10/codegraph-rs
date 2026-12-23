@@ -77,7 +77,7 @@ script defines, and only for the fact types the hook accepts.
 
 | Hook | Called for | Arguments |
 |---|---|---|
-| `check(sym)` | function, method, class, interface, enum, variable, constant, field | `sym` map |
+| `check(sym)` | function, method, class, interface, enum, module, variable, constant, field | `sym` map |
 | `check_calls(sym, callees, callers)` | function, method | `sym`; arrays of `{ name, file }` (direct callees / callers at depth 1) |
 | `check_flow(sym, markers)` | function, method | `sym`; ordered lowercase flow markers |
 | `check_dir(dir, files)` | once per directory that contains in-scope files | `dir` string (`""` at the repo root); `files` array of file maps |

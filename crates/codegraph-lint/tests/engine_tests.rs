@@ -580,3 +580,54 @@ async fn missing_spec_rule_is_silent_without_theory_files() {
         "rule must not fire when no theory files are configured"
     );
 }
+
+#[tokio::test]
+async fn modules_no_public_flags_rust_pub_mod() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".codegraph")).unwrap();
+    std::fs::write(
+        root.join(".codegraph/policy.toml"),
+        "version = 1\n\n[[rhai.rule]]\nuse = \"modules.no_public\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod api;\nmod internal;\npub fn exposed() {}\npub struct PublicType;\nstruct PrivateType;\n",
+    )
+    .unwrap();
+
+    let root_utf8 = camino::Utf8PathBuf::from_path_buf(root.to_path_buf()).unwrap();
+    let idx = build_index(&root_utf8).await.unwrap();
+    let (p, found) = policy::load_policy(root);
+    assert!(found.is_some());
+    let report = evaluate(&idx, &CheckScope::All, &p, root).await.unwrap();
+
+    let flagged: HashSet<_> = report
+        .violations
+        .iter()
+        .filter(|v| v.rule == "modules.no_public")
+        .map(|v| v.symbol.as_str())
+        .collect();
+    assert!(
+        flagged.contains("api"),
+        "pub mod must be flagged: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains("exposed"),
+        "pub fn must pass: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains("PublicType"),
+        "pub struct must pass: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains("internal"),
+        "private mod must pass: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains("PrivateType"),
+        "private struct must pass: {flagged:?}"
+    );
+}

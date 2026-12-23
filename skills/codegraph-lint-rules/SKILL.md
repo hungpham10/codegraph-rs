@@ -40,7 +40,7 @@ Builtins: `style.function.max_lines`, `style.function.max_parameters`,
 
    | Need | Hook | Runs for |
    |---|---|---|
-   | One symbol: naming, size, visibility, signature | `check(sym)` | function, method, class, interface, enum, variable, constant, field |
+   | One symbol: naming, size, visibility, signature | `check(sym)` | function, method, class, interface, enum, module, variable, constant, field |
    | Who a function calls / who calls it | `check_calls(sym, callees, callers)` | function, method |
    | Control-flow shape (`loop`, `throw`, `go`, …) | `check_flow(sym, markers)` | function, method |
    | Package layout, required files, one-entrypoint rule | `check_dir(dir, files)` | once per in-scope directory |
