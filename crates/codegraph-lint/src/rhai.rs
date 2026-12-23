@@ -1167,22 +1167,21 @@ mod tests {
     }
 
     #[test]
-    fn no_public_flags_public_module_level_symbol() {
-        let mut s = fake_sym(
-            "PublicThing",
-            SymbolKind::Class,
+    fn no_public_flags_public_module() {
+        let s = fake_sym(
+            "public_mod",
+            SymbolKind::Module,
             1,
             2,
-            "pub struct PublicThing {}",
+            "pub mod public_mod;",
         );
-        s.scope = ScopeLevel::Global;
         let inst = test_instance(RULE_NO_PUBLIC_MODULE, Map::new());
         let lib = RhaiRuleLib::load(Path::new("."), &[]).unwrap();
         let sym = symbol_map(&s, Path::new("."));
         let d = lib.invoke(&inst, CHECK, &s.name, (sym,)).unwrap();
         assert!(d.is_map(), "result should be a map, got {:?}", d);
         let v = interpret_result(&d, &s.name, RULE_NO_PUBLIC_MODULE);
-        assert!(v.message.contains("PublicThing"), "msg was: {}", v.message);
+        assert!(v.message.contains("public_mod"), "msg was: {}", v.message);
         assert_eq!(
             v.severity,
             Some(Severity::Required),
@@ -1196,9 +1195,7 @@ mod tests {
         let lib = RhaiRuleLib::load(Path::new("."), &[]).unwrap();
         let inst = test_instance(RULE_NO_PUBLIC_MODULE, Map::new());
 
-        let mut public = fake_sym("api", SymbolKind::Module, 1, 1, "pub mod api;");
-        public.scope = ScopeLevel::Global;
-        public.language = "rust".to_string();
+        let public = fake_sym("api", SymbolKind::Module, 1, 1, "pub mod api;");
         let d = lib
             .invoke(
                 &inst,
@@ -1209,18 +1206,16 @@ mod tests {
             .expect("pub mod must be flagged");
         assert!(interpret_result(&d, &public.name, RULE_NO_PUBLIC_MODULE)
             .message
-            .contains("module api"));
+            .contains("module `api`"));
 
         // Restricted visibility (`pub(crate)`) is also a `pub` declaration.
-        let mut restricted = fake_sym(
+        let restricted = fake_sym(
             "internal",
             SymbolKind::Module,
             2,
             2,
             "pub(crate) mod internal;",
         );
-        restricted.scope = ScopeLevel::Global;
-        restricted.language = "rust".to_string();
         assert!(
             lib.invoke(
                 &inst,
@@ -1232,13 +1227,20 @@ mod tests {
             "pub(crate) mod must be flagged"
         );
 
-        // Private modules and private PascalCase types are not public in Rust.
-        let private_mod = {
-            let mut s = fake_sym("private_mod", SymbolKind::Module, 3, 3, "mod private_mod;");
-            s.scope = ScopeLevel::Global;
-            s.language = "rust".to_string();
-            s
-        };
+        // Nested inline modules still count as module declarations.
+        let mut nested = fake_sym("nested", SymbolKind::Module, 3, 3, "pub mod nested;");
+        nested.scope = ScopeLevel::ObjectField;
+        assert!(lib
+            .invoke(
+                &inst,
+                CHECK,
+                &nested.name,
+                (symbol_map(&nested, Path::new(".")),)
+            )
+            .is_some());
+
+        // Private modules and public non-module items pass.
+        let private_mod = fake_sym("private_mod", SymbolKind::Module, 4, 4, "mod private_mod;");
         assert!(lib
             .invoke(
                 &inst,
@@ -1248,37 +1250,27 @@ mod tests {
             )
             .is_none());
 
-        let private_type = {
-            let mut s = fake_sym(
-                "PrivateType",
-                SymbolKind::Class,
-                4,
-                4,
-                "struct PrivateType;",
+        for (name, kind, sig) in [
+            ("exposed", SymbolKind::Function, "pub fn exposed() {}"),
+            ("PublicType", SymbolKind::Class, "pub struct PublicType;"),
+        ] {
+            let s = fake_sym(name, kind, 5, 5, sig);
+            assert!(
+                lib.invoke(&inst, CHECK, &s.name, (symbol_map(&s, Path::new(".")),))
+                    .is_none(),
+                "public non-module {name} must pass"
             );
-            s.scope = ScopeLevel::Global;
-            s.language = "rust".to_string();
-            s
-        };
-        assert!(lib
-            .invoke(
-                &inst,
-                CHECK,
-                &private_type.name,
-                (symbol_map(&private_type, Path::new(".")),)
-            )
-            .is_none());
+        }
     }
 
     #[test]
-    fn no_public_allows_private_module_level_symbol() {
-        // lowercase name => not exported, so it passes even at global scope.
+    fn no_public_allows_private_module() {
         let s = fake_sym(
             "private_helper",
-            SymbolKind::Function,
+            SymbolKind::Module,
             1,
             2,
-            "fn private_helper() {}",
+            "mod private_helper;",
         );
         let inst = test_instance(RULE_NO_PUBLIC_MODULE, Map::new());
         let lib = RhaiRuleLib::load(Path::new("."), &[]).unwrap();
@@ -1289,7 +1281,7 @@ mod tests {
 
     #[test]
     fn no_public_ignores_non_global_scope() {
-        // Local variable inside a function: not a module-level declaration.
+        // Local variable inside a function: not a module declaration.
         let mut s = fake_sym("LocalBuf", SymbolKind::Variable, 1, 1, "buf");
         s.scope = ScopeLevel::Local;
         let inst = test_instance(RULE_NO_PUBLIC_MODULE, Map::new());
@@ -1301,13 +1293,7 @@ mod tests {
 
     #[test]
     fn no_public_respects_allow_and_ignore_paths() {
-        let s = fake_sym(
-            "VERSION",
-            SymbolKind::Constant,
-            1,
-            1,
-            "pub const VERSION: u8 = 1;",
-        );
+        let s = fake_sym("VERSION", SymbolKind::Module, 1, 1, "pub mod VERSION;");
         let mut params = Map::new();
         params.insert("allow".into(), arr(&["VERSION"]).into());
         let inst = test_instance(RULE_NO_PUBLIC_MODULE, params);
@@ -1321,13 +1307,7 @@ mod tests {
         let mut params2 = Map::new();
         params2.insert("ignore_paths".into(), arr(&["generated/**"]).into());
         let inst2 = test_instance(RULE_NO_PUBLIC_MODULE, params2);
-        let mut s2 = fake_sym(
-            "Generated",
-            SymbolKind::Class,
-            1,
-            1,
-            "pub class Generated {}",
-        );
+        let mut s2 = fake_sym("generated", SymbolKind::Module, 1, 1, "pub mod generated;");
         s2.file = "generated/thing.rs".to_string();
         assert!(
             lib.invoke(&inst2, CHECK, &s2.name, (symbol_map(&s2, Path::new(".")),))

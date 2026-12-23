@@ -594,7 +594,7 @@ async fn modules_no_public_flags_rust_pub_mod() {
     .unwrap();
     std::fs::write(
         root.join("src/lib.rs"),
-        "pub mod api;\nmod internal;\npub fn exposed() {}\nstruct PrivateType;\n",
+        "pub mod api;\nmod internal;\npub fn exposed() {}\npub struct PublicType;\nstruct PrivateType;\n",
     )
     .unwrap();
 
@@ -615,8 +615,12 @@ async fn modules_no_public_flags_rust_pub_mod() {
         "pub mod must be flagged: {flagged:?}"
     );
     assert!(
-        flagged.contains("exposed"),
-        "pub fn must be flagged: {flagged:?}"
+        !flagged.contains("exposed"),
+        "pub fn must pass: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains("PublicType"),
+        "pub struct must pass: {flagged:?}"
     );
     assert!(
         !flagged.contains("internal"),
