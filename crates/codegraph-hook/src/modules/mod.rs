@@ -30,6 +30,29 @@ pub enum MatchedModule {
     Sed,
 }
 
+impl MatchedModule {
+    /// Slot in `ModuleHost::disabled`.
+    fn index(self) -> usize {
+        match self {
+            MatchedModule::Grep => 0,
+            MatchedModule::Rg => 1,
+            MatchedModule::Find => 2,
+            MatchedModule::Sed => 3,
+        }
+    }
+
+    /// Module id from config (`[modules.<id>]`).
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "grep" => Some(MatchedModule::Grep),
+            "rg" => Some(MatchedModule::Rg),
+            "find" => Some(MatchedModule::Find),
+            "sed" => Some(MatchedModule::Sed),
+            _ => None,
+        }
+    }
+}
+
 /// One tool invocation to normalize or enrich.
 #[derive(Debug, Clone)]
 pub struct ToolInvocation {
@@ -147,6 +170,8 @@ pub struct ModuleHost {
     pub rg: RgModule,
     pub find: FindModule,
     pub sed: SedModule,
+    /// Indexed by `MatchedModule::index`; disabled modules never route.
+    disabled: [bool; 4],
 }
 
 impl ModuleHost {
@@ -156,24 +181,22 @@ impl ModuleHost {
             rg: RgModule::new(),
             find: FindModule::new(),
             sed: SedModule::new(),
+            disabled: [false; 4],
         }
     }
 
-    /// Route an invocation to the matching module, or None.
+    /// Route an invocation to the matching, enabled module, or None.
     pub fn route(&self, inv: &ToolInvocation) -> Option<MatchedModule> {
-        if self.grep.matches(inv) {
-            return Some(MatchedModule::Grep);
-        }
-        if self.rg.matches(inv) {
-            return Some(MatchedModule::Rg);
-        }
-        if self.find.matches(inv) {
-            return Some(MatchedModule::Find);
-        }
-        if self.sed.matches(inv) {
-            return Some(MatchedModule::Sed);
-        }
-        None
+        let candidates = [
+            (MatchedModule::Grep, self.grep.matches(inv)),
+            (MatchedModule::Rg, self.rg.matches(inv)),
+            (MatchedModule::Find, self.find.matches(inv)),
+            (MatchedModule::Sed, self.sed.matches(inv)),
+        ];
+        candidates
+            .into_iter()
+            .find(|(module, matched)| *matched && !self.disabled[module.index()])
+            .map(|(module, _)| module)
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -186,12 +209,15 @@ impl ModuleHost {
     }
 
     pub fn apply_settings(&mut self, id: &str, raw: &ToolModuleRaw) {
-        match id {
-            "grep" => self.grep = GrepModule::from_raw(raw),
-            "rg" => self.rg = RgModule::from_raw(raw),
-            "find" => self.find = FindModule::from_raw(raw),
-            "sed" => self.sed = SedModule::from_raw(raw),
-            _ => {}
+        let Some(module) = MatchedModule::from_id(id) else {
+            return;
+        };
+        self.disabled[module.index()] = raw.enabled == Some(false);
+        match module {
+            MatchedModule::Grep => self.grep = GrepModule::from_raw(raw),
+            MatchedModule::Rg => self.rg = RgModule::from_raw(raw),
+            MatchedModule::Find => self.find = FindModule::from_raw(raw),
+            MatchedModule::Sed => self.sed = SedModule::from_raw(raw),
         }
     }
 }
@@ -238,6 +264,28 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ToolModuleRaw;
+
+    fn shell(argv: &[&str]) -> ToolInvocation {
+        ToolInvocation {
+            surface: Surface::Shell,
+            program: argv[0].to_string(),
+            subcommand: None,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            tool_input: serde_json::Value::Null,
+            cwd: None,
+            workspace_root: None,
+            raw: Some(argv.join(" ")),
+        }
+    }
+
+    fn raw(enabled: Option<bool>) -> ToolModuleRaw {
+        ToolModuleRaw {
+            kind: "tool".to_string(),
+            enabled,
+            settings: Default::default(),
+        }
+    }
 
     #[test]
     fn quote_command_handles_spaces() {
@@ -249,5 +297,37 @@ mod tests {
             quote_command(&["grep".to_string(), "foo bar".to_string()]),
             "grep 'foo bar'"
         );
+    }
+
+    #[test]
+    fn disabled_module_does_not_route() {
+        let mut host = ModuleHost::new();
+        host.apply_settings("rg", &raw(Some(false)));
+
+        assert_eq!(host.route(&shell(&["rg", "foo"])), None);
+        assert_eq!(
+            host.route(&shell(&["grep", "foo"])),
+            Some(MatchedModule::Grep)
+        );
+    }
+
+    #[test]
+    fn absent_enabled_keeps_module_active() {
+        let mut host = ModuleHost::new();
+        host.apply_settings("grep", &raw(None));
+
+        assert_eq!(
+            host.route(&shell(&["grep", "foo"])),
+            Some(MatchedModule::Grep)
+        );
+    }
+
+    #[test]
+    fn re_enabling_restores_routing() {
+        let mut host = ModuleHost::new();
+        host.apply_settings("rg", &raw(Some(false)));
+        host.apply_settings("rg", &raw(Some(true)));
+
+        assert_eq!(host.route(&shell(&["rg", "foo"])), Some(MatchedModule::Rg));
     }
 }

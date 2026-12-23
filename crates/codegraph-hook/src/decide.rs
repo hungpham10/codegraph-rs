@@ -118,6 +118,28 @@ mod tests {
     }
 
     #[test]
+    fn disabled_module_passes_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(root.join(".codegraph")).unwrap();
+        std::fs::write(
+            root.join(".codegraph").join("config.toml"),
+            "[hooks]\nenabled = true\n[modules.grep]\nkind = \"tool\"\nenabled = false\n",
+        )
+        .unwrap();
+
+        let payload = HookPayload::from_value(serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "run_terminal_command",
+            "tool_input": { "command": "grep foo src/" },
+        }));
+        assert!(matches!(
+            decide_pretooluse(&root, &payload).unwrap(),
+            Action::PassThrough
+        ));
+    }
+
+    #[test]
     fn normalize_grep_adds_flags() {
         let dir = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
