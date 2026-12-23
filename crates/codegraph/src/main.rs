@@ -1156,7 +1156,10 @@ async fn cmd_init(
                     "• hooks run `codegraph hook`; trust the project in Claude Code / Grok to activate them"
                 );
             }
-            Ok(_) => eprintln!("• hooks: no Claude Code / Grok config detected (skipped)"),
+            Ok(_) if codegraph_installer::hooks::is_installed(root) => {
+                eprintln!("• hooks: already installed in .claude/settings.local.json");
+            }
+            Ok(_) => eprintln!("• hooks: no Claude Code config detected (skipped)"),
             Err(e) => eprintln!("warning: hook installation failed: {e}"),
         }
     }

@@ -1,9 +1,11 @@
 //! Hook installation for agent harnesses.
 //!
 //! `codegraph init` merges hook entries that invoke `codegraph hook` directly
-//! into the agent configs that exist. No generated wrapper file is written
-//! under `.codegraph/hooks/`. Entries are matched by their CodeGraph hook
-//! command so uninstall can remove only CodeGraph's own hooks (including
+//! into Claude Code's `.claude/settings.local.json`, which Grok Build also
+//! reads through its Claude compatibility layer. One config keeps the hook
+//! running once per tool call instead of twice. No generated wrapper file is
+//! written under `.codegraph/hooks/`. Entries are matched by their CodeGraph
+//! hook command so uninstall can remove only CodeGraph's own hooks (including
 //! legacy entries that pointed at `.codegraph/hooks/codegraph-route.sh`).
 //!
 //! Agent hook entries are Unix-only; the helper functions are compiled but
@@ -23,7 +25,8 @@ const LEGACY_WRAPPER: &str = "codegraph-route.sh";
 const HOOK_TIMEOUT_PRE: u64 = 5;
 const HOOK_TIMEOUT_POST: u64 = 15;
 
-/// Install hooks for detected agents (Claude Code, Grok Build).
+/// Install hooks for detected agents (Claude Code; Grok Build reads the same
+/// file through its Claude compatibility layer).
 pub fn install(root: &Utf8Path, binary: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     install_with_home(root, binary, dirs::home_dir().as_deref())
 }
@@ -46,16 +49,7 @@ pub fn install_with_home(
                 written.push(settings);
             }
         }
-
-        let project_grok = root.join(".grok");
-        let has_grok =
-            project_grok.is_dir() || _home.map(|h| h.join(".grok").is_dir()).unwrap_or(false);
-        if has_grok {
-            let hooks = root.join(".grok").join("hooks").join("codegraph.json");
-            if install_grok(&hooks, binary)? {
-                written.push(hooks);
-            }
-        }
+        migrate_legacy_grok_hooks(root)?;
         Ok(written)
     }
 
@@ -64,6 +58,25 @@ pub fn install_with_home(
         let _ = (root, binary, _home);
         Ok(Vec::new())
     }
+}
+
+/// True when Claude's settings already carry CodeGraph hook entries, so
+/// `init` can report an existing install instead of "no config detected".
+pub fn is_installed(root: &Utf8Path) -> bool {
+    let settings = root.join(".claude").join("settings.local.json");
+    let Ok(value) = jsonutil::read_or_default(&settings) else {
+        return false;
+    };
+    let Some(hooks) = value.get("hooks").and_then(Value::as_object) else {
+        return false;
+    };
+    ["PreToolUse", "PostToolUse"].iter().all(|event| {
+        hooks
+            .get(*event)
+            .and_then(Value::as_array)
+            .map(|arr| has_codegraph_hook(arr))
+            .unwrap_or(false)
+    })
 }
 
 fn shell_single_quote(value: &str) -> String {
@@ -82,10 +95,6 @@ fn agent_command(binary: &Utf8Path, agent: &str) -> String {
 
 fn claude_command(binary: &Utf8Path) -> String {
     agent_command(binary, "claude")
-}
-
-fn grok_command(binary: &Utf8Path) -> String {
-    agent_command(binary, "grok")
 }
 
 fn install_claude(settings: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
@@ -126,43 +135,20 @@ fn install_claude(settings: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
     Ok(changed)
 }
 
-fn install_grok(hooks_path: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
-    if let Some(parent) = hooks_path.parent() {
-        std::fs::create_dir_all(parent.as_std_path())?;
+/// Older versions wrote `.grok/hooks/codegraph.json` as well, so Grok ran
+/// every hook twice: once from that file, once from Claude's compatibility
+/// layer. Strip CodeGraph's entries and delete the file when nothing else
+/// lives in it.
+fn migrate_legacy_grok_hooks(root: &Utf8Path) -> Result<()> {
+    let grok = root.join(".grok").join("hooks").join("codegraph.json");
+    if !grok.exists() {
+        return Ok(());
     }
-    let mut value = if hooks_path.exists() {
-        jsonutil::read_or_default(hooks_path)?
-    } else {
-        json!({ "hooks": {} })
-    };
-    let obj = value
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("{hooks_path} is not a JSON object"))?
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("{hooks_path}: hooks is not an object"))?;
-    let mut changed = false;
-    for (event, timeout) in [
-        ("PreToolUse", HOOK_TIMEOUT_PRE),
-        ("PostToolUse", HOOK_TIMEOUT_POST),
-    ] {
-        let arr = obj
-            .entry(event)
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or_else(|| anyhow::anyhow!("{hooks_path}: {event} is not an array"))?;
-        if !has_codegraph_hook(arr) {
-            arr.push(json!({
-                "hooks": [{ "type": "command", "command": grok_command(binary), "timeout": timeout }]
-            }));
-            changed = true;
-        }
+    remove_from(&grok, &["PreToolUse", "PostToolUse"])?;
+    if prune_empty_hook_file(&grok)? {
+        std::fs::remove_file(grok.as_std_path())?;
     }
-    if changed || !hooks_path.exists() {
-        jsonutil::write_pretty(hooks_path, &value)?;
-    }
-    Ok(changed || !hooks_path.exists())
+    Ok(())
 }
 
 fn is_codegraph_hook_command(command: &str) -> bool {
@@ -195,6 +181,12 @@ pub fn uninstall(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     }
     let grok = root.join(".grok").join("hooks").join("codegraph.json");
     if grok.exists() && remove_from(&grok, &["PreToolUse", "PostToolUse"])? {
+        // Older versions wrote this file for Grok alongside Claude's settings,
+        // which ran every hook twice. Drop it once CodeGraph's entries are gone
+        // and nothing else lives in it.
+        if prune_empty_hook_file(&grok)? {
+            std::fs::remove_file(grok.as_std_path())?;
+        }
         changed.push(grok);
     }
     let hooks_dir = root.join(".codegraph").join("hooks");
@@ -227,6 +219,24 @@ fn remove_from(path: &Utf8Path, events: &[&str]) -> Result<bool> {
         jsonutil::write_pretty(path, &value)?;
     }
     Ok(changed)
+}
+
+/// True when a hook file holds nothing but an empty `hooks` object, so the
+/// file only existed for CodeGraph's entries.
+fn prune_empty_hook_file(path: &Utf8Path) -> Result<bool> {
+    let value = jsonutil::read_or_default(path)?;
+    let Some(obj) = value.as_object() else {
+        return Ok(false);
+    };
+    if obj.keys().any(|k| k != "hooks") {
+        return Ok(false);
+    }
+    let Some(hooks) = obj.get("hooks").and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    Ok(hooks
+        .values()
+        .all(|entries| entries.as_array().map(Vec::is_empty).unwrap_or(false)))
 }
 
 #[cfg(test)]
@@ -270,17 +280,76 @@ mod tests {
     }
 
     #[test]
-    fn grok_hooks_file_is_written() {
+    fn init_does_not_write_grok_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".grok")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
         let binary = Utf8Path::new("/usr/local/bin/codegraph");
         install_with_home(root, binary, None).unwrap();
-        let path = root.join(".grok").join("hooks").join("codegraph.json");
-        assert!(path.exists());
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("hook --agent grok"));
+        assert!(
+            !root.join(".grok/hooks/codegraph.json").exists(),
+            "hooks live in Claude's settings; Grok reads them through its compat layer"
+        );
+        let settings = std::fs::read_to_string(root.join(".claude/settings.local.json")).unwrap();
+        assert!(settings.contains("hook --agent claude"));
         assert!(!root.join(".codegraph/hooks").exists());
+    }
+
+    #[test]
+    fn init_removes_legacy_grok_hooks_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let grok = root.join(".grok").join("hooks").join("codegraph.json");
+        std::fs::create_dir_all(grok.parent().unwrap()).unwrap();
+        std::fs::write(
+            &grok,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"codegraph hook --agent grok","timeout":5}]}]}}"#,
+        )
+        .unwrap();
+
+        let binary = Utf8Path::new("/usr/local/bin/codegraph");
+        let written = install_with_home(root, binary, None).unwrap();
+        assert!(
+            !grok.exists(),
+            "init must clear the legacy Grok hook file so hooks run once"
+        );
+        assert!(written.contains(&root.join(".claude/settings.local.json")));
+    }
+
+    #[test]
+    fn uninstall_removes_legacy_grok_hooks_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let grok = root.join(".grok").join("hooks").join("codegraph.json");
+        std::fs::create_dir_all(grok.parent().unwrap()).unwrap();
+        std::fs::write(
+            &grok,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"codegraph hook --agent grok","timeout":5}]}],"PostToolUse":[{"hooks":[{"type":"command","command":"codegraph hook --agent grok","timeout":15}]}]}}"#,
+        )
+        .unwrap();
+
+        uninstall(root).unwrap();
+        assert!(!grok.exists(), "empty CodeGraph-only hook file is removed");
+    }
+
+    #[test]
+    fn uninstall_keeps_user_entries_in_grok_hooks_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let grok = root.join(".grok").join("hooks").join("codegraph.json");
+        std::fs::create_dir_all(grok.parent().unwrap()).unwrap();
+        std::fs::write(
+            &grok,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"codegraph hook --agent grok","timeout":5}]},{"hooks":[{"type":"command","command":"echo user","timeout":5}]}]}}"#,
+        )
+        .unwrap();
+
+        uninstall(root).unwrap();
+        let text = std::fs::read_to_string(&grok).unwrap();
+        assert!(text.contains("echo user"));
+        assert!(!text.contains("hook --agent grok"));
     }
 
     #[test]
