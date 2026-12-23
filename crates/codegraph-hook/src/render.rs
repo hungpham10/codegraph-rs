@@ -13,19 +13,31 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
     for entries in by_symbol.values() {
         let e = &entries[0];
         if e.show_symbol {
-            out.push_str(&format!(
-                "{}:{}-{}  {}  [{}]\n",
-                e.file,
-                e.line,
-                e.end_line,
-                e.symbol.name,
-                e.symbol.kind.as_str()
-            ));
+            match &e.symbol {
+                Some(sym) => {
+                    out.push_str(&format!(
+                        "{}:{}-{}  {}  [{}]\n",
+                        e.file,
+                        e.line,
+                        e.end_line,
+                        sym.name,
+                        sym.kind.as_str()
+                    ));
+                }
+                None => {
+                    out.push_str(&format!(
+                        "{}:{}  [{} lines]\n",
+                        e.file,
+                        e.line,
+                        e.end_line - e.line + 1
+                    ));
+                }
+            }
         } else {
             // `include_symbol = false` keeps the location but omits the name.
             out.push_str(&format!("{}:{}-{}\n", e.file, e.line, e.end_line));
         }
-        if !entries.is_empty() && entries[0].symbol.id == e.symbol.id {
+        if e.symbol.is_some() {
             // callers / callees
             if !e.callers.is_empty() {
                 out.push_str("  callers (");
@@ -51,11 +63,11 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
                 }
                 out.push('\n');
             }
-            if let Some(flow) = &e.flow {
-                out.push_str("  flow: ");
-                out.push_str(flow);
-                out.push('\n');
-            }
+        }
+        if let Some(flow) = &e.flow {
+            out.push_str("  flow: ");
+            out.push_str(flow);
+            out.push('\n');
         }
     }
     out
@@ -68,12 +80,19 @@ pub fn render_inline(enriched: &[EnrichedSymbol]) -> String {
     }
     let e = &enriched[0];
     if e.show_symbol {
-        format!(
-            " [fn {}; callers: {}; callees: {}]",
-            e.symbol.name,
-            e.callers.len(),
-            e.callees.len()
-        )
+        match &e.symbol {
+            Some(sym) => format!(
+                " [fn {}; callers: {}; callees: {}]",
+                sym.name,
+                e.callers.len(),
+                e.callees.len()
+            ),
+            None => format!(
+                " [file-level; callers: {}; callees: {}]",
+                e.callers.len(),
+                e.callees.len()
+            ),
+        }
     } else {
         format!(
             " [callers: {}; callees: {}]",
@@ -117,15 +136,17 @@ mod tests {
         by_symbol.insert(
             "foo@src/a.rs:1".to_string(),
             vec![EnrichedSymbol {
-                symbol: sym("foo", "src/a.rs", 1),
+                symbol: Some(sym("foo", "src/a.rs", 1)),
                 file: "src/a.rs".to_string(),
                 line: 1,
                 end_line: 11,
                 show_symbol: true,
+                file_only: false,
                 callers: vec![],
                 callees: vec![],
                 flow: None,
                 referenced: None,
+                explain: vec![],
             }],
         );
         let out = render_block(&by_symbol, "block");
@@ -145,15 +166,17 @@ mod tests {
         by_symbol.insert(
             "foo@src/a.rs:1".to_string(),
             vec![EnrichedSymbol {
-                symbol: sym("foo", "src/a.rs", 1),
+                symbol: Some(sym("foo", "src/a.rs", 1)),
                 file: "src/a.rs".to_string(),
                 line: 1,
                 end_line: 11,
                 show_symbol: false,
+                file_only: false,
                 callers: vec![],
                 callees: vec![],
                 flow: None,
                 referenced: None,
+                explain: vec![],
             }],
         );
         let out = render_block(&by_symbol, "block");
@@ -164,15 +187,17 @@ mod tests {
     #[test]
     fn render_inline_non_empty() {
         let e = vec![EnrichedSymbol {
-            symbol: sym("foo", "src/a.rs", 1),
+            symbol: Some(sym("foo", "src/a.rs", 1)),
             file: "src/a.rs".to_string(),
             line: 1,
             end_line: 11,
             show_symbol: true,
+            file_only: false,
             callers: vec![],
             callees: vec![],
             flow: None,
             referenced: None,
+            explain: vec![],
         }];
         let out = render_inline(&e);
         assert!(out.contains("[fn foo; callers: 0; callees: 0]"));

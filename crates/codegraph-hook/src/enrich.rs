@@ -1,5 +1,8 @@
 //! Shared enrichment logic: map `file:line` matches to symbols and query the
 //! call graph. Used by grep/rg modules; find/sed modules have their own.
+//!
+//! Enrichment is gated on "is this an indexed code file?". A hit outside any
+//! enclosing symbol still gets a file-level enrichment when the file is code.
 
 use camino::Utf8PathBuf;
 use codegraph_api::GraphApi;
@@ -22,19 +25,27 @@ pub struct Enrichment {
 }
 
 /// One enriched symbol: the enclosing code unit plus its call-graph context.
+/// When `symbol` is `None` this is a file-level enrichment (no enclosing
+/// symbol at the matched line, but the file itself is code).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrichedSymbol {
-    pub symbol: Symbol,
+    pub symbol: Option<Symbol>,
     pub file: String,
     pub line: u32,
     pub end_line: u32,
     /// Render the symbol name/kind header (config `include_symbol`).
     #[serde(default = "default_true")]
     pub show_symbol: bool,
+    /// True when this entry is a file-level header with no symbol.
+    #[serde(default)]
+    pub file_only: bool,
     pub callers: Vec<Symbol>,
     pub callees: Vec<Symbol>,
     pub flow: Option<String>,
     pub referenced: Option<Symbol>,
+    /// Per-match explain lines collected for `--explain`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explain: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -54,6 +65,9 @@ pub struct EnrichOptions {
     pub max_callers: usize,
     pub max_callees: usize,
     pub max_flow_steps: usize,
+    /// Only enrich hits inside indexed code files. When false, restore the
+    /// legacy symbol-only behaviour (skip hits with no enclosing symbol).
+    pub code_files_only: bool,
 }
 
 impl Default for EnrichOptions {
@@ -69,6 +83,7 @@ impl Default for EnrichOptions {
             max_callers: 10,
             max_callees: 10,
             max_flow_steps: 20,
+            code_files_only: true,
         }
     }
 }
@@ -84,40 +99,71 @@ pub async fn enrich_matches(
     let mut out: Vec<EnrichedSymbol> = Vec::new();
 
     for (path, line, _content) in matches {
-        if seen_symbols.len() >= opts.max_symbols {
+        if seen_symbols.len() >= opts.max_symbols && !opts.code_files_only {
             break;
         }
-        // Normalize path against root.
-        let norm = normalize_path(path, inv.root());
 
-        let Some(sym) = api.symbol_at(&norm, *line).await else {
-            if std::env::var("CODEGRAPH_HOOK_DEBUG").is_ok() {
-                eprintln!("codegraph hook debug: no symbol at {norm}:{line}");
+        // Resolve relative grep output against the segment's cwd (e.g. `cd src
+        // && grep -n foo .` prints `a.rs`, which resolves to `src/a.rs`),
+        // then normalize against the workspace root so it matches graph paths.
+        let norm = resolve_file_path(path, inv);
+
+        // Gate: is this an indexed code file? Non-code files are skipped.
+        if opts.code_files_only {
+            let file_info = api.file_at(&norm).await;
+            if file_info.is_none() {
+                continue;
             }
-            continue;
-        };
-        if std::env::var("CODEGRAPH_HOOK_DEBUG").is_ok() {
-            eprintln!(
-                "codegraph hook debug: {norm}:{line} -> {} ({})",
-                sym.name,
-                sym.kind.as_str()
-            );
         }
+
+        let sym = match api.symbol_at(&norm, *line).await {
+            Some(s) => s,
+            None => {
+                // No enclosing symbol at this line. If the file is code, fall
+                // back to the nearest preceding symbol, else a file header.
+                let prev = nearest_preceding_symbol(api, &norm, *line).await;
+                match prev {
+                    Some(s) => s,
+                    None => {
+                        out.push(EnrichedSymbol {
+                            symbol: None,
+                            file: norm.clone(),
+                            line: *line,
+                            end_line: *line,
+                            show_symbol: opts.include_symbol,
+                            file_only: true,
+                            callers: Vec::new(),
+                            callees: Vec::new(),
+                            flow: None,
+                            referenced: None,
+                            explain: vec![format!(
+                                "file-level enrichment: no enclosing symbol at {norm}:{line}"
+                            )],
+                        });
+                        continue;
+                    }
+                }
+            }
+        };
+
         if seen_symbols.contains(&sym.id) {
             continue;
         }
         seen_symbols.insert(sym.id);
 
+        let end_line = sym.end_line;
         let mut enriched = EnrichedSymbol {
-            symbol: sym.clone(),
-            file: norm,
+            symbol: Some(sym.clone()),
+            file: norm.clone(),
             line: *line,
-            end_line: sym.end_line,
+            end_line,
             show_symbol: opts.include_symbol,
+            file_only: false,
             callers: Vec::new(),
             callees: Vec::new(),
             flow: None,
             referenced: None,
+            explain: Vec::new(),
         };
 
         if opts.include_callers {
@@ -174,6 +220,21 @@ pub async fn enrich_matches(
     Ok(out)
 }
 
+/// Nearest symbol whose range ends at or before `line` in `file`, ordered by
+/// start line. Returns `None` when the file has no enclosing symbols.
+async fn nearest_preceding_symbol(api: &GraphApi, file: &str, line: u32) -> Option<Symbol> {
+    let syms = api.symbols_in_file(file, 50).await;
+    let mut best: Option<Symbol> = None;
+    for s in syms {
+        if s.end_line <= line {
+            best = Some(s);
+        } else {
+            break;
+        }
+    }
+    best
+}
+
 /// Render a FlowResult into a compact one-line summary. Chain descriptions can
 /// contain multi-line source snippets; keep the first line of each step.
 fn render_flow(flow: &FlowResult, max_steps: usize) -> String {
@@ -227,17 +288,35 @@ pub fn normalize_path(path: &str, root: Option<&Utf8PathBuf>) -> String {
     s.to_string()
 }
 
-/// Aggregate enrichment into a single block keyed by symbol.
+/// Resolve a relative match path against the segment's cwd (`inv.cwd`),
+/// then normalize against the workspace root. Used for compound commands like
+/// `cd src && grep -n foo .` where output paths are relative to `src/`.
+pub fn resolve_file_path(path: &str, inv: &ToolInvocation) -> String {
+    let p = camino::Utf8Path::new(path);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(cwd) = inv.cwd.as_ref() {
+        cwd.join(path)
+    } else {
+        p.to_path_buf()
+    };
+    normalize_path(resolved.as_str(), inv.root())
+}
+
+/// Aggregate enrichment into a single block keyed by symbol. File-level
+/// entries are keyed by file so each file emits at most one header.
 pub fn aggregate(
     enriched: &[EnrichedSymbol],
     max_matches: usize,
 ) -> BTreeMap<String, Vec<EnrichedSymbol>> {
     let mut by_symbol: BTreeMap<String, Vec<EnrichedSymbol>> = BTreeMap::new();
     for e in enriched.iter().take(max_matches) {
-        by_symbol
-            .entry(format!("{}@{}:{}", e.symbol.name, e.file, e.line))
-            .or_default()
-            .push(e.clone());
+        let key = if e.file_only {
+            format!("FILE@{}", e.file)
+        } else {
+            format!("{}@{}:{}", e.symbol.as_ref().unwrap().name, e.file, e.line)
+        };
+        by_symbol.entry(key).or_default().push(e.clone());
     }
     by_symbol
 }

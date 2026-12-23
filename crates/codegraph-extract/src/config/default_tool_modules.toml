@@ -25,6 +25,7 @@ max_symbols = 20
 max_callers = 10
 max_callees = 10
 max_flow_steps = 20
+code_files_only = true
 
 [modules.rg]
 kind = "tool"
@@ -45,6 +46,7 @@ max_symbols = 20
 max_callers = 10
 max_callees = 10
 max_flow_steps = 20
+code_files_only = true
 
 [modules.find]
 kind = "tool"
@@ -56,6 +58,7 @@ action = "enrich"
 include_file_symbols = true
 max_file_symbols = 5
 max_files = 50
+code_files_only = true
 
 [modules.sed]
 kind = "tool"
@@ -85,6 +88,7 @@ max_symbols = 20
 max_callers = 10
 max_callees = 10
 max_flow_steps = 20
+code_files_only = true
 
 [hooks]
 enabled = true

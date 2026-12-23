@@ -34,6 +34,7 @@ struct ToolModuleSettings {
     pub max_callers: usize,
     pub max_callees: usize,
     pub max_flow_steps: usize,
+    pub code_files_only: bool,
 }
 
 impl GrepModule {
@@ -54,6 +55,7 @@ impl GrepModule {
                 max_callers: 10,
                 max_callees: 10,
                 max_flow_steps: 20,
+                code_files_only: true,
             },
         }
     }
@@ -104,6 +106,10 @@ impl GrepModule {
                     .get("max_flow_steps")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(20) as usize,
+                code_files_only: s
+                    .get("code_files_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
             },
         }
     }
@@ -225,6 +231,7 @@ impl ToolModule for GrepModule {
                 max_callers: self.settings.max_callers,
                 max_callees: self.settings.max_callees,
                 max_flow_steps: self.settings.max_flow_steps,
+                code_files_only: self.settings.code_files_only,
             },
         )
         .await?;
