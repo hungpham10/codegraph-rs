@@ -258,3 +258,119 @@ fn sed_in_place_passes_through() {
     });
     assert!(run_hook(&root, &payload, false).trim().is_empty());
 }
+
+#[test]
+fn posttooluse_skips_non_code_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "# hello\nfoo\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n foo notes.md" },
+        "tool_result": "notes.md:2:foo\n"
+    });
+    let out = run_hook(&root, &payload, false);
+    assert!(
+        out.trim().is_empty(),
+        "non-code file should not enrich: {out}"
+    );
+}
+
+#[test]
+fn posttooluse_enriches_top_level_const() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "const FOO: u32 = 42;\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n const a.rs" },
+        "tool_result": "a.rs:1:const FOO: u32 = 42;\n"
+    });
+    let out = run_hook(&root, &payload, false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(
+        updated.contains("-- codegraph enrichment --"),
+        "code file without enclosing symbol should still enrich: {updated}"
+    );
+}
+
+#[test]
+fn posttooluse_ambiguous_suffix_passes_through() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg/a")).unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg/b")).unwrap();
+    std::fs::write(dir.path().join("pkg/a/mod.rs"), "fn foo() {}\n").unwrap();
+    std::fs::write(dir.path().join("pkg/b/mod.rs"), "fn bar() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n fn mod.rs" },
+        "tool_result": "mod.rs:1:fn foo() {}\n"
+    });
+    let out = run_hook(&root, &payload, false);
+    assert!(
+        out.trim().is_empty(),
+        "ambiguous suffix should not enrich: {out}"
+    );
+}
+
+#[test]
+fn pretooluse_normalizes_compound_cd_grep() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "cd src && grep -n foo ." }
+    });
+    let out = run_hook(&root, &payload, false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("updated command");
+    assert!(
+        cmd.contains("cd src && grep"),
+        "grep segment should be normalized and spacing preserved: {cmd}"
+    );
+    assert!(cmd.contains("-n"), "{cmd}");
+    assert!(cmd.contains("-H"), "{cmd}");
+    assert!(cmd.contains("--color=never"), "{cmd}");
+}
+
+#[test]
+fn posttooluse_semicolon_echo_produces_no_enrichment() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep foo; echo done" },
+        "tool_result": "done\n"
+    });
+    assert!(run_hook(&root, &payload, false).trim().is_empty());
+}

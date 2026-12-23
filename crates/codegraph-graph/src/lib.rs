@@ -2608,7 +2608,7 @@ impl GraphIndex {
     /// enum / module. Parameter / variable / field symbols are skipped by
     /// default. `symbol.file` is compared against normalized query paths.
     pub fn symbol_at(&self, file: &str, line: u32) -> Option<Symbol> {
-        let ids = self.file_ids(file)?;
+        let ids = self.resolve_file(file)?;
         // Ranges are sorted by start line: find candidates whose start <= line.
         // Prefer the innermost function / method; fall back to class / interface /
         // enum / module only if no function encloses the line.
@@ -2633,24 +2633,11 @@ impl GraphIndex {
         best_fn.or(best_other).cloned()
     }
 
-    /// Look up a file's symbol ids. Symbols store absolute paths while grep
-    /// output is often root-relative; fall back to a path-suffix match.
-    fn file_ids(&self, file: &str) -> Option<&Vec<u64>> {
-        if let Some(ids) = self.file_symbols.get(file) {
-            return Some(ids);
-        }
-        let suffix = format!("/{file}");
-        self.file_symbols
-            .iter()
-            .find(|(k, _)| k.ends_with(&suffix))
-            .map(|(_, v)| v)
-    }
-
     /// Return up to `limit` symbols whose range overlaps at least one line in
     /// `file`, ordered by start line. Used by the `find` module to summarize a
     /// file's contents without a full graph scan.
     pub fn symbols_in_file(&self, file: &str, limit: usize) -> Vec<Symbol> {
-        let ids = match self.file_ids(file) {
+        let ids = match self.resolve_file(file) {
             Some(ids) => ids,
             None => return Vec::new(),
         };
@@ -2660,6 +2647,42 @@ impl GraphIndex {
             .collect();
         out.truncate(limit);
         out
+    }
+
+    /// Exact-match the file first; otherwise a path-suffix match only when
+    /// exactly one file ends with `/{file}`. Ambiguous suffixes resolve to
+    /// `None` so a hit is never attributed to the wrong file.
+    fn resolve_file(&self, file: &str) -> Option<&Vec<u64>> {
+        if let Some(ids) = self.file_symbols.get(file) {
+            return Some(ids);
+        }
+        let suffix = format!("/{file}");
+        let matches: Vec<&Vec<u64>> = self
+            .file_symbols
+            .iter()
+            .filter(|(k, _)| k.ends_with(&suffix))
+            .map(|(_, v)| v)
+            .collect();
+        match matches.len() {
+            1 => Some(matches[0]),
+            _ => None,
+        }
+    }
+
+    /// File info for an indexed code file by path (exact, then unambiguous
+    /// suffix). Returns `None` for files that are not in the code graph.
+    pub fn file_info_at(&self, file: &str) -> Option<FileInfo> {
+        let target = self.resolve_file(file)?;
+        if let Some(id) = target.first().copied()
+            && let Some(s) = self.symbols.get(&id)
+            && let Some(f) = self.files.iter().find(|f| f.path == s.file)
+        {
+            return Some(f.clone());
+        }
+        self.files
+            .iter()
+            .find(|f| f.path == file || f.path.ends_with(&format!("/{file}")))
+            .cloned()
     }
 
     /// Skip parameter / variable / field symbols unless they are the only

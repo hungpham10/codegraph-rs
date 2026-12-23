@@ -575,6 +575,12 @@ impl GraphApi {
         self.index().await.symbol_at(file, line)
     }
 
+    /// Indexed file info for `file` (exact path, then unambiguous suffix).
+    /// Returns `None` when the file is not part of the code graph.
+    pub async fn file_at(&self, file: &str) -> Option<FileInfo> {
+        self.index().await.file_info_at(file)
+    }
+
     /// Up to `limit` symbols whose range overlaps at least one line in `file`,
     /// ordered by start line. Used by the `find` module to summarize a file.
     pub async fn symbols_in_file(&self, file: &str, limit: usize) -> Vec<Symbol> {

@@ -32,7 +32,7 @@ pub enum MatchedModule {
 
 impl MatchedModule {
     /// Slot in `ModuleHost::disabled`.
-    fn index(self) -> usize {
+    pub fn index(self) -> usize {
         match self {
             MatchedModule::Grep => 0,
             MatchedModule::Rg => 1,
@@ -183,6 +183,11 @@ impl ModuleHost {
             sed: SedModule::new(),
             disabled: [false; 4],
         }
+    }
+
+    /// Is `module` disabled by config (`enabled = false`)?
+    pub fn is_disabled(&self, module: MatchedModule) -> bool {
+        self.disabled[module.index()]
     }
 
     /// Route an invocation to the matching, enabled module, or None.
