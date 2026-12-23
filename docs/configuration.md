@@ -176,7 +176,7 @@ version = 2
 
 # Declare an implementation. Built-ins need no entry; `path` makes it a dynlib.
 [modules.acme-pg]
-kind = "storage"          # storage | extractor | flow | solver
+kind = "storage"          # storage | extractor | flow | solver | tool
 path = "/opt/acme/libacme_codegraph_storage.so"
 abi = 1
 [modules.acme-pg.settings]
@@ -212,6 +212,37 @@ Built-in ids:
 | extractor | `tree-sitter` (code), `docs`, `binary` |
 | flow | `symbolic` |
 | solver | `none`, `z3` |
+| tool | `grep`, `rg`, `find`, `sed`, `native-grep` |
+
+Tool modules (`kind = "tool"`) route agent search commands to the enrichment
+hook. They own no graph role; `[codegraph.*]` bindings are unnecessary. Tool
+modules are declared in the V2 layout; V1 configs use the shipped code defaults.
+A fresh `codegraph init` appends the defaults:
+
+```toml
+[modules.grep]
+kind = "tool"
+enabled = true
+[modules.grep.settings]
+programs = ["grep", "egrep", "fgrep"]
+normalize = true
+action = "enrich"
+include_symbol = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"            # chain | explore | off
+format = "block"          # block | json | off
+max_matches = 200
+
+[hooks]
+enabled = true
+freshness = "strict"
+```
+
+Settings merge key-by-key over the shipped defaults. `include_symbol = false`
+keeps the `path:line-range` header without the function name. See
+[hooks.md](hooks.md) for the full module surface and output contract.
 
 `docgraph` and `bingraph` inherit the code index's storage module when they do
 not name one, so `[codegraph.storage] module = "lmdb"` also moves the docs and

@@ -71,6 +71,14 @@ Per-client quirks worth knowing:
 | Codex | `~/.codex/config.toml` → `[mcp_servers.codegraph]` | TOML edits must preserve sibling tables |
 | opencode | `opencode.jsonc` | Preserve comments when editing |
 
+## Tool-enrichment hooks
+
+`codegraph init` also installs local `PreToolUse`/`PostToolUse` hooks for
+Claude Code (`.claude/settings.local.json`) and Grok Build
+(`.grok/hooks/codegraph.json`). They normalize `grep`/`rg` output and append
+enclosing-function, callers, callees, and flow context to the real result. MCP
+registration is independent; see [hooks.md](hooks.md).
+
 ## Tool catalog (27 tools)
 
 ### Session / admin

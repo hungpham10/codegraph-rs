@@ -6,6 +6,7 @@ members = [
     "crates/codegraph-graph",
     "crates/codegraph-context",
     "crates/codegraph-api",
+    "crates/codegraph-hook",
     "crates/codegraph-graphql",
     "crates/codegraph-sboxes",
     "crates/codegraph-mcp",
@@ -98,6 +99,7 @@ rayon = "1"
 indicatif = "0.17"
 dirs = "5"
 toml_edit = "0.22"
+toml = "0.8"
 jsonc-parser = "0.26"
 dialoguer = "0.11"
 console = "0.15"

@@ -3,7 +3,7 @@
 //! Tách riêng phần init (trước đây nằm inline trong CLI `cmd_init`) để cả CLI
 //! và MCP server (`codegraph_init` tool) dùng chung.
 
-use crate::config::DEFAULT_CONFIG_TOML;
+use crate::config::{DEFAULT_CONFIG_TOML, DEFAULT_TOOL_MODULES_TOML};
 use camino::{Utf8Path, Utf8PathBuf};
 use codegraph_core::Result;
 
@@ -49,7 +49,10 @@ pub fn init_project(root: &Utf8Path) -> Result<Utf8PathBuf> {
     std::fs::write(dir.join("version"), env!("CARGO_PKG_VERSION"))?;
     let config_path = dir.join("config.toml");
     if !config_path.exists() {
-        std::fs::write(&config_path, DEFAULT_CONFIG_TOML)?;
+        std::fs::write(
+            &config_path,
+            format!("{DEFAULT_CONFIG_TOML}\n{DEFAULT_TOOL_MODULES_TOML}"),
+        )?;
     }
     // Existing projects are upgraded in place; new ones get the module layout
     // from the template on this same pass.

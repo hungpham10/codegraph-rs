@@ -24,15 +24,19 @@ pub enum ModuleKind {
     Solver,
     /// A feature that does not own a dataset (lint, proof helpers, …).
     Feature,
+    /// A tool enrichment module bound to a command/tool name rather than a graph
+    /// role (grep, rg, find, sed, …). It never owns storage or extractor roles.
+    Tool,
 }
 
 impl ModuleKind {
-    pub const ALL: [ModuleKind; 5] = [
+    pub const ALL: [ModuleKind; 6] = [
         ModuleKind::Storage,
         ModuleKind::Extractor,
         ModuleKind::Flow,
         ModuleKind::Solver,
         ModuleKind::Feature,
+        ModuleKind::Tool,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -42,6 +46,7 @@ impl ModuleKind {
             ModuleKind::Flow => "flow",
             ModuleKind::Solver => "solver",
             ModuleKind::Feature => "feature",
+            ModuleKind::Tool => "tool",
         }
     }
 
@@ -52,6 +57,7 @@ impl ModuleKind {
             "flow" => Some(ModuleKind::Flow),
             "solver" => Some(ModuleKind::Solver),
             "feature" => Some(ModuleKind::Feature),
+            "tool" => Some(ModuleKind::Tool),
             _ => None,
         }
     }
@@ -300,6 +306,7 @@ pub mod builtin {
     pub const EXTRACTORS: &[&str] = &["tree-sitter", "docs", "binary"];
     pub const FLOW: &[&str] = &["symbolic"];
     pub const SOLVERS: &[&str] = &["none", "z3"];
+    pub const TOOLS: &[&str] = &["grep", "rg", "find", "sed", "native-grep"];
 
     pub fn ids(kind: ModuleKind) -> &'static [&'static str] {
         match kind {
@@ -308,6 +315,7 @@ pub mod builtin {
             ModuleKind::Flow => FLOW,
             ModuleKind::Solver => SOLVERS,
             ModuleKind::Feature => &[],
+            ModuleKind::Tool => TOOLS,
         }
     }
 
@@ -326,6 +334,7 @@ pub mod builtin {
             (ModuleKind::Flow, _) => None,
             (ModuleKind::Solver, _) => Some("none"),
             (ModuleKind::Feature, _) => None,
+            (ModuleKind::Tool, _) => None,
         }
     }
 }
@@ -512,6 +521,57 @@ fn codegraph_project_root(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_kind_tool_round_trips() {
+        assert_eq!(ModuleKind::Tool.as_str(), "tool");
+        assert_eq!(ModuleKind::parse("tool"), Some(ModuleKind::Tool));
+        assert!(ModuleKind::ALL.contains(&ModuleKind::Tool));
+        assert!(builtin::ids(ModuleKind::Tool).contains(&"grep"));
+        assert_eq!(
+            builtin::default_for(ModuleKind::Tool, GraphKind::Code),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_plan_ignores_tool_modules() {
+        let mut modules = BTreeMap::new();
+        modules.insert(
+            "grep".to_string(),
+            ModuleSpec {
+                id: "grep".to_string(),
+                kind: ModuleKind::Tool,
+                enabled: true,
+                path: None,
+                requires: Vec::new(),
+                abi: None,
+                settings: Default::default(),
+                builtin: true,
+            },
+        );
+        let bindings = RoleBindings {
+            storage: ModuleBinding::default(),
+            extractor: ModuleBinding::default(),
+            flow: None,
+        };
+        let plan = resolve_plan(
+            GraphKind::Code,
+            &bindings,
+            &modules,
+            Capabilities {
+                solver_z3: false,
+                dynamic_modules: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.storage.module.as_deref(), Some("sqlite"));
+        assert_eq!(plan.extractor.module.as_deref(), Some("tree-sitter"));
+        assert_eq!(
+            plan.flow.map(|f| f.module),
+            Some(Some("symbolic".to_string()))
+        );
+    }
 
     #[test]
     fn repository_from_project_root() {

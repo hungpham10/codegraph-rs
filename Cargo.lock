@@ -799,6 +799,7 @@ dependencies = [
  "codegraph-extract",
  "codegraph-graph",
  "codegraph-graphql",
+ "codegraph-hook",
  "codegraph-installer",
  "codegraph-lint",
  "codegraph-mcp",
@@ -808,6 +809,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
@@ -1009,6 +1011,23 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "tracing",
+]
+
+[[package]]
+name = "codegraph-hook"
+version = "2.2.21"
+dependencies = [
+ "anyhow",
+ "camino",
+ "codegraph-api",
+ "codegraph-core",
+ "codegraph-extract",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "toml",
  "tracing",
 ]
 

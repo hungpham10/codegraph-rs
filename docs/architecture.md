@@ -14,13 +14,14 @@ crates/
   codegraph-binary/     Binary graph: radare2 (r2pipe) extraction of functions/imports/strings + CFG-derived IF/LOOP/SWITCH markers, cached by (path, mtime, size)
   codegraph-context/    Markdown/JSON context formatter (symbol + callers + callees + source)
   codegraph-api/        GraphApi wrapper on SharedGraphIndex (async query surface)
+  codegraph-hook/       Tool-enrichment hook: exact argv/tool routing; appends callers/callees/flow to real grep/rg/find/sed output
   codegraph-docs/       Document graph: DocParser trait, HCL/YAML/JSON/TOML/Nginx/Markdown parsers, DocumentGraph with DocToken tries + pattern mining
   codegraph-sboxes/     Behavior sandbox: Cranelift JIT compile of function groups + Rhai mock runtime
   codegraph-mcp/        MCP server on the rmcp SDK (stdio + Streamable HTTP) + 42-tool dispatch, session-driven
   codegraph-graphql/    GraphQL HTTP API server (queries + mutations for code + documents + binary graph)
   codegraph-installer/  Self-install/uninstall logic for the CLI (`codegraph install`/`uninstall`)
   codegraph-bench/      Benchmarks (criterion search benches, storage benches, codspeed)
-  codegraph/            CLI lifecycle (init/deinit/clean/doctor/embed/serve --mcp) + watcher (notify + debounced full re-index)
+  codegraph/            CLI lifecycle (init/deinit/clean/doctor/embed/serve --mcp/hook) + hook install for Claude Code / Grok Build
 ```
 
 ## Pipeline
@@ -42,6 +43,22 @@ files → ignore::WalkBuilder → rayon parse pool (tree-sitter, 17 langs)
            ↓
       MCP server / CLI lifecycle
 ```
+
+## Tool-enrichment hooks
+
+`codegraph-hook` is a second consumer of the same `GraphApi`. It does not
+replace the agent's command; it normalizes output flags (`-n`/`-H` for grep)
+and appends call-graph context to the real result:
+
+```
+agent grep → PreToolUse normalize → real grep runs
+           → PostToolUse: symbol_at(file,line) → callers/callees/flow
+           → original output + "-- codegraph enrichment --" block
+```
+
+Routing is exact (`argv[0]` / tool name), never substring matching.
+`.codegraph/index.stamp` records indexed file mtimes/sizes; the hook skips
+enrichment when the index is stale. See [hooks.md](hooks.md).
 
 ## 📄 Document Formats (codegraph-docs)
 

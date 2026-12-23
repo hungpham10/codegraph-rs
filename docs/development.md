@@ -52,10 +52,11 @@ crates/
   codegraph-graph/      GraphIndex: registry + 2 engines + pluggable storage + embeddings
   codegraph-context/    Markdown/JSON context formatter
   codegraph-api/        GraphApi wrapper on SharedGraphIndex (async queries)
+  codegraph-hook/       Tool-enrichment hook (grep/rg/find/sed + native Grep)
   codegraph-sboxes/     Behavior sandbox: Cranelift JIT + Rhai mock runtime
   codegraph-mcp/        MCP server (rmcp SDK) + 24 tools + session management
   codegraph-bench/      Benchmarks (criterion, codspeed, storage comparison)
-  codegraph/            CLI (init/deinit/embed/serve) + watcher (notify + debounce)
+  codegraph/            CLI (init/deinit/embed/serve/hook) + hook installation
 ```
 
 ---
@@ -86,6 +87,10 @@ cargo test -p codegraph-bench
 
 # Installer
 cargo test -p codegraph-installer
+
+# Tool-enrichment hook (unit + CLI integration)
+cargo test -p codegraph-hook
+cargo test -p codegraph --test hook
 ```
 
 ---

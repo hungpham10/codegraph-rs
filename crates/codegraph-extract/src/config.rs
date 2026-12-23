@@ -1600,6 +1600,11 @@ type = "sqlite"
 # selectors = [{ layers = ["service"] }, { min_lines = 20 }]
 "#;
 
+/// Default tool-enrichment modules appended to a fresh `config.toml`
+/// (`[modules.*] kind = "tool"` and `[hooks]`). Single source of truth also
+/// consumed by `codegraph-hook` for its built-in defaults.
+pub const DEFAULT_TOOL_MODULES_TOML: &str = include_str!("config/default_tool_modules.toml");
+
 /// Default `config.toml` section `[binary]` (ghi chú, thêm bởi `codegraph init`).
 pub const BINARY_CONFIG_NOTE: &str = r#"
 [binary]
