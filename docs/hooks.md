@@ -22,12 +22,13 @@ codegraph init
 `init` indexes the project, writes `.codegraph/index.stamp`, and installs hooks
 for detected Claude Code / Grok Build projects:
 
-- `.codegraph/hooks/codegraph-route.sh` — generated wrapper
-- `.claude/settings.local.json` — `PreToolUse`/`PostToolUse` entries
+- `.claude/settings.local.json` — `PreToolUse`/`PostToolUse` entries that run
+  `codegraph hook --agent claude` directly
 - `.grok/hooks/codegraph.json` — same for Grok
 
-Pass `--no-hooks` to skip hook installation. Agent folders must be trusted
-(`/hooks-trust` or `--trust`) before the harness runs project hooks.
+No wrapper file or `.codegraph/hooks/` folder is generated. Pass `--no-hooks`
+to skip hook installation. Agent folders must be trusted (`/hooks-trust` or
+`--trust`) before the harness runs project hooks.
 
 ## What gets enriched
 
@@ -132,5 +133,5 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"run_terminal_command",
   scripts pass through.
 - Native tool result shapes vary between harnesses; when a shape cannot be
   echoed safely, CodeGraph uses `additionalContext`.
-- Hooks are installed on Unix only for now; MCP and skills still install on
-  Windows.
+- Hook installation targets Linux/macOS only; Windows users should rely on
+  the MCP server and skills.

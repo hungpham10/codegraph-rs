@@ -47,13 +47,14 @@ Validated in `crates/codegraph-installer/tests/install.rs`.
 | Claude Code | `.claude/settings.local.json` | `PreToolUse` / `PostToolUse`, matcher `.*` |
 | Grok Build | `.grok/hooks/codegraph.json` | `PreToolUse` / `PostToolUse`, no matcher (all tools) |
 
-- A generated wrapper lives at `.codegraph/hooks/codegraph-route.sh` and
-  invokes the absolute `codegraph` binary (PATH fallback).
+- Hook commands invoke `codegraph hook --agent <agent>` directly (preferring
+  the absolute binary that ran `init`, with `codegraph` on PATH as fallback).
+  No wrapper file or `.codegraph/hooks/` folder is generated.
 - Installation is idempotent and preserves user hooks; entries are recognized
-  by the wrapper filename. `uninstall` removes only CodeGraph's entries and the
-  wrapper.
+  by their CodeGraph hook command. `uninstall` removes only CodeGraph's entries
+  and also cleans up a legacy `.codegraph/hooks/codegraph-route.sh`.
 - `codegraph init` calls this by default; `--no-hooks` skips it. Hook
-  installation is Unix-only for now; MCP/skills still install elsewhere.
+  installation targets Linux/macOS only; Windows gets MCP/skills instead.
 - The Grok MCP/skills target is not registered yet; the hook file works
   independently of MCP registration.
 
