@@ -26,9 +26,10 @@ Global `--path <dir>` overrides the workspace root (default cwd).
 
 ## Tool-enrichment hook
 
-- `init` writes `.codegraph/hooks/codegraph-route.sh` and merges hook entries
-  into `.claude/settings.local.json` and `.grok/hooks/codegraph.json` when
-  those agent folders exist. `--no-hooks` skips this.
+- `init` merges hook entries that invoke `codegraph hook` directly into
+  `.claude/settings.local.json` and `.grok/hooks/codegraph.json` when those
+  agent folders exist. `--no-hooks` skips this. No `.codegraph/hooks/` wrapper
+  folder is generated.
 - `hook` normalizes grep/rg output flags in `PreToolUse` and appends
   `symbol_at` + callers/callees/flow context in `PostToolUse`. The real command
   output is preserved; failures and stale indexes pass through unchanged.
