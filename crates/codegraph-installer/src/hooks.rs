@@ -34,10 +34,9 @@ pub fn install_with_home(
     binary: &Utf8Path,
     _home: Option<&Path>,
 ) -> Result<Vec<Utf8PathBuf>> {
-    let mut written = Vec::new();
-
     #[cfg(not(target_os = "windows"))]
     {
+        let mut written = Vec::new();
         let project_claude = root.join(".claude");
         let has_claude =
             project_claude.is_dir() || _home.map(|h| h.join(".claude").is_dir()).unwrap_or(false);
@@ -57,9 +56,14 @@ pub fn install_with_home(
                 written.push(hooks);
             }
         }
+        Ok(written)
     }
 
-    Ok(written)
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (root, binary, _home);
+        Ok(Vec::new())
+    }
 }
 
 fn shell_single_quote(value: &str) -> String {
