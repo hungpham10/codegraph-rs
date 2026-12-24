@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use crate::config::load;
 use crate::envelope::HookPayload;
-use crate::modules::{MatchedModule, ModuleHost, Normalized, ToolInvocation, ToolModule};
+use crate::modules::{MatchedModule, ModuleHost, Normalized, ToolInvocation};
 use crate::shell::{analyze_command, is_pipe_filter, reassemble_command};
 
 /// Action decided by the hook.
@@ -51,36 +51,6 @@ fn route_tool(host: &ModuleHost, inv: &ToolInvocation) -> Option<MatchedModule> 
     host.route(inv)
 }
 
-/// Normalize a native tool invocation.
-fn normalize_native(
-    host: &ModuleHost,
-    matched: MatchedModule,
-    inv: &ToolInvocation,
-) -> anyhow::Result<Option<Normalized>> {
-    match matched {
-        MatchedModule::Grep => host.grep.normalize(inv),
-        MatchedModule::Rg => host.rg.normalize(inv),
-        MatchedModule::Find => host.find.normalize(inv),
-        MatchedModule::Sed => host.sed.normalize(inv),
-    }
-}
-
-/// Enrich a native tool invocation.
-async fn enrich_native(
-    api: &GraphApi,
-    host: &ModuleHost,
-    matched: MatchedModule,
-    inv: &ToolInvocation,
-    output: &str,
-) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
-    match matched {
-        MatchedModule::Grep => host.grep.enrich(api, inv, output).await,
-        MatchedModule::Rg => host.rg.enrich(api, inv, output).await,
-        MatchedModule::Find => host.find.enrich(api, inv, output).await,
-        MatchedModule::Sed => host.sed.enrich(api, inv, output).await,
-    }
-}
-
 /// Find the segment whose output should be enriched. For a plain pipe filter
 /// (`head`, `wc`, …) walk left across filters to the nearest search segment.
 /// For `&&` / `;` chains only the final segment counts.
@@ -102,17 +72,6 @@ fn target_segment(analysis: &crate::shell::CommandAnalysis) -> Option<usize> {
         Some(last)
     } else {
         None
-    }
-}
-
-/// Module id for a shell segment program.
-fn segment_module(program: Option<&str>) -> Option<MatchedModule> {
-    match program {
-        Some("grep" | "egrep" | "fgrep") => Some(MatchedModule::Grep),
-        Some("rg") => Some(MatchedModule::Rg),
-        Some("find") => Some(MatchedModule::Find),
-        Some("sed") => Some(MatchedModule::Sed),
-        _ => None,
     }
 }
 
@@ -154,7 +113,7 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
         let Some(matched) = route_tool(&host, &inv) else {
             return Ok(Action::PassThrough);
         };
-        let normalized = normalize_native(&host, matched, &inv)?;
+        let normalized = host.normalize(matched, &inv)?;
         if normalized.is_none() {
             return Ok(Action::PassThrough);
         }
@@ -177,19 +136,12 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
         if seg.unroutable || !seg.is_search {
             continue;
         }
-        let Some(matched) = segment_module(seg.program.as_deref()) else {
-            continue;
-        };
-        if host.is_disabled(matched) {
-            continue;
-        }
         let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[i].as_ref());
-        let normalized = match matched {
-            MatchedModule::Grep => host.grep.normalize(&seg_inv)?,
-            MatchedModule::Rg => host.rg.normalize(&seg_inv)?,
-            MatchedModule::Find => host.find.normalize(&seg_inv)?,
-            MatchedModule::Sed => host.sed.normalize(&seg_inv)?,
+        // Route through the host so `programs` and `enabled` are honoured.
+        let Some(matched) = host.route(&seg_inv) else {
+            continue;
         };
+        let normalized = host.normalize(matched, &seg_inv)?;
         if let Some(n) = normalized {
             if let Some(cmd) = n.command {
                 if cmd != seg.raw {
@@ -241,7 +193,9 @@ pub async fn decide_posttooluse(
         let Some(matched) = route_tool(&host, &inv) else {
             return Ok(None);
         };
-        return enrich_native(api.as_ref(), &host, matched, &inv, output).await;
+        return host
+            .enrich_module(matched, api.as_ref(), &inv, output)
+            .await;
     }
 
     // Shell path: enrich the segment that produced the result.
@@ -258,20 +212,12 @@ pub async fn decide_posttooluse(
     if seg.unroutable {
         return Ok(None);
     }
-    let Some(matched) = segment_module(seg.program.as_deref()) else {
+    let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[target].as_ref());
+    let Some(matched) = host.route(&seg_inv) else {
         return Ok(None);
     };
-    if host.is_disabled(matched) {
-        return Ok(None);
-    }
-
-    let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[target].as_ref());
-    match matched {
-        MatchedModule::Grep => host.grep.enrich(api.as_ref(), &seg_inv, output).await,
-        MatchedModule::Rg => host.rg.enrich(api.as_ref(), &seg_inv, output).await,
-        MatchedModule::Find => host.find.enrich(api.as_ref(), &seg_inv, output).await,
-        MatchedModule::Sed => host.sed.enrich(api.as_ref(), &seg_inv, output).await,
-    }
+    host.enrich_module(matched, api.as_ref(), &seg_inv, output)
+        .await
 }
 
 #[cfg(test)]

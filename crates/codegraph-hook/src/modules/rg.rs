@@ -8,7 +8,7 @@ use codegraph_api::GraphApi;
 
 use crate::config::ToolModuleRaw;
 use crate::enrich::{aggregate, enrich_matches, EnrichOptions, Enrichment};
-use crate::modules::{Normalized, ToolInvocation, ToolModule};
+use crate::modules::{programs_from_raw, Normalized, ToolInvocation, ToolModule};
 use crate::render::render_block;
 use crate::shell::{lex, program_of, LexedCommand, ParsedCommand};
 
@@ -19,6 +19,7 @@ pub struct RgModule {
 
 #[derive(Debug, Clone)]
 struct ToolModuleSettings {
+    pub programs: Vec<String>,
     pub normalize: bool,
     pub action: String,
     pub include_symbol: bool,
@@ -40,6 +41,7 @@ impl RgModule {
     pub fn new() -> Self {
         Self {
             settings: ToolModuleSettings {
+                programs: vec!["rg".to_string()],
                 normalize: true,
                 action: "enrich".to_string(),
                 include_symbol: true,
@@ -63,6 +65,7 @@ impl RgModule {
         let s = &raw.settings;
         Self {
             settings: ToolModuleSettings {
+                programs: programs_from_raw(raw, &["rg"]),
                 normalize: s.get("normalize").and_then(|v| v.as_bool()).unwrap_or(true),
                 action: s
                     .get("action")
@@ -129,7 +132,9 @@ impl ToolModule for RgModule {
         if inv.surface != crate::envelope::Surface::Shell {
             return false;
         }
-        matches!(program_of(&inv.argv).as_deref(), Some("rg"))
+        program_of(&inv.argv)
+            .map(|p| self.settings.programs.contains(&p))
+            .unwrap_or(false)
     }
 
     fn normalize(&self, inv: &ToolInvocation) -> anyhow::Result<Option<Normalized>> {

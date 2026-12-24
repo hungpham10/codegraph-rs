@@ -90,6 +90,28 @@ max_callees = 10
 max_flow_steps = 20
 code_files_only = true
 
+# `read_file` / `Read`: no line anchors, so the block summarizes the symbols
+# defined in the file plus their call-graph context. Flow stays off by default
+# to keep a whole-file read cheap.
+[modules.read]
+kind = "tool"
+enabled = true
+[modules.read.settings]
+tools = ["read_file", "Read"]
+normalize = false
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = false
+format = "block"
+max_symbols = 12
+max_callers = 5
+max_callees = 5
+max_flow_steps = 10
+code_files_only = true
+
 [hooks]
 enabled = true
 freshness = "strict"

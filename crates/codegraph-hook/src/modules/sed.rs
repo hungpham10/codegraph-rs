@@ -9,11 +9,12 @@ use codegraph_api::GraphApi;
 
 use crate::config::ToolModuleRaw;
 use crate::enrich::{aggregate, enrich_matches, EnrichOptions, Enrichment};
-use crate::modules::{Normalized, ToolInvocation, ToolModule};
+use crate::modules::{programs_from_raw, Normalized, ToolInvocation, ToolModule};
 use crate::render::render_block;
 use crate::shell::program_of;
 
 pub struct SedModule {
+    programs: Vec<String>,
     enrich_ranges: bool,
     action: String,
 }
@@ -21,6 +22,7 @@ pub struct SedModule {
 impl SedModule {
     pub fn new() -> Self {
         Self {
+            programs: vec!["sed".to_string()],
             enrich_ranges: true,
             action: "enrich".to_string(),
         }
@@ -29,6 +31,7 @@ impl SedModule {
     pub fn from_raw(raw: &ToolModuleRaw) -> Self {
         let s = &raw.settings;
         Self {
+            programs: programs_from_raw(raw, &["sed"]),
             enrich_ranges: s
                 .get("enrich_ranges")
                 .and_then(|v| v.as_bool())
@@ -55,7 +58,9 @@ impl ToolModule for SedModule {
 
     fn matches(&self, inv: &ToolInvocation) -> bool {
         inv.surface == crate::envelope::Surface::Shell
-            && matches!(program_of(&inv.argv).as_deref(), Some("sed"))
+            && program_of(&inv.argv)
+                .map(|p| self.programs.contains(&p))
+                .unwrap_or(false)
     }
 
     fn normalize(&self, _inv: &ToolInvocation) -> anyhow::Result<Option<Normalized>> {

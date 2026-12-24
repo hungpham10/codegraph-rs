@@ -84,7 +84,22 @@ max_flow_steps = 20
 
 Set `include_symbol = false` to keep the location header (`path:line-range`)
 without the function name. `enabled = false` on a module disables it;
-`[hooks] enabled = false` disables the hook entirely.
+`[hooks] enabled = false` disables the hook entirely. The `programs` setting for
+`grep` / `rg` sets which shell programs route to the module (defaults:
+`grep`, `egrep`, `fgrep` and `rg`).
+
+`read_file` / `Read` reads are enriched too: a whole-file read has no line
+anchors, so the block lists the symbols defined in the file with their callers
+and callees. Flow stays off by default to keep a read cheap.
+
+```toml
+[modules.read.settings]
+tools = ["read_file", "Read"]
+include_flow = false           # expensive on a whole-file read
+max_symbols = 12
+max_callers = 5
+max_callees = 5
+```
 
 `find` and `sed` have their own flags:
 

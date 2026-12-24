@@ -8,10 +8,11 @@ use codegraph_api::GraphApi;
 
 use crate::config::ToolModuleRaw;
 use crate::enrich::Enrichment;
-use crate::modules::{Normalized, ToolInvocation, ToolModule};
+use crate::modules::{programs_from_raw, Normalized, ToolInvocation, ToolModule};
 use crate::shell::program_of;
 
 pub struct FindModule {
+    programs: Vec<String>,
     include_file_symbols: bool,
     max_file_symbols: usize,
     max_files: usize,
@@ -21,6 +22,7 @@ pub struct FindModule {
 impl FindModule {
     pub fn new() -> Self {
         Self {
+            programs: vec!["find".to_string()],
             include_file_symbols: true,
             max_file_symbols: 5,
             max_files: 50,
@@ -31,6 +33,7 @@ impl FindModule {
     pub fn from_raw(raw: &ToolModuleRaw) -> Self {
         let s = &raw.settings;
         Self {
+            programs: programs_from_raw(raw, &["find"]),
             include_file_symbols: s
                 .get("include_file_symbols")
                 .and_then(|v| v.as_bool())
@@ -62,7 +65,9 @@ impl ToolModule for FindModule {
 
     fn matches(&self, inv: &ToolInvocation) -> bool {
         inv.surface == crate::envelope::Surface::Shell
-            && matches!(program_of(&inv.argv).as_deref(), Some("find"))
+            && program_of(&inv.argv)
+                .map(|p| self.programs.contains(&p))
+                .unwrap_or(false)
     }
 
     fn normalize(&self, _inv: &ToolInvocation) -> anyhow::Result<Option<Normalized>> {

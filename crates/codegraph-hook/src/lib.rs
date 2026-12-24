@@ -1,8 +1,8 @@
 //! CodeGraph tool-enrichment hook.
 //!
-//! Intercepts agent shell/tool calls (grep, rg, find, sed, native Grep) and
-//! enriches their real output with CodeGraph call-graph context — the real
-//! command always runs; nothing is substituted or fabricated.
+//! Intercepts agent shell/tool calls (grep, rg, find, sed, native Grep,
+//! read_file) and enriches their real output with CodeGraph call-graph context
+//! — the real command always runs; nothing is substituted or fabricated.
 //!
 //! Two hook points:
 //! - `PreToolUse`: normalize output flags (add `-n -H` to grep, etc.) so the

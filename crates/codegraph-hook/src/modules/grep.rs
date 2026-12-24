@@ -9,7 +9,7 @@ use codegraph_api::GraphApi;
 
 use crate::config::ToolModuleRaw;
 use crate::enrich::{aggregate, enrich_matches, EnrichOptions, Enrichment};
-use crate::modules::{Normalized, ToolInvocation, ToolModule};
+use crate::modules::{programs_from_raw, Normalized, ToolInvocation, ToolModule};
 use crate::render::render_block;
 use crate::shell::{lex, program_of, LexedCommand, ParsedCommand};
 
@@ -20,6 +20,7 @@ pub struct GrepModule {
 
 #[derive(Debug, Clone)]
 struct ToolModuleSettings {
+    pub programs: Vec<String>,
     pub normalize: bool,
     pub action: String,
     pub include_symbol: bool,
@@ -41,6 +42,7 @@ impl GrepModule {
     pub fn new() -> Self {
         Self {
             settings: ToolModuleSettings {
+                programs: vec!["grep".to_string(), "egrep".to_string(), "fgrep".to_string()],
                 normalize: true,
                 action: "enrich".to_string(),
                 include_symbol: true,
@@ -64,6 +66,7 @@ impl GrepModule {
         let s = &raw.settings;
         Self {
             settings: ToolModuleSettings {
+                programs: programs_from_raw(raw, &["grep", "egrep", "fgrep"]),
                 normalize: s.get("normalize").and_then(|v| v.as_bool()).unwrap_or(true),
                 action: s
                     .get("action")
@@ -127,15 +130,12 @@ impl ToolModule for GrepModule {
     }
 
     fn matches(&self, inv: &ToolInvocation) -> bool {
-        match inv.surface {
-            crate::envelope::Surface::Shell => matches!(
-                program_of(&inv.argv).as_deref(),
-                Some("grep" | "egrep" | "fgrep")
-            ),
-            crate::envelope::Surface::Tool => {
-                matches!(inv.program.as_str(), "Grep" | "grep")
-            }
+        if inv.surface != crate::envelope::Surface::Shell {
+            return false;
         }
+        program_of(&inv.argv)
+            .map(|p| self.settings.programs.contains(&p))
+            .unwrap_or(false)
     }
 
     fn normalize(&self, inv: &ToolInvocation) -> anyhow::Result<Option<Normalized>> {
@@ -357,6 +357,30 @@ mod tests {
             "-n".to_string(),
             "foo".to_string()
         ]));
+    }
+
+    #[test]
+    fn programs_setting_controls_matching() {
+        use crate::envelope::Surface;
+
+        let mut raw = crate::config::ToolModuleRaw::default();
+        raw.settings
+            .insert("programs".into(), serde_json::json!(["egrep"]));
+        let module = GrepModule::from_raw(&raw);
+
+        let inv = |program: &str| ToolInvocation {
+            surface: Surface::Shell,
+            program: program.to_string(),
+            subcommand: None,
+            argv: vec![program.to_string(), "foo".to_string()],
+            tool_input: serde_json::Value::Null,
+            cwd: None,
+            workspace_root: None,
+            raw: Some(format!("{program} foo")),
+        };
+
+        assert!(module.matches(&inv("egrep")));
+        assert!(!module.matches(&inv("grep")));
     }
 
     #[test]

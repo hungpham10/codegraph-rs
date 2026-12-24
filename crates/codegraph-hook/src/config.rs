@@ -156,6 +156,21 @@ mod tests {
         assert!(modules.contains_key("find"));
         assert!(modules.contains_key("sed"));
         assert!(modules.contains_key("native-grep"));
+        assert!(modules.contains_key("read"));
+    }
+
+    #[test]
+    fn read_module_defaults() {
+        let modules = default_modules();
+        let read = modules.get("read").expect("read module");
+        assert_eq!(
+            read.settings.get("tools"),
+            Some(&serde_json::json!(["read_file", "Read"]))
+        );
+        assert_eq!(
+            read.settings.get("include_flow"),
+            Some(&serde_json::json!(false))
+        );
     }
 
     #[test]

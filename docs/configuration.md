@@ -212,7 +212,7 @@ Built-in ids:
 | extractor | `tree-sitter` (code), `docs`, `binary` |
 | flow | `symbolic` |
 | solver | `none`, `z3` |
-| tool | `grep`, `rg`, `find`, `sed`, `native-grep` |
+| tool | `grep`, `rg`, `find`, `sed`, `native-grep`, `read` |
 
 Tool modules (`kind = "tool"`) route agent search commands to the enrichment
 hook. They own no graph role; `[codegraph.*]` bindings are unnecessary. Tool
