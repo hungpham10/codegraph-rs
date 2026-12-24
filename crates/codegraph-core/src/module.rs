@@ -306,7 +306,7 @@ pub mod builtin {
     pub const EXTRACTORS: &[&str] = &["tree-sitter", "docs", "binary"];
     pub const FLOW: &[&str] = &["symbolic"];
     pub const SOLVERS: &[&str] = &["none", "z3"];
-    pub const TOOLS: &[&str] = &["grep", "rg", "find", "sed", "native-grep"];
+    pub const TOOLS: &[&str] = &["grep", "rg", "find", "sed", "native-grep", "read"];
 
     pub fn ids(kind: ModuleKind) -> &'static [&'static str] {
         match kind {

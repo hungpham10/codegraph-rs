@@ -374,3 +374,157 @@ fn posttooluse_semicolon_echo_produces_no_enrichment() {
     });
     assert!(run_hook(&root, &payload, false).trim().is_empty());
 }
+
+#[test]
+fn read_file_appends_symbol_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {\n    bar();\n}\n\nfn bar() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": content
+    });
+    let out = run_hook(&root, &payload, false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    // Real content stays first; the block only appends.
+    assert!(updated.starts_with(content), "{updated}");
+    assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
+    assert!(updated.contains("foo"), "{updated}");
+    assert!(updated.contains("bar"), "{updated}");
+}
+
+#[test]
+fn read_accepts_claude_file_path_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "cwd": root,
+        "tool_input": { "file_path": "a.rs" },
+        "tool_result": content
+    });
+    let out = run_hook(&root, &payload, false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
+}
+
+#[test]
+fn read_skips_non_code_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "# hello\nfoo\n";
+    std::fs::write(dir.path().join("notes.md"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "notes.md" },
+        "tool_result": content
+    });
+    assert!(
+        run_hook(&root, &payload, false).trim().is_empty(),
+        "non-code file should not enrich a read"
+    );
+}
+
+#[test]
+fn read_skips_stale_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.rs");
+    std::fs::write(&file, "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Edit after indexing → the stamp no longer matches.
+    std::fs::write(&file, "fn foo() { /* changed */ }\n").unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": "fn foo() { /* changed */ }"
+    });
+    assert!(run_hook(&root, &payload, false).trim().is_empty());
+}
+
+#[test]
+fn native_grep_disabled_by_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    std::fs::write(
+        dir.path().join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\n[modules.native-grep]\nkind = \"tool\"\nenabled = false\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Grep",
+        "cwd": root,
+        "tool_input": { "pattern": "foo", "path": "a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}"
+    });
+    assert!(
+        run_hook(&root, &payload, false).trim().is_empty(),
+        "native-grep enabled=false should suppress native enrichment"
+    );
+}
+
+#[test]
+fn grep_programs_setting_limits_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    std::fs::write(
+        dir.path().join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\n[modules.grep.settings]\nprograms = [\"egrep\"]\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let grep = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep foo src/" }
+    });
+    assert!(
+        run_hook(&root, &grep, false).trim().is_empty(),
+        "grep is not in programs and should not normalize"
+    );
+
+    let egrep = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "egrep foo src/" }
+    });
+    let out = run_hook(&root, &egrep, false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("updated command");
+    assert!(cmd.contains("--color=never"), "{cmd}");
+}

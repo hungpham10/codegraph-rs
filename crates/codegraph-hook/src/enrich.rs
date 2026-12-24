@@ -237,7 +237,7 @@ async fn nearest_preceding_symbol(api: &GraphApi, file: &str, line: u32) -> Opti
 
 /// Render a FlowResult into a compact one-line summary. Chain descriptions can
 /// contain multi-line source snippets; keep the first line of each step.
-fn render_flow(flow: &FlowResult, max_steps: usize) -> String {
+pub(crate) fn render_flow(flow: &FlowResult, max_steps: usize) -> String {
     let parts: Vec<String> = flow
         .chain_desc
         .iter()
@@ -255,7 +255,7 @@ fn render_flow(flow: &FlowResult, max_steps: usize) -> String {
 }
 
 /// Strip the workspace root from an absolute symbol path.
-fn relativize_path(file: &str, root: Option<&Utf8PathBuf>) -> String {
+pub(crate) fn relativize_path(file: &str, root: Option<&Utf8PathBuf>) -> String {
     let p = camino::Utf8Path::new(file);
     if let Some(r) = root {
         if let Ok(rel) = p.strip_prefix(r) {

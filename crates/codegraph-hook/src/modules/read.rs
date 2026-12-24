@@ -1,0 +1,309 @@
+//! `read_file` / `Read` tool module.
+//!
+//! A file read has no line anchors, so enrichment is a file-level summary: the
+//! symbols defined in the file plus their call-graph context. The real file
+//! content is always the body; the block is appended after it.
+
+use codegraph_api::GraphApi;
+
+use crate::config::ToolModuleRaw;
+use crate::enrich::{relativize_path, render_flow, resolve_file_path, EnrichedSymbol, Enrichment};
+use crate::modules::{tools_from_raw, Normalized, ToolInvocation, ToolModule};
+use crate::render::render_block;
+use std::collections::BTreeMap;
+
+/// Input keys that carry the target file path, most specific first.
+const PATH_KEYS: &[&str] = &["target_file", "file_path", "filePath", "path", "file"];
+
+/// `read_file` / `Read`.
+pub struct ReadModule {
+    settings: ReadSettings,
+}
+
+#[derive(Debug, Clone)]
+struct ReadSettings {
+    tools: Vec<String>,
+    action: String,
+    include_symbol: bool,
+    include_callers: bool,
+    callers_depth: usize,
+    include_callees: bool,
+    include_flow: bool,
+    format: String,
+    max_symbols: usize,
+    max_callers: usize,
+    max_callees: usize,
+    max_flow_steps: usize,
+    code_files_only: bool,
+}
+
+impl ReadModule {
+    pub fn new() -> Self {
+        Self {
+            settings: ReadSettings {
+                tools: default_tools(),
+                action: "enrich".to_string(),
+                include_symbol: true,
+                include_callers: true,
+                callers_depth: 1,
+                include_callees: true,
+                include_flow: false,
+                format: "block".to_string(),
+                max_symbols: 12,
+                max_callers: 5,
+                max_callees: 5,
+                max_flow_steps: 10,
+                code_files_only: true,
+            },
+        }
+    }
+
+    pub fn from_raw(raw: &ToolModuleRaw) -> Self {
+        let s = &raw.settings;
+        Self {
+            settings: ReadSettings {
+                tools: tools_from_raw(raw, &default_tools()),
+                action: s
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("enrich")
+                    .to_string(),
+                include_symbol: s
+                    .get("include_symbol")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                include_callers: s
+                    .get("include_callers")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                callers_depth: s.get("callers_depth").and_then(|v| v.as_i64()).unwrap_or(1)
+                    as usize,
+                include_callees: s
+                    .get("include_callees")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                include_flow: s
+                    .get("include_flow")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                format: s
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("block")
+                    .to_string(),
+                max_symbols: s.get("max_symbols").and_then(|v| v.as_i64()).unwrap_or(12) as usize,
+                max_callers: s.get("max_callers").and_then(|v| v.as_i64()).unwrap_or(5) as usize,
+                max_callees: s.get("max_callees").and_then(|v| v.as_i64()).unwrap_or(5) as usize,
+                max_flow_steps: s
+                    .get("max_flow_steps")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(10) as usize,
+                code_files_only: s
+                    .get("code_files_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            },
+        }
+    }
+}
+
+impl Default for ReadModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn default_tools() -> Vec<String> {
+    vec!["read_file".to_string(), "Read".to_string()]
+}
+
+impl ToolModule for ReadModule {
+    fn id(&self) -> &str {
+        "read"
+    }
+
+    fn matches(&self, inv: &ToolInvocation) -> bool {
+        inv.surface == crate::envelope::Surface::Tool
+            && self.settings.tools.iter().any(|t| t == &inv.program)
+    }
+
+    fn normalize(&self, _inv: &ToolInvocation) -> anyhow::Result<Option<Normalized>> {
+        Ok(None)
+    }
+
+    async fn enrich(
+        &self,
+        api: &GraphApi,
+        inv: &ToolInvocation,
+        _output: &str,
+    ) -> anyhow::Result<Option<Enrichment>> {
+        if self.settings.action != "enrich" || self.settings.format == "off" {
+            return Ok(None);
+        }
+        let Some(path) = read_path(inv) else {
+            return Ok(None);
+        };
+        let norm = resolve_file_path(&path, inv);
+        if norm.is_empty() {
+            return Ok(None);
+        }
+
+        // Gate: only files present in the graph are worth summarizing.
+        if self.settings.code_files_only && api.file_at(&norm).await.is_none() {
+            return Ok(None);
+        }
+
+        let symbols = api.symbols_in_file(&norm, self.settings.max_symbols).await;
+        if symbols.is_empty() {
+            return Ok(None);
+        }
+
+        let mut by_symbol: BTreeMap<String, Vec<EnrichedSymbol>> = BTreeMap::new();
+        for sym in symbols.iter().take(self.settings.max_symbols) {
+            let mut enriched = EnrichedSymbol {
+                symbol: Some(sym.clone()),
+                file: norm.clone(),
+                line: sym.line,
+                end_line: sym.end_line,
+                show_symbol: self.settings.include_symbol,
+                file_only: false,
+                callers: Vec::new(),
+                callees: Vec::new(),
+                flow: None,
+                referenced: None,
+                explain: Vec::new(),
+            };
+
+            if self.settings.include_callers {
+                let callers = api
+                    .callers(sym.id, self.settings.callers_depth as u32)
+                    .await
+                    .unwrap_or_default();
+                enriched.callers = callers
+                    .into_iter()
+                    .take(self.settings.max_callers)
+                    .map(|mut c| {
+                        c.file = relativize_path(&c.file, inv.root());
+                        c
+                    })
+                    .collect();
+            }
+            if self.settings.include_callees {
+                let callees = api.callees(sym.id).await.unwrap_or_default();
+                enriched.callees = callees
+                    .into_iter()
+                    .take(self.settings.max_callees)
+                    .map(|mut c| {
+                        c.file = relativize_path(&c.file, inv.root());
+                        c
+                    })
+                    .collect();
+            }
+            if self.settings.include_flow {
+                enriched.flow = api.flow(sym.id).await.ok().and_then(|f| {
+                    let text = render_flow(&f, self.settings.max_flow_steps);
+                    (!text.is_empty()).then_some(text)
+                });
+            }
+
+            // Line-prefixed key keeps the block in source order.
+            by_symbol.insert(format!("{:08}:{}", sym.line, sym.name), vec![enriched]);
+        }
+
+        if by_symbol.is_empty() {
+            return Ok(None);
+        }
+        let block = render_block(&by_symbol, &self.settings.format);
+        if block.is_empty() {
+            return Ok(None);
+        }
+        let json = if self.settings.format == "json" {
+            Some(serde_json::to_value(&by_symbol)?)
+        } else {
+            None
+        };
+        Ok(Some(Enrichment {
+            block: Some(block),
+            json,
+            explain: vec![format!(
+                "read module: summarized {} symbols in {norm}",
+                by_symbol.len()
+            )],
+        }))
+    }
+}
+
+/// Target file path from a `read_file` / `Read` tool input.
+fn read_path(inv: &ToolInvocation) -> Option<String> {
+    let obj = inv.tool_input.as_object()?;
+    for key in PATH_KEYS {
+        if let Some(v) = obj.get(*key).and_then(|v| v.as_str()) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::Surface;
+
+    fn tool_inv(input: serde_json::Value) -> ToolInvocation {
+        ToolInvocation {
+            surface: Surface::Tool,
+            program: "read_file".to_string(),
+            subcommand: None,
+            argv: Vec::new(),
+            tool_input: input,
+            cwd: None,
+            workspace_root: None,
+            raw: None,
+        }
+    }
+
+    #[test]
+    fn matches_read_tools_only() {
+        let m = ReadModule::new();
+        assert!(m.matches(&tool_inv(serde_json::json!({ "target_file": "a.rs" }))));
+
+        let mut claude = tool_inv(serde_json::json!({ "file_path": "a.rs" }));
+        claude.program = "Read".to_string();
+        assert!(m.matches(&claude));
+
+        let mut other = tool_inv(serde_json::json!({ "path": "a.rs" }));
+        other.program = "Grep".to_string();
+        assert!(!m.matches(&other));
+
+        let mut shell = tool_inv(serde_json::json!({ "path": "a.rs" }));
+        shell.surface = Surface::Shell;
+        assert!(!m.matches(&shell));
+    }
+
+    #[test]
+    fn extracts_path_from_known_keys() {
+        assert_eq!(
+            read_path(&tool_inv(serde_json::json!({ "target_file": "src/a.rs" }))).as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            read_path(&tool_inv(serde_json::json!({ "file_path": "src/b.rs" }))).as_deref(),
+            Some("src/b.rs")
+        );
+        assert_eq!(
+            read_path(&tool_inv(serde_json::json!({ "path": "src/c.rs" }))).as_deref(),
+            Some("src/c.rs")
+        );
+        assert!(read_path(&tool_inv(serde_json::json!({ "pattern": "foo" }))).is_none());
+    }
+
+    #[test]
+    fn default_settings_are_cheap() {
+        let m = ReadModule::new();
+        assert!(!m.settings.include_flow);
+        assert_eq!(m.settings.max_symbols, 12);
+        assert_eq!(m.settings.max_callers, 5);
+    }
+}

@@ -5,6 +5,8 @@
 
 pub mod find;
 pub mod grep;
+pub mod native_grep;
+pub mod read;
 pub mod rg;
 pub mod sed;
 
@@ -18,8 +20,13 @@ use crate::envelope::{HookPayload, Surface};
 use crate::shell::{lex, ParsedCommand};
 pub use find::FindModule;
 pub use grep::GrepModule;
+pub use native_grep::NativeGrepModule;
+pub use read::ReadModule;
 pub use rg::RgModule;
 pub use sed::SedModule;
+
+/// Number of routable modules; sizes the `disabled` table.
+const MODULE_COUNT: usize = 6;
 
 /// Which module matched an invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +35,8 @@ pub enum MatchedModule {
     Rg,
     Find,
     Sed,
+    Read,
+    NativeGrep,
 }
 
 impl MatchedModule {
@@ -38,6 +47,8 @@ impl MatchedModule {
             MatchedModule::Rg => 1,
             MatchedModule::Find => 2,
             MatchedModule::Sed => 3,
+            MatchedModule::Read => 4,
+            MatchedModule::NativeGrep => 5,
         }
     }
 
@@ -48,8 +59,52 @@ impl MatchedModule {
             "rg" => Some(MatchedModule::Rg),
             "find" => Some(MatchedModule::Find),
             "sed" => Some(MatchedModule::Sed),
+            "read" => Some(MatchedModule::Read),
+            "native-grep" => Some(MatchedModule::NativeGrep),
             _ => None,
         }
+    }
+}
+
+/// `programs` setting for shell modules, lowercased. Falls back to `default`
+/// when absent or empty.
+pub(crate) fn programs_from_raw(raw: &ToolModuleRaw, default: &[&str]) -> Vec<String> {
+    let configured = raw
+        .settings
+        .get("programs")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if configured.is_empty() {
+        default.iter().map(|s| s.to_string()).collect()
+    } else {
+        configured
+    }
+}
+
+/// `tools` setting for native modules, case-sensitive (tool names are exact).
+/// Falls back to `default` when absent or empty.
+pub(crate) fn tools_from_raw(raw: &ToolModuleRaw, default: &[String]) -> Vec<String> {
+    let configured = raw
+        .settings
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if configured.is_empty() {
+        default.to_vec()
+    } else {
+        configured
     }
 }
 
@@ -170,8 +225,10 @@ pub struct ModuleHost {
     pub rg: RgModule,
     pub find: FindModule,
     pub sed: SedModule,
+    pub read: ReadModule,
+    pub native_grep: NativeGrepModule,
     /// Indexed by `MatchedModule::index`; disabled modules never route.
-    disabled: [bool; 4],
+    disabled: [bool; MODULE_COUNT],
 }
 
 impl ModuleHost {
@@ -181,7 +238,9 @@ impl ModuleHost {
             rg: RgModule::new(),
             find: FindModule::new(),
             sed: SedModule::new(),
-            disabled: [false; 4],
+            read: ReadModule::new(),
+            native_grep: NativeGrepModule::new(),
+            disabled: [false; MODULE_COUNT],
         }
     }
 
@@ -197,11 +256,47 @@ impl ModuleHost {
             (MatchedModule::Rg, self.rg.matches(inv)),
             (MatchedModule::Find, self.find.matches(inv)),
             (MatchedModule::Sed, self.sed.matches(inv)),
+            (MatchedModule::Read, self.read.matches(inv)),
+            (MatchedModule::NativeGrep, self.native_grep.matches(inv)),
         ];
         candidates
             .into_iter()
             .find(|(module, matched)| *matched && !self.disabled[module.index()])
             .map(|(module, _)| module)
+    }
+
+    /// Normalize through the named module.
+    pub fn normalize(
+        &self,
+        module: MatchedModule,
+        inv: &ToolInvocation,
+    ) -> anyhow::Result<Option<Normalized>> {
+        match module {
+            MatchedModule::Grep => self.grep.normalize(inv),
+            MatchedModule::Rg => self.rg.normalize(inv),
+            MatchedModule::Find => self.find.normalize(inv),
+            MatchedModule::Sed => self.sed.normalize(inv),
+            MatchedModule::Read => self.read.normalize(inv),
+            MatchedModule::NativeGrep => self.native_grep.normalize(inv),
+        }
+    }
+
+    /// Enrich through the named module.
+    pub async fn enrich_module(
+        &self,
+        module: MatchedModule,
+        api: &GraphApi,
+        inv: &ToolInvocation,
+        output: &str,
+    ) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
+        match module {
+            MatchedModule::Grep => self.grep.enrich(api, inv, output).await,
+            MatchedModule::Rg => self.rg.enrich(api, inv, output).await,
+            MatchedModule::Find => self.find.enrich(api, inv, output).await,
+            MatchedModule::Sed => self.sed.enrich(api, inv, output).await,
+            MatchedModule::Read => self.read.enrich(api, inv, output).await,
+            MatchedModule::NativeGrep => self.native_grep.enrich(api, inv, output).await,
+        }
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -210,6 +305,8 @@ impl ModuleHost {
             self.rg.id().to_string(),
             self.find.id().to_string(),
             self.sed.id().to_string(),
+            self.read.id().to_string(),
+            self.native_grep.id().to_string(),
         ]
     }
 
@@ -223,6 +320,8 @@ impl ModuleHost {
             MatchedModule::Rg => self.rg = RgModule::from_raw(raw),
             MatchedModule::Find => self.find = FindModule::from_raw(raw),
             MatchedModule::Sed => self.sed = SedModule::from_raw(raw),
+            MatchedModule::Read => self.read = ReadModule::from_raw(raw),
+            MatchedModule::NativeGrep => self.native_grep = NativeGrepModule::from_raw(raw),
         }
     }
 }
@@ -334,5 +433,66 @@ mod tests {
         host.apply_settings("rg", &raw(Some(true)));
 
         assert_eq!(host.route(&shell(&["rg", "foo"])), Some(MatchedModule::Rg));
+    }
+
+    fn tool(name: &str) -> ToolInvocation {
+        ToolInvocation {
+            surface: Surface::Tool,
+            program: name.to_string(),
+            subcommand: None,
+            argv: Vec::new(),
+            tool_input: serde_json::json!({ "target_file": "a.rs" }),
+            cwd: None,
+            workspace_root: None,
+            raw: None,
+        }
+    }
+
+    #[test]
+    fn read_and_native_grep_route_on_tool_surface() {
+        let host = ModuleHost::new();
+        assert_eq!(host.route(&tool("read_file")), Some(MatchedModule::Read));
+        assert_eq!(host.route(&tool("Read")), Some(MatchedModule::Read));
+        assert_eq!(host.route(&tool("Grep")), Some(MatchedModule::NativeGrep));
+        assert_eq!(host.route(&tool("unknown")), None);
+    }
+
+    #[test]
+    fn shell_grep_no_longer_routes_native_surface() {
+        let host = ModuleHost::new();
+        assert_eq!(
+            host.route(&shell(&["grep", "foo"])),
+            Some(MatchedModule::Grep)
+        );
+    }
+
+    #[test]
+    fn disabling_native_grep_keeps_shell_grep() {
+        let mut host = ModuleHost::new();
+        host.apply_settings("native-grep", &raw(Some(false)));
+
+        assert_eq!(host.route(&tool("Grep")), None);
+        assert_eq!(
+            host.route(&shell(&["grep", "foo"])),
+            Some(MatchedModule::Grep)
+        );
+    }
+
+    #[test]
+    fn disabling_read_does_not_affect_grep() {
+        let mut host = ModuleHost::new();
+        host.apply_settings("read", &raw(Some(false)));
+
+        assert_eq!(host.route(&tool("read_file")), None);
+        assert_eq!(host.route(&tool("Grep")), Some(MatchedModule::NativeGrep));
+    }
+
+    #[test]
+    fn host_lists_all_six_modules() {
+        let host = ModuleHost::new();
+        let ids = host.ids();
+        for id in ["grep", "rg", "find", "sed", "read", "native-grep"] {
+            assert!(ids.iter().any(|i| i == id), "missing {id} in {ids:?}");
+        }
     }
 }
