@@ -9,9 +9,11 @@ fn hook_bin() -> &'static str {
     env!("CARGO_BIN_EXE_codegraph")
 }
 
-fn run_hook(dir: &Path, payload: &Value, explain: bool) -> String {
+fn run_hook(dir: &Path, payload: &Value, agent: &str, explain: bool) -> String {
     let mut cmd = Command::new(hook_bin());
     cmd.arg("hook")
+        .arg("--agent")
+        .arg(agent)
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -52,7 +54,7 @@ fn pretooluse_normalizes_grep() {
         "cwd": root,
         "tool_input": { "command": "grep foo src/" }
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
         .as_str()
@@ -77,7 +79,7 @@ fn pretooluse_passes_through_unrelated_commands() {
         "cwd": root,
         "tool_input": { "command": "sed -i 's/a/b/' file.txt" }
     });
-    assert!(run_hook(&root, &payload, false).trim().is_empty());
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
 #[test]
@@ -98,7 +100,7 @@ fn posttooluse_enriches_real_grep_output() {
         "tool_input": { "command": "grep -nH foo a.rs" },
         "tool_result": "a.rs:1:fn foo() {"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -127,7 +129,7 @@ fn posttooluse_skips_stale_index() {
         "tool_input": { "command": "grep -nH foo a.rs" },
         "tool_result": "a.rs:1:fn foo() { /* changed */ }"
     });
-    assert!(run_hook(&root, &payload, false).trim().is_empty());
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
 #[test]
@@ -141,7 +143,7 @@ fn native_grep_normalizes_input() {
         "cwd": root,
         "tool_input": { "pattern": "foo", "path": "a.rs" }
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let input = &v["hookSpecificOutput"]["updatedInput"];
     assert_eq!(input["output_mode"], "content");
@@ -166,7 +168,7 @@ fn native_grep_enriches_result() {
         "tool_input": { "pattern": "foo", "path": "a.rs" },
         "tool_result": "a.rs:1:fn foo() {"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -193,7 +195,7 @@ fn find_enriches_source_files() {
         "tool_input": { "command": "find . -name 'a.rs'" },
         "tool_result": "./a.rs"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -214,7 +216,7 @@ fn find_exec_passes_through() {
         "tool_input": { "command": "find . -name 'a.rs' -exec cat {} +" },
         "tool_result": "fn foo() {}"
     });
-    assert!(run_hook(&root, &payload, false).trim().is_empty());
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
 #[test]
@@ -235,7 +237,7 @@ fn sed_enriches_read_only_range() {
         "tool_input": { "command": "sed -n '1p' a.rs" },
         "tool_result": "fn foo() {"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -256,7 +258,7 @@ fn sed_in_place_passes_through() {
         "tool_input": { "command": "sed -i 's/a/b/' a.rs" },
         "tool_result": ""
     });
-    assert!(run_hook(&root, &payload, false).trim().is_empty());
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
 #[test]
@@ -273,7 +275,7 @@ fn posttooluse_skips_non_code_file() {
         "tool_input": { "command": "grep -n foo notes.md" },
         "tool_result": "notes.md:2:foo\n"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     assert!(
         out.trim().is_empty(),
         "non-code file should not enrich: {out}"
@@ -298,7 +300,7 @@ fn posttooluse_enriches_top_level_const() {
         "tool_input": { "command": "grep -n const a.rs" },
         "tool_result": "a.rs:1:const FOO: u32 = 42;\n"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -326,7 +328,7 @@ fn posttooluse_ambiguous_suffix_passes_through() {
         "tool_input": { "command": "grep -n fn mod.rs" },
         "tool_result": "mod.rs:1:fn foo() {}\n"
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     assert!(
         out.trim().is_empty(),
         "ambiguous suffix should not enrich: {out}"
@@ -345,7 +347,7 @@ fn pretooluse_normalizes_compound_cd_grep() {
         "cwd": root,
         "tool_input": { "command": "cd src && grep -n foo ." }
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
         .as_str()
@@ -372,7 +374,7 @@ fn posttooluse_semicolon_echo_produces_no_enrichment() {
         "tool_input": { "command": "grep foo; echo done" },
         "tool_result": "done\n"
     });
-    assert!(run_hook(&root, &payload, false).trim().is_empty());
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
 #[test]
@@ -390,7 +392,7 @@ fn read_file_appends_symbol_summary() {
         "tool_input": { "target_file": "a.rs" },
         "tool_result": content
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -417,7 +419,7 @@ fn read_accepts_claude_file_path_key() {
         "tool_input": { "file_path": "a.rs" },
         "tool_result": content
     });
-    let out = run_hook(&root, &payload, false);
+    let out = run_hook(&root, &payload, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let updated = v["hookSpecificOutput"]["updatedToolOutput"]
         .as_str()
@@ -441,7 +443,7 @@ fn read_skips_non_code_file() {
         "tool_result": content
     });
     assert!(
-        run_hook(&root, &payload, false).trim().is_empty(),
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
         "non-code file should not enrich a read"
     );
 }
@@ -464,7 +466,106 @@ fn read_skips_stale_index() {
         "tool_input": { "target_file": "a.rs" },
         "tool_result": "fn foo() { /* changed */ }"
     });
-    assert!(run_hook(&root, &payload, false).trim().is_empty());
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
+}
+
+#[test]
+fn grok_read_sends_additional_context_not_updated_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {\n    bar();\n}\n\nfn bar() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Grok sends toolResult as an object (camelCase keys).
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "toolName": "Read",
+        "toolInput": { "filePath": "a.rs" },
+        "toolResult": {
+            "type": "Read",
+            "filePath": "a.rs",
+            "content": content,
+        },
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let hso = v["hookSpecificOutput"]
+        .as_object()
+        .expect("hookSpecificOutput");
+
+    // Grok Read must not get updatedToolOutput — the enrichment goes to
+    // additionalContext instead so Grok's object schema stays valid.
+    assert!(!hso.contains_key("updatedToolOutput"), "{out}");
+    let ctx = hso
+        .get("additionalContext")
+        .and_then(|v| v.as_str())
+        .expect("additionalContext for grok Read: {out}");
+    assert!(ctx.contains("-- codegraph enrichment --"), "{ctx}");
+    assert!(ctx.contains("foo"), "{ctx}");
+    assert!(ctx.contains("bar"), "{ctx}");
+}
+
+#[test]
+fn grok_read_truncated_sends_additional_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "toolName": "Read",
+        "toolInput": { "filePath": "a.rs" },
+        "toolResult": {
+            "type": "Read",
+            "filePath": "a.rs",
+            "content": content,
+        },
+        "toolResultTruncated": true,
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let hso = v["hookSpecificOutput"]
+        .as_object()
+        .expect("hookSpecificOutput");
+    let ctx = hso
+        .get("additionalContext")
+        .and_then(|v| v.as_str())
+        .expect("additionalContext for truncated grok Read: {out}");
+    assert!(ctx.contains("-- codegraph enrichment --"), "{ctx}");
+    assert!(!hso.contains_key("updatedToolOutput"), "{out}");
+}
+
+#[test]
+fn grok_grep_still_uses_updated_output() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": { "type": "Bash", "exit_code": 0, "output_for_prompt": "a.rs:1:fn foo() {" },
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = &v["hookSpecificOutput"]["updatedToolOutput"];
+    assert_eq!(updated["type"].as_str(), Some("Bash"), "{updated}");
+    let prompt = updated["output_for_prompt"]
+        .as_str()
+        .expect("output_for_prompt for grok grep: {updated}");
+    assert!(prompt.starts_with("a.rs:1:fn foo() {"), "{prompt}");
+    assert!(prompt.contains("-- codegraph enrichment --"), "{prompt}");
+    assert!(prompt.contains("bar"), "{prompt}");
 }
 
 #[test]
@@ -488,7 +589,7 @@ fn native_grep_disabled_by_config() {
         "tool_result": "a.rs:1:fn foo() {}"
     });
     assert!(
-        run_hook(&root, &payload, false).trim().is_empty(),
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
         "native-grep enabled=false should suppress native enrichment"
     );
 }
@@ -511,7 +612,7 @@ fn grep_programs_setting_limits_routing() {
         "tool_input": { "command": "grep foo src/" }
     });
     assert!(
-        run_hook(&root, &grep, false).trim().is_empty(),
+        run_hook(&root, &grep, "claude", false).trim().is_empty(),
         "grep is not in programs and should not normalize"
     );
 
@@ -521,7 +622,7 @@ fn grep_programs_setting_limits_routing() {
         "cwd": root,
         "tool_input": { "command": "egrep foo src/" }
     });
-    let out = run_hook(&root, &egrep, false);
+    let out = run_hook(&root, &egrep, "claude", false);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
         .as_str()
