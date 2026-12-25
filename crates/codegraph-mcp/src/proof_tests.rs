@@ -592,7 +592,7 @@ async fn proof_spec_report_present_without_solver() {
 #[tokio::test]
 async fn proof_refuted_spec_carries_structural_replay() {
     let (api, _dir, root) = api_with_call().await;
-    write_proof_config(&root, "[proof]\nsolver = \"z3\"\n");
+    write_proof_config(&root, "[proof]\nsolver = \"z3\"\nreplay_mode = \"off\"\n");
     let out = proof_with(&api, &root, refuted_spec_args()).await;
     assert_eq!(out["spec"]["status"], "refuted");
 
@@ -1020,11 +1020,12 @@ async fn replay_mode_off_leaves_output_unchanged() {
     assert_eq!(replay_of(&out).status, ReplayStatus::StructuralOnly);
 }
 
-/// End-to-end: with `[proof] replay_mode` absent (default off), a refuted
-/// spec outcome stays `structural_only` and carries no evidence keys.
+/// End-to-end: with `[proof] replay_mode` absent (default auto), a refuted
+/// spec outcome runs policy replay and reports `not_attempted` because the
+/// fixture has no configured mocks.
 #[cfg(feature = "solver-z3")]
 #[tokio::test]
-async fn proof_replay_mode_absent_stays_structural_only() {
+async fn proof_replay_mode_absent_defaults_to_auto() {
     let (api, _dir, root) = api_with_call().await;
     write_proof_config(&root, "[proof]\nsolver = \"z3\"\n");
     let out = proof_with(&api, &root, refuted_spec_args()).await;
@@ -1034,7 +1035,7 @@ async fn proof_replay_mode_absent_stays_structural_only() {
         .iter()
         .find(|o| o["status"] == "refuted")
         .expect("refuted outcome");
-    assert_eq!(refuted["replay"]["status"], "structural_only");
+    assert_eq!(refuted["replay"]["status"], "not_attempted");
     assert!(refuted["replay"].get("evidence").is_none());
 }
 
