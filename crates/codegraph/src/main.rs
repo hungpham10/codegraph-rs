@@ -2235,7 +2235,7 @@ async fn cmd_hook_stop(
         .join(format!("sessions/{session_id}.files"));
     let Ok(edited) = std::fs::read_to_string(&session_file) else {
         if explain {
-            eprintln!("codegraph hook: no edited-file record for session {session_id} — allow");
+            eprintln!("codegraph hook: no edited-file record for current session — allow");
         }
         return Ok(());
     };
