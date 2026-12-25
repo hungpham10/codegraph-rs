@@ -201,6 +201,7 @@ pub(crate) enum ClauseItem {
     Ensures(Expr),
     Invariant(LoopClause),
     Decreases(LoopClause),
+    CoverageOnly,
 }
 
 /// Build a loop clause, rejecting an index that does not fit `u32`.
@@ -360,7 +361,7 @@ mod tests {
         .expect("parses");
         assert_eq!(file.contracts.len(), 1);
         let contract = &file.contracts[0];
-        assert_eq!(contract.name, "process_order");
+        assert_eq!(contract.target.name(), "process_order");
         assert_eq!(contract.requires.len(), 1);
         assert_eq!(contract.ensures.len(), 1, "`;` is optional before `}}`");
         assert_eq!(contract.invariants.len(), 1);
@@ -370,9 +371,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_coverage_only_contract() {
+        let file = parse_file("fn f { coverage_only; }").expect("parses");
+        assert!(file.contracts[0].coverage_only);
+        assert!(file.contracts[0].requires.is_empty());
+        assert!(file.contracts[0].ensures.is_empty());
+    }
+
+    #[test]
     fn parses_empty_contract() {
         let file = parse_file("fn f { }").expect("parses");
-        assert_eq!(file.contracts[0].name, "f");
+        assert_eq!(file.contracts[0].target.name(), "f");
         assert!(file.contracts[0].requires.is_empty());
     }
 

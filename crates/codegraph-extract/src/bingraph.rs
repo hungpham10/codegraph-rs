@@ -920,6 +920,7 @@ mod tests {
             language: "binary".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         }
     }
 

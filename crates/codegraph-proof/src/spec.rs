@@ -368,6 +368,9 @@ impl Expr {
                 description: "quantified expression".into(),
             }),
             Expr::Phi(_) => None,
+            // `.len()` is modelled as an uninterpreted Int; other theory calls
+            // must have been expanded before reaching the solver.
+            Expr::Call { name, args } if args.is_empty() && name.ends_with(".len") => None,
             Expr::Call { .. } => Some(UnsupportedExpr {
                 reason: IncompletenessReason::UnsupportedQuantifier,
                 description: "call expression was not expanded".into(),

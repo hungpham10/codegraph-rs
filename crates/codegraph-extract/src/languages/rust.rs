@@ -32,13 +32,8 @@ pub static SPEC: LangSpec = LangSpec {
         ("function_signature_item", SymbolKind::Method),
     ],
     func_kinds: &["function_item"],
-    class_kinds: &[
-        "struct_item",
-        "enum_item",
-        "trait_item",
-        "impl_item",
-        "mod_item",
-    ],
+    class_kinds: &["struct_item", "enum_item", "trait_item", "impl_item"],
+    module_kinds: &["mod_item"],
     annotation_kinds: &["attribute"],
     calls: &[
         CallRule {

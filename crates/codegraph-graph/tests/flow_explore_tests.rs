@@ -31,6 +31,7 @@ fn sym(name: &str, id: u64) -> Symbol {
         end_line: 10,
         impl_trait: None,
         sig_key: None,
+        module_path: None,
         signature: None,
         doc: None,
         annotations: Vec::new(),

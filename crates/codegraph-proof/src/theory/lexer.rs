@@ -56,6 +56,10 @@ pub enum Token {
     Comma,
     #[token(":")]
     Colon,
+    #[token("::", priority = 2)]
+    PathSep,
+    #[token("as", priority = 3)]
+    As,
     #[token(";")]
     Semicolon,
     #[token("{")]
@@ -80,8 +84,12 @@ pub enum Token {
     Invariant,
     #[token("decreases", priority = 3)]
     Decreases,
+    #[token("coverage_only", priority = 3)]
+    CoverageOnly,
     #[token("ite", priority = 3)]
     Ite,
+    #[regex(r#""([^"\\]|\\.)*""#, |lex| Some(lex.slice()[1..lex.slice().len()-1].to_string()))]
+    Str(String),
     #[regex(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", |lex| Some(lex.slice().to_string()))]
     Ident(String),
     #[regex(r"[0-9]+", |lex| match lex.slice().parse::<i64>() {
@@ -105,6 +113,7 @@ impl Token {
             Token::Ensures => "ensures",
             Token::Invariant => "invariant",
             Token::Decreases => "decreases",
+            Token::CoverageOnly => "coverage_only",
             Token::Implication => "=>",
             Token::Or => "||",
             Token::And => "&&",
@@ -126,10 +135,12 @@ impl Token {
             Token::RParen => ")",
             Token::Comma => ",",
             Token::Colon => ":",
+            Token::PathSep => "::",
+            Token::As => "as",
             Token::Semicolon => ";",
             Token::LBrace => "{",
             Token::RBrace => "}",
-            Token::Int(_) | Token::Ident(_) => return None,
+            Token::Int(_) | Token::Ident(_) | Token::Str(_) => return None,
         })
     }
 }

@@ -25,6 +25,7 @@ fn symbol(id: u64, name: &str) -> Symbol {
         language: "rust".into(),
         impl_trait: None,
         sig_key: None,
+        module_path: None,
     }
 }
 

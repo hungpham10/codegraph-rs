@@ -47,7 +47,7 @@ fn good_fixture_lowers_to_a_spec() {
     );
 
     let contract = &file.contracts[0];
-    assert_eq!(contract.name, "countUp");
+    assert_eq!(contract.target.name(), "countUp");
 
     let spec = lower_contract(
         contract,
@@ -85,7 +85,7 @@ fn good_fixture_lowers_to_a_spec() {
 fn bad_fixture_lowers_to_a_refutable_invariant() {
     let file = codegraph_proof::theory::parse_file(&fixture("bad.theory")).expect("parses");
     let contract = &file.contracts[0];
-    assert_eq!(contract.name, "badContract");
+    assert_eq!(contract.target.name(), "badContract");
 
     let spec =
         lower_contract(contract, &chain(), &labels(), &params(&["i", "n"]), &[]).expect("lowers");

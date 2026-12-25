@@ -1,7 +1,18 @@
 /target
 **/*.rs.bk
 Cargo.lock.bak
-.codegraph/
+# CodeGraph per-project state. Keep generated index artifacts ignored, but allow
+# committing the human-editable parts:
+#   config.toml, policy.toml, rules/, packs/
+# The directory itself is kept (not ignored), so per-file re-includes below work.
+/.codegraph/*
+!/.codegraph/.gitignore
+!/.codegraph/config.toml
+!/.codegraph/policy.toml
+!/.codegraph/rules/
+!/.codegraph/rules/**
+!/.codegraph/packs/
+!/.codegraph/packs/**
 # Test fixtures exercise the real `.codegraph/policy.toml` lookup path.
 !crates/codegraph-lint/tests/fixtures/**/.codegraph/
 .DS_Store

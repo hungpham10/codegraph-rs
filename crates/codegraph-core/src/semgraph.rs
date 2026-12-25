@@ -563,6 +563,12 @@ pub struct Symbol {
     /// Go method-set matching so cả signature, không chỉ tên method.
     #[serde(default)]
     pub sig_key: Option<String>,
+    /// Đường dẫn module/không gian tên của symbol, ví dụ
+    /// `codegraph_lint::rhai::tests`, `ns`, `pkg`. Được extractor điền từ
+    /// scope stack (module được push cùng class/function); nếu chưa có, để
+    /// `None` và resolver fallback về file path.
+    #[serde(default)]
+    pub module_path: Option<String>,
 }
 
 /// Annotation (VD `@Override`, `@Cacheable`).

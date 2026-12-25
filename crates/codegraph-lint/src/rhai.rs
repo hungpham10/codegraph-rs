@@ -364,15 +364,21 @@ impl TypeDecls {
     }
 }
 
-/// Contract names declared in `[proof] theory_files`.
+/// Contract declarations declared in `[proof] theory_files`.
 ///
 /// Lets a rule ask "does this function have a spec" without parsing the theory
 /// files itself. Empty when no theory files are configured, which callers treat
 /// as "spec coverage is not being tracked" rather than "nothing is specified".
 #[derive(Default)]
 pub(crate) struct SpecDecls {
-    names: std::collections::HashSet<String>,
+    decls: Vec<SpecDecl>,
     configured: bool,
+}
+
+struct SpecDecl {
+    target: codegraph_proof::contract::ContractTarget,
+    signature: Option<String>,
+    summary: codegraph_proof::ContractSummary,
 }
 
 impl SpecDecls {
@@ -386,27 +392,119 @@ impl SpecDecls {
         let Some(files) = files.filter(|f| !f.is_empty()) else {
             return Self::default();
         };
-        let mut names = std::collections::HashSet::new();
+        let mut decls = Vec::new();
         for rel in &files {
             let path = root.join(rel);
             let Ok(source) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            // A parse error is surfaced by `codegraph lint check --spec`; here it
-            // must not turn every symbol into "uncovered".
             if let Ok(parsed) = codegraph_proof::theory::parse_file(&source) {
-                names.extend(parsed.contracts.into_iter().map(|c| c.name));
+                for c in parsed.contracts {
+                    decls.push(SpecDecl {
+                        target: c.target.clone(),
+                        signature: c.signature.clone(),
+                        summary: codegraph_proof::summarize(&c),
+                    });
+                }
             }
         }
         Self {
-            names,
+            decls,
             configured: true,
         }
     }
 
-    fn has_spec(&self, s: &Symbol) -> bool {
-        self.names.contains(&s.name)
+    fn matching(&self, s: &Symbol) -> Option<&SpecDecl> {
+        self.decls.iter().find(|d| target_matches(d, s))
     }
+
+    fn has_spec(&self, s: &Symbol) -> bool {
+        self.matching(s).is_some()
+    }
+
+    fn summary(&self, s: &Symbol) -> Option<&codegraph_proof::ContractSummary> {
+        self.matching(s).map(|d| &d.summary)
+    }
+}
+
+/// Match a contract target against a symbol using the same identity rules as
+/// `codegraph lint check --spec`: name, file anchor, module suffix, optional
+/// owner type, optional `sig_key` overload selector.
+fn target_matches(decl: &SpecDecl, s: &Symbol) -> bool {
+    let path = &decl.target.path;
+    if path.is_empty() || path.last().map(String::as_str) != Some(s.name.as_str()) {
+        return false;
+    }
+    if let Some(file) = &decl.target.file {
+        let rel = file.replace('\\', "/");
+        if !s.file.ends_with(&rel) {
+            return false;
+        }
+    }
+
+    let module_prefix_match = |prefix: &[&str]| -> bool {
+        s.module_path.as_deref().is_some_and(|mp| {
+            let comps: Vec<&str> = mp.split("::").collect();
+            comps.len() >= prefix.len() && comps[comps.len() - prefix.len()..] == prefix[..]
+        }) || {
+            let fm = file_module_path(&s.file);
+            let comps: Vec<&str> = fm.split("::").collect();
+            comps.len() >= prefix.len() && comps[comps.len() - prefix.len()..] == prefix[..]
+        }
+    };
+
+    // Module-only: path[:-1] is the module prefix.
+    let module_only: Vec<&str> = path[..path.len() - 1].iter().map(String::as_str).collect();
+    let path_ok = if module_prefix_match(&module_only) {
+        true
+    } else if path.len() >= 3 {
+        let module_prefix: Vec<&str> = path[..path.len() - 2].iter().map(String::as_str).collect();
+        if !module_prefix_match(&module_prefix) {
+            false
+        } else {
+            let owner = &path[path.len() - 2];
+            s.type_name.as_deref() == Some(owner.as_str())
+        }
+    } else {
+        false
+    };
+    if !path_ok {
+        return false;
+    }
+
+    if let Some(sig) = &decl.signature {
+        let want = sig.replace([' ', '\t', '\n', '\r'], "");
+        let have = s.sig_key.as_deref().unwrap_or("");
+        if want != have {
+            return false;
+        }
+    }
+    true
+}
+
+/// Đồ án module từ path file: `crates/codegraph-lint/src/rhai.rs` →
+/// `codegraph_lint::rhai`.
+fn file_module_path(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut parts: Vec<String> = Vec::new();
+    for seg in segments.iter().rev() {
+        if seg.is_empty()
+            || *seg == "src"
+            || *seg == "lib.rs"
+            || *seg == "main.rs"
+            || *seg == "mod.rs"
+        {
+            continue;
+        }
+        if parts.is_empty() {
+            let name = seg.trim_end_matches(".rs").replace('-', "_");
+            parts.push(name);
+        } else {
+            parts.push(seg.replace('-', "_"));
+        }
+    }
+    parts.reverse();
+    parts.join("::")
 }
 
 /// Build the `sym` map passed to `check` hooks. `pub(crate)` so tests can craft
@@ -449,16 +547,49 @@ pub(crate) fn symbol_map(s: &Symbol, root: &Path) -> Map {
     m
 }
 
-/// As `symbol_map`, plus two fields only the engine can answer:
-/// `type_file` (where a method's receiver type is declared) and `has_spec`
-/// (whether a contract names the symbol, when theory files are configured).
-fn symbol_map_in(s: &Symbol, root: &Path, decls: &TypeDecls, specs: &SpecDecls) -> Map {
+/// As `symbol_map`, plus fields only the engine can answer:
+/// `type_file` (where a method's receiver type is declared), `has_spec`
+/// (whether a contract names the symbol, when theory files are configured),
+/// `param_count` (non-self parameter count), and `has_loop` (whether the chain
+/// has a LOOP marker).
+fn symbol_map_in(
+    s: &Symbol,
+    root: &Path,
+    decls: &TypeDecls,
+    specs: &SpecDecls,
+    param_count: usize,
+    has_loop: bool,
+) -> Map {
     let mut m = symbol_map(s, root);
     if matches!(s.kind, SymbolKind::Method) {
         m.insert("type_file".into(), Dynamic::from(decls.type_file(s, root)));
     }
     if specs.configured && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
         m.insert("has_spec".into(), Dynamic::from(specs.has_spec(s)));
+        if let Some(summary) = specs.summary(s) {
+            m.insert("spec_clauses".into(), Dynamic::from(summary.clauses as i64));
+            m.insert(
+                "spec_requires".into(),
+                Dynamic::from(summary.requires as i64),
+            );
+            m.insert("spec_ensures".into(), Dynamic::from(summary.ensures as i64));
+            m.insert(
+                "spec_invariants".into(),
+                Dynamic::from(summary.invariants as i64),
+            );
+            m.insert("spec_all_true".into(), Dynamic::from(summary.all_true));
+            m.insert("spec_tautology".into(), Dynamic::from(summary.tautology));
+            m.insert(
+                "spec_contradictory".into(),
+                Dynamic::from(summary.contradictory_requires),
+            );
+            m.insert(
+                "spec_coverage_only".into(),
+                Dynamic::from(summary.coverage_only),
+            );
+        }
+        m.insert("param_count".into(), Dynamic::from(param_count as i64));
+        m.insert("has_loop".into(), Dynamic::from(has_loop));
     }
     m
 }
@@ -599,7 +730,17 @@ pub async fn run(
 
     if needs_all {
         for s in collect_symbols(index, RULE_SYMBOL_KINDS, scope, root) {
-            let sym = symbol_map_in(&s, root, &type_decls, &specs);
+            let param_count = index
+                .list_symbols_by_kind(SymbolKind::Parameter, 0, 0)
+                .0
+                .iter()
+                .filter(|p| p.scope_id == s.id && p.name != "self")
+                .count();
+            let has_loop = index
+                .flow(s.id)
+                .await
+                .is_ok_and(|f| f.chain.contains(&codegraph_core::MARKER_LOOP));
+            let sym = symbol_map_in(&s, root, &type_decls, &specs, param_count, has_loop);
             for inst in &insts {
                 if !inst.hooks.check || !in_scope(inst, &s, root) {
                     continue;
@@ -613,6 +754,16 @@ pub async fn run(
 
     if needs_calls || needs_flow {
         for s in collect_symbols(index, FN_KINDS, scope, root) {
+            let param_count = index
+                .list_symbols_by_kind(SymbolKind::Parameter, 0, 0)
+                .0
+                .iter()
+                .filter(|p| p.scope_id == s.id && p.name != "self")
+                .count();
+            let has_loop = index
+                .flow(s.id)
+                .await
+                .is_ok_and(|f| f.chain.contains(&codegraph_core::MARKER_LOOP));
             let mut callees: Option<Vec<Symbol>> = None;
             let mut callers: Option<Vec<Symbol>> = None;
             let mut markers: Option<Array> = None;
@@ -628,7 +779,7 @@ pub async fn run(
                         callers = Some(index.callers(s.id, 1).await.unwrap_or_default());
                     }
                     let args = (
-                        symbol_map_in(&s, root, &type_decls, &specs),
+                        symbol_map_in(&s, root, &type_decls, &specs, param_count, has_loop),
                         callee_maps(callees.as_ref().unwrap(), root),
                         callee_maps(callers.as_ref().unwrap(), root),
                     );
@@ -644,7 +795,7 @@ pub async fn run(
                         });
                     }
                     let args = (
-                        symbol_map_in(&s, root, &type_decls, &specs),
+                        symbol_map_in(&s, root, &type_decls, &specs, param_count, has_loop),
                         markers.clone().unwrap(),
                     );
                     if let Some(d) = lib.invoke(inst, CHECK_FLOW, &s.name, args) {
@@ -704,7 +855,7 @@ fn dir_context(
         by_file_maps.insert(
             rel,
             syms.iter()
-                .map(|s| Dynamic::from(symbol_map_in(s, root, decls, specs)))
+                .map(|s| Dynamic::from(symbol_map_in(s, root, decls, specs, 0, false)))
                 .collect(),
         );
     }
@@ -909,6 +1060,10 @@ pub fn builtin_scripts() -> &'static [(&'static str, &'static str)] {
             include_str!("../rules_builtin/proof.missing_spec.rhai"),
         ),
         (
+            crate::policy::RULE_VACUOUS_SPEC,
+            include_str!("../rules_builtin/proof.vacuous_spec.rhai"),
+        ),
+        (
             crate::policy::RULE_DENY_CALL,
             include_str!("../rules_builtin/security.deny_call.rhai"),
         ),
@@ -984,6 +1139,7 @@ mod tests {
             language: "rust".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         }
     }
 

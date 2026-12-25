@@ -1,0 +1,302 @@
+# CodeGraph project configuration
+#
+# Two layouts are supported:
+# - this one (flat sections: [storage], [proof], [docgraph], …), and
+# - `version = 2`, where each graph binds role modules:
+#     [modules.acme-pg]        kind = "storage"
+#     [codegraph.storage]      module = "acme-pg"
+#     [codegraph.flow]         solver = "z3"
+#     [docgraph.extractor]     module = "docs"
+# `codegraph init` rewrites a flat file as `version = 2` in place.
+# See https://github.com/Cleboost/codegraph-rs
+version = 2
+
+[codegraph.languages]
+# How to parse .h header files: "auto", "c", or "cpp".
+# "auto" detects C++ projects from .cpp/.hpp files and C++ syntax in headers.
+headers = "auto"
+# DSN override (mặc định dựng từ `type` + project path):
+#   sqlite → sqlite://<root>/.codegraph/db.sqlite
+#   lmdb   → lmdb://<root>/.codegraph/db.lmdb
+#   redis  → bắt buộc khai dsn, ví dụ redis://localhost:6379
+#   postgres/mysql → bắt buộc khai `dsns` (hoặc `dsn` nếu 1 shard), ví dụ:
+#     dsns = ["postgres://user:pass@db1:5432/codegraph", "postgres://user:pass@db2:5432/codegraph"]
+#     repo_id = 14028493579208694412   # sinh bởi `codegraph init` (partition key)
+# dsn = "sqlite:///tmp/codegraph.db"
+
+[codegraph.embedding]
+
+# Critical effect rules — matched before the built-in defaults (first match wins).
+# Rule có thể khai báo `effect`, `marker`, hoặc cả hai (≥1 trong hai).
+# call matchers: prefix / contains / exact.
+# effect: sql_query, sql_write, cache_read, cache_write, http_call, event_emit,
+#         file_read, file_write, log, panic (shadow default bằng "none").
+# marker: try_start, try_end, catch_start, throw, if_true, if_false, branch_end,
+#         break, continue, loop, loop_back, return.
+# label (optional): exception / nhánh — chỉ với throw | catch_start | if_true.
+# keep_call (optional): mặc định true cho throw, false cho các marker khác.
+# Ví dụ PostgreSQL-style exception engine:
+# [[effect_rules]]
+# call = { exact = "PG_TRY" }
+# marker = "try_start"
+# [[effect_rules]]
+# call = { exact = "PG_CATCH" }
+# marker = "catch_start"
+# [[effect_rules]]
+# call = { exact = "PG_END_TRY" }
+# marker = "try_end"
+# [[effect_rules]]
+# call = { contains = "ereport" }
+# effect = "panic"
+# marker = "throw"
+# Ví dụ macro if/else/endif tự chế:
+# [[effect_rules]]
+# call = { exact = "IF" }
+# marker = "if_true"
+# label = "..."
+# [[effect_rules]]
+# call = { exact = "ELSE" }
+# marker = "if_false"
+# [[effect_rules]]
+# call = { exact = "ENDIF" }
+# marker = "branch_end"
+# Ví dụ rule chỉ effect (như trước):
+# [[effect_rules]]
+# call = { prefix = "db." }
+# effect = "sql_query"
+
+# File-source filters — bảng `[source.<name>]`. Index code dùng section có
+# `kind = "code"` (mặc định). `include` với kind=code là **danh sách extension**
+# (không dấu chấm), `exclude` là **glob** trên path tương đối so với `root`.
+# Mặc định cả hai rỗng = index mọi file mà parser registry biết.
+# Bỏ comment header + các key cần dùng:
+# [source.repo]
+# kind = "code"
+# root = "."                  # quét thư mục con thay vì toàn project
+# include = ["rs", "go"]      # kind=code: chỉ các extension này
+# exclude = ["**/*_test.go", "vendor/**"]
+# respect_ignore = true       # tôn trọng .gitignore / .git/info/exclude
+# skip_hidden = true          # bỏ file/thư mục ẩn
+# ignore_filename = ".codegraphignore"
+
+# [attributes]
+# Shared, opaque values passed to every module (enterprise license keys, endpoints).
+# `$VAR` / `${VAR}` come from the environment; a missing variable is an error.
+# license_key = "$CODEGRAPH_LICENSE"
+# api_base = "https://internal.example/api"
+
+[codegraph.storage]
+module = "sqlite"
+
+[codegraph.flow]
+solver = "z3"
+
+[codegraph.flow.settings]
+# Proof theory files, relative to project root. Each `fn name { … }` contract
+# inside these files is the coverage base for the `proof.missing_spec` lint rule.
+theory_files = ["crates/codegraph-sboxes/contracts.theory"]
+# Sandbox replay for refuted spec obligations: off | policy | guided | auto.
+# `auto` = policy first (unsteered, configured mocks only), guided only on
+# mixed polarity (synthesizes zero mocks for missing callees). Replay only
+# runs for refuted obligations; each replay costs one JIT compile.
+replay_mode = "auto"
+
+[bingraph]
+# Semantic search (vector KNN/k-means) là OPT-IN — MẶC ĐỊNH TẮT.
+# Bỏ comment + set "fastembed" để bật vector search (cần compile `--features fastembed`
+# và tải model ONNX lúc chạy). Nếu tắt, semantic/hybrid search sẽ báo lỗi rõ ràng
+# (KHÔNG fallback silent sang lexical).
+# backend = "fastembed"
+# Model fastembed — alias thân thiện hoặc variant name, VD:
+#   bge-small-en-v1.5 (mặc định, 384-dim), bge-base-en-v1.5, bge-large-en-v1.5,
+#   all-minilm-l6-v2, all-mpnet-base-v2, nomic-embed-text-v1.5, multilingual-e5-small.
+# model = "bge-small-en-v1.5"
+# Thư mục cache model (global, chia sẻ mọi project) — pre-download bằng
+# `codegraph embed --model <x>` để chạy offline. Mặc định ~/.cache/codegraph/embeddings.
+# cache_dir = "~/.cache/codegraph/embeddings"
+# SQLite-only: dùng sqlite-vss (vector0/vss0) để KNN chạy HNSW ANN ngay trong
+# SQLite thay vì brute-force in-memory. Cần 2 file extension trong thư mục này
+# (tự build hoặc tải prebuilt). Có mặt → bật; thiếu → fallback brute-force.
+# vss_extension = "~/.cache/codegraph/embeddings/vss"
+# Execution provider cho ONNX Runtime (chỉ macOS, build `--features fastembed,apple-accel`):
+#   "cpu"     (mặc định)  → CPU + Accelerate/vecLib SIMD, mọi core
+#   "coreml"  → Core ML EP (Apple Neural Engine / GPU trên Apple Silicon)
+#   "metal"   → Metal EP (GPU)
+# Build thiếu `apple-accel`, hoặc platform khác macOS → bỏ qua, chạy CPU.
+# execution_provider = "cpu"
+
+[bingraph.binary]
+# Phân tích binary (ELF/Mach-O/PE) bằng radare2 — yêu cầu `r2` trong PATH.
+# `codegraph doctor` kiểm tra sự có mặt của r2.
+# enabled = true        # bỏ comment để bật
+# depth = "aaa"         # "aaa" (full) hoặc "fast" (af; aar; aac — nhanh hơn cho binary lớn)
+# cfg_markers = true    # xây marker IF/LOOP/SWITCH từ CFG của mỗi function
+# cache = true          # cache kết quả phân tích theo (path, mtime, size)
+
+# [bingraph]
+# Dataset riêng cho symbol binary (mặc định .codegraph/binary.sqlite) — tool
+# callees/callers/flow route symbol binary sang dataset này theo khoảng id
+# `bin_base`. KHÔNG đặt bin_base chồng lên dải docs (1e9/3e9) hoặc dải code
+# index (< 1e9); đổi bin_base giữa chừng cần re-index binary.
+# enabled = true
+# bin_base = 2_000_000_000          # base id symbol binary (mặc định 2e9)
+#
+# Storage — mặc định dataset RIÊNG cùng backend kind của [storage].
+# [bingraph.storage]
+# type = "sqlite"
+# dsn = "sqlite:///tmp/binary.db"
+
+# [jev]
+# Rerank ngữ nghĩa bằng Jev (TypeSafe SystemOne) cho `codegraph_context`,
+# `codegraph_search_symbol` và các tool `codegraph_graphdoc_search*`.
+# OPT-IN: cần `enabled = true` + token trong env (`api_key_env`).
+# [jev]
+# enabled = true
+# endpoint = "https://opencode.ai/zen/v1/systemone"
+# model = "jev-1.13-free"            # "jev-1.13" = bản trả phí
+# api_key_env = "OPENCODE_API_KEY"   # token CHỈ đọc từ env, không lưu trong file này
+# timeout_ms = 2000                  # quá hạn → fail-open (giữ hành vi cũ)
+# max_candidates = 40                # số candidate gửi cho Jev
+# min_probability = 0.25             # xác suất tối thiểu của candidate hạng 1
+# repo = ""                          # tên repo trong `state`; rỗng → basename workspace root
+# doc_include_values = false         # đưa value của doc node vào mô tả option (tốn token)
+# doc_value_chars = 120              # cắt value còn bao nhiêu ký tự khi bật cờ trên
+
+# [docgraph]
+# Document graph — ingest tài liệu cấu trúc (HCL/Terraform, YAML, JSON, TOML)
+# lúc `codegraph init`, truy vấn qua MCP (`codegraph_graphdoc_*`) hoặc `codegraph doc`.
+# Bỏ comment section + `paths` để bật:
+# [docgraph]
+# enabled = true                      # mặc định bật khi có `paths`
+# Glob tính từ project root; suffix `:<format>` override format theo entry.
+# paths = ["infra/*.tf", "deploy/*.yaml", "config/settings.toml"]
+#
+# Storage cho docs — mặc định dataset RIÊNG cùng backend kind của [storage]
+# (sqlite → .codegraph/docs.sqlite, lmdb → docs.lmdb, redis → keyspace riêng).
+# [docgraph.storage]
+# type = "sqlite"
+# dsn = "sqlite:///tmp/docs.db"
+#
+# doc_base = 1_000_000_000            # base id node/doc (mặc định 1e9)
+# pattern_base = 3_000_000_000        # base id mined pattern (mặc định 3e9)
+# bloom_cap = 64                      # bloom-filter cap cho doc search
+# aliases = [["instances", "replicas"]]  # chuẩn hoá key khi tra cứu
+
+# Solver cho `codegraph_proof` spec obligations. Mặc định "z3" (bén default
+# build crate `codegraph`). Binary không kèm feature `solver-z3` → vẫn
+# `unknown`, KHÔNG fallback sang solver khác.
+#solver = "z3" cần binary build kèm feature `solver-z3` (native libz3).
+#solver_timeout_ms = 30000      # timeout mỗi query (phải > 0)
+#solver_rlimit = 10000000       # Z3 resource limit (phải > 0)
+#replay_mode = "off"            # sandbox replay cho obligation bị refuted:
+#   "off" (mặc định, structural_only như trước) | "policy" (chạy unsteered với
+#   BranchPolicy + mock đã cấu hình) | "guided" (ép từng arm đã ghi, tự tổng hợp
+#   mock 0 khi thiếu) | "auto" (policy trước, guided chỉ khi mixed polarity).
+#   validated kèm evidence "unsteered"/"guided"; loop/switch/try không bao giờ
+#   được validated. Mỗi replay tốn một lần JIT compile (~tens of ms).
+
+# [lint]
+# Convention linter (`codegraph lint check`). Rules + packs live in
+# `.codegraph/policy.toml`; đặt ngưỡng coverage ở đây để dùng chung config với
+# index. Bỏ comment section + `line` để `codegraph lint coverage` chạy.
+# [lint.coverage]
+# line = 80                                   # % tối thiểu; bỏ = chỉ đo, không chặn
+# test_paths = ["tests/**", "**/*_test.rs", "**/*_test.go", "**/test_*.py"]
+# layers = [
+#   { name = "service", paths = ["src/services/**"] },
+#   { name = "repository", paths = ["src/repositories/**"] },
+# ]
+# selectors = [{ layers = ["service"] }, { min_lines = 20 }]
+
+# ── Tool enrichment modules ──────────────────────────────────────────────
+# A `kind = "tool"` module routes a shell command or native tool to a handler
+# that normalizes its output and appends CodeGraph call-graph context. The real
+# command always runs; enrichment is additive and fail-open.
+#
+# Settings are merged key-by-key over the shipped defaults, so a project can
+# override e.g. `include_flow` without restating the rest.
+
+[modules.grep]
+kind = "tool"
+enabled = true
+[modules.grep.settings]
+programs = ["grep", "egrep", "fgrep"]
+normalize = true
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"
+format = "block"
+max_matches = 200
+max_symbols = 20
+max_callers = 10
+max_callees = 10
+max_flow_steps = 20
+
+[modules.rg]
+kind = "tool"
+enabled = true
+[modules.rg.settings]
+programs = ["rg"]
+normalize = true
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"
+format = "block"
+max_matches = 200
+max_symbols = 20
+max_callers = 10
+max_callees = 10
+max_flow_steps = 20
+
+[modules.find]
+kind = "tool"
+enabled = true
+[modules.find.settings]
+programs = ["find"]
+normalize = false
+action = "enrich"
+include_file_symbols = true
+max_file_symbols = 5
+max_files = 50
+
+[modules.sed]
+kind = "tool"
+enabled = true
+[modules.sed.settings]
+programs = ["sed"]
+normalize = false
+action = "enrich"
+enrich_ranges = true
+
+[modules.native-grep]
+kind = "tool"
+enabled = true
+[modules.native-grep.settings]
+tools = ["Grep", "grep"]
+normalize = true
+action = "enrich"
+include_symbol = true
+include_callers = true
+callers_depth = 1
+include_callees = true
+include_flow = true
+flow = "chain"
+format = "block"
+max_matches = 200
+max_symbols = 20
+max_callers = 10
+max_callees = 10
+max_flow_steps = 20
+
+[hooks]
+enabled = true
+freshness = "strict"
+max_matches = 200

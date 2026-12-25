@@ -1,0 +1,11 @@
+[[rhai.rule]]
+use = "proof.missing_spec"
+paths = ["**/*.go"]
+params = { kinds = ["function", "method"], skip_tests = true }
+severity = "required"
+
+[[rhai.rule]]
+use = "proof.vacuous_spec"
+paths = ["**/*.go"]
+params = { kinds = ["function", "method"], skip_no_params = true, require_invariant_for_loops = true }
+severity = "required"

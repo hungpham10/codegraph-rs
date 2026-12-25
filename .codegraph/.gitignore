@@ -1,0 +1,8 @@
+*
+!.gitignore
+!config.toml
+!policy.toml
+!rules
+!rules/**
+!packs
+!packs/**

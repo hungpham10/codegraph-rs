@@ -4017,6 +4017,7 @@ mod tests {
             language: "test".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         }
     }
 
@@ -4416,6 +4417,7 @@ mod tests {
             language: "rust".to_string(),
             impl_trait: impl_trait.map(String::from),
             sig_key: None,
+            module_path: None,
         }
     }
 
@@ -4741,6 +4743,7 @@ mod tests {
             language: "go".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let (caller, iface_id) = (SYMBOL_BASE, SYMBOL_BASE + 1);
         let r = result(
@@ -4887,6 +4890,7 @@ mod tests {
             language: "go".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let (caller, iface_id) = (SYMBOL_BASE, SYMBOL_BASE + 1);
         let r = result(
@@ -4990,6 +4994,7 @@ mod tests {
             language: "go".to_string(),
             impl_trait: None,
             sig_key: sig.map(String::from),
+            module_path: None,
         };
         let (caller, iface_id) = (SYMBOL_BASE, SYMBOL_BASE + 1);
         let r = result(
@@ -5196,6 +5201,7 @@ mod tests {
             language: "rust".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let def_file = result(
             "worker.rs",
@@ -5411,6 +5417,7 @@ mod tests {
             language: "cpp".to_string(),
             impl_trait: impl_trait.map(String::from),
             sig_key: None,
+            module_path: None,
         };
         let (caller, base_id, d1_impl, d1_run, d2_impl, d2_run) = (
             SYMBOL_BASE,
@@ -5514,6 +5521,7 @@ mod tests {
                 language: "cpp".to_string(),
                 impl_trait: None,
                 sig_key: Some("()(void)".to_string()),
+                module_path: None,
             };
         let hpp = result(
             "service.hpp",
@@ -5622,6 +5630,7 @@ mod tests {
                 language: "cpp".to_string(),
                 impl_trait: None,
                 sig_key: None,
+                module_path: None,
             };
         let r = result(
             "main.cpp",
@@ -6624,6 +6633,7 @@ mod tests {
             language: "java".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let legacy_field = Symbol {
             id: 101,
@@ -6642,6 +6652,7 @@ mod tests {
             language: "java".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let legacy_do_work = Symbol {
             id: 102,
@@ -6660,6 +6671,7 @@ mod tests {
             language: "java".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let service = Symbol {
             id: 103,
@@ -6678,6 +6690,7 @@ mod tests {
             language: "java".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let service_do_work = Symbol {
             id: 104,
@@ -6696,6 +6709,7 @@ mod tests {
             language: "java".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         // Tạo router method với scope_id = 200 (không phải class scope)
         // Để field_declared_type tìm trong scope_id=200 sẽ fail → return None.
@@ -6717,6 +6731,7 @@ mod tests {
             language: "java".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         idx.ingest(
             &[ParseResult {
@@ -6771,6 +6786,7 @@ mod tests {
             language: "test".to_string(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         }
     }
 
@@ -6796,6 +6812,7 @@ mod tests {
                 language: "test".to_string(),
                 impl_trait: None,
                 sig_key: None,
+                module_path: None,
             },
         ];
         let mut chains = HashMap::new();
@@ -6860,6 +6877,7 @@ mod tests {
                 language: "test".to_string(),
                 impl_trait: None,
                 sig_key: None,
+                module_path: None,
             },
         ];
         let mut chains = HashMap::new();

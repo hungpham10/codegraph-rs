@@ -79,7 +79,7 @@ cargo fmt --all
   `[[flow_rules]]` và `codegraph_config_flow` đã gộp/xoá; key cũ bị bỏ qua + warn.
 - `CALL_ENTER` đọc `chain[pos+1]` làm callee → không chèn marker vào giữa `CALL_ENTER…CALL_EXIT`.
 - Marker/ID là contract serialize ổn định — không đổi số cũ (`crates/codegraph-core/src/semgraph.rs`).
-- `.codegraph/` không commit. `codegraph clean` xoá index nhưng giữ `config.toml`; `deinit` xoá cả thư mục.
+- `.codegraph/` có cả phần đã commit và phần sinh ra: `config.toml`, `policy.toml`, `rules/`, `packs/` được commit; `db.sqlite*`, `names.sqlite*`, `index.stamp`, `version` được ignore qua `.gitignore`. `codegraph clean` xoá index nhưng giữ `config.toml`; `deinit` xoá cả thư mục.
 - Thêm language: module trong `crates/codegraph-extract/src/languages/` + đăng ký `languages.rs` +
   feature `lang-<x>` + fixture/test.
 

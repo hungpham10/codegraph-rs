@@ -63,6 +63,11 @@ enum Cmd {
         /// Skip installing Claude Code / Grok Build tool-enrichment hooks.
         #[arg(long, default_value_t = false)]
         no_hooks: bool,
+        /// Enable the Stop-hook lint gate: runs `codegraph lint check --lint
+        /// --fail-on required` on files the agent edited this turn. Requires
+        /// `.codegraph/policy.toml` (run `codegraph lint init` first).
+        #[arg(long, default_value_t = false)]
+        lint_stop: bool,
     },
     /// Remove the .codegraph/ directory.
     Deinit,
@@ -283,6 +288,118 @@ struct SpecCheckEntry {
     vcs: usize,
     detail: Option<String>,
     reasons: Vec<String>,
+    /// Resolved target definition, for ambiguous-name diagnostics.
+    target: Option<String>,
+    /// Resolved overload signature, if any.
+    signature: Option<String>,
+}
+
+/// `codegraph lint contracts` — check vacuity of every contract in
+/// `[proof] theory_files` without resolving symbols (so duplicate names are
+/// fine). Syntactic checks always run; semantic checks need a solver.
+async fn lint_contracts(
+    root: &Utf8Path,
+    format: OutFormat,
+    require_solver: bool,
+    _allow_unknown: bool,
+) -> Result<()> {
+    use codegraph_proof::solver::{make_solver_for, SolverConfig};
+    use codegraph_proof::{SolverSelection, VacuityReport};
+
+    let files = theory_files(root);
+    let mut contracts = Vec::new();
+    for rel in &files {
+        let path = root.join(rel);
+        let source =
+            std::fs::read_to_string(&path).with_context(|| format!("reading theory file {rel}"))?;
+        let parsed = codegraph_proof::theory::parse_file(&source)
+            .map_err(|e| anyhow::anyhow!("{rel}: {}", e.message))?;
+        contracts.extend(parsed.contracts);
+    }
+
+    let settings = codegraph_extract::ExtractConfig::load(root)
+        .proof_settings()
+        .unwrap_or_default();
+    let selection = match settings.solver {
+        codegraph_extract::ProofSolver::None => SolverSelection::None,
+        codegraph_extract::ProofSolver::Z3 => SolverSelection::Z3,
+    };
+    let config = SolverConfig {
+        timeout_ms: Some(settings.timeout_ms),
+        rlimit: Some(settings.rlimit),
+    };
+
+    let mut entries = Vec::new();
+    let mut failed = false;
+    for contract in &contracts {
+        if contract.coverage_only {
+            entries.push((contract, VacuityReport::default(), true));
+            continue;
+        }
+        let mut solver = make_solver_for(selection, config);
+        let report = codegraph_proof::check_contract(contract, &[], solver.as_mut(), false);
+        if report.is_vacuous() || (require_solver && !report.unknown.is_empty()) {
+            failed = true;
+        }
+        entries.push((contract, report, false));
+    }
+
+    match format {
+        OutFormat::Json => {
+            let json: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|(contract, report, coverage_only)| {
+                    serde_json::json!({
+                        "target": contract.target.path.join("::"),
+                        "file": contract.target.file,
+                        "signature": contract.signature,
+                        "coverage_only": coverage_only,
+                        "vacuous": report.is_vacuous(),
+                        "issues": report.issues.iter().map(|i| i.as_str()).collect::<Vec<_>>(),
+                        "checked": report.checked,
+                        "unknown": report.unknown,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        }
+        OutFormat::Human => {
+            let mut vacuous = 0usize;
+            let mut coverage_only_count = 0usize;
+            for (contract, report, coverage_only) in &entries {
+                let target = contract.target.path.join("::");
+                if *coverage_only {
+                    coverage_only_count += 1;
+                    println!("✓ {target} — coverage-only");
+                } else if report.is_vacuous() {
+                    vacuous += 1;
+                    println!("✗ {target} — vacuous");
+                    for issue in &report.issues {
+                        println!("  - {}", issue.as_str());
+                    }
+                } else if !report.unknown.is_empty() {
+                    println!(
+                        "? {target} — unchecked ({} solver unknown)",
+                        report.unknown.len()
+                    );
+                } else {
+                    println!("✓ {target} — non-vacuous");
+                }
+            }
+            println!(
+                "\n{} contract(s): {} vacuous, {} coverage-only, {} checked",
+                entries.len(),
+                vacuous,
+                coverage_only_count,
+                entries.len() - vacuous - coverage_only_count
+            );
+        }
+    }
+
+    if failed {
+        bail!("contract vacuity check failed");
+    }
+    Ok(())
 }
 
 /// `[proof] theory_files` from `.codegraph/config.toml`.
@@ -326,57 +443,56 @@ async fn spec_evaluate(
 
     for contract in &contracts {
         let mut entry = SpecCheckEntry {
-            contract: contract.name.clone(),
+            contract: contract.target.name().to_string(),
             file: None,
             line: None,
             status: "error",
             vcs: 0,
             detail: None,
             reasons: Vec::new(),
+            target: Some(format!("{:?}", contract.target.path.join("::"))),
+            signature: contract.signature.clone(),
         };
+
+        // Coverage-only contracts are deliberately skipped: the engine cannot
+        // express a clause for zero-arg/self-only functions yet.
+        if contract.coverage_only {
+            entry.status = "coverage_only";
+            entries.push(entry);
+            continue;
+        }
 
         // Resolve the symbol the same way `codegraph_symbol` does: exact name,
         // then narrow to callable symbols, then report the candidates.
-        let resolved = match index.resolve_by_name_or_id(&contract.name, 0) {
-            Ok(r) => r,
-            Err(e) => {
-                entry.detail = Some(format!("cannot resolve `{}`: {e}", contract.name));
-                entries.push(entry);
-                failed = true;
-                continue;
-            }
-        };
-        let candidates: Vec<_> = std::iter::once(resolved.symbol.clone())
-            .flatten()
-            .chain(resolved.matches.iter().cloned())
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    codegraph_core::SymbolKind::Function | codegraph_core::SymbolKind::Method
-                )
-            })
+        let candidates: Vec<codegraph_core::Symbol> = index
+            .list_symbols_by_kind(codegraph_core::SymbolKind::Function, 0, 0)
+            .0
+            .into_iter()
+            .chain(
+                index
+                    .list_symbols_by_kind(codegraph_core::SymbolKind::Method, 0, 0)
+                    .0,
+            )
+            .filter(|s| target_matches(&contract.target, contract.signature.as_deref(), s, &index))
             .collect();
-        let Some(symbol) = candidates
-            .first()
-            .cloned()
-            .filter(|_| resolved.symbol.is_some() || candidates.len() == 1)
-        else {
-            let names: Vec<String> = candidates
-                .iter()
-                .map(|s| format!("{} (id {}, {}:{})", s.name, s.id, s.file, s.line))
-                .collect();
-            entry.detail = Some(if names.is_empty() {
-                format!(
+
+        let Some(symbol) = candidates.first().cloned() else {
+            if candidates.is_empty() {
+                entry.detail = Some(format!(
                     "`{}` is not a function or method in the index",
-                    contract.name
-                )
+                    entry.contract
+                ));
             } else {
-                format!(
+                let names: Vec<String> = candidates
+                    .iter()
+                    .map(|s| format!("{} (id {}, {}:{})", s.name, s.id, s.file, s.line))
+                    .collect();
+                entry.detail = Some(format!(
                     "`{}` is ambiguous; retry with id:\n  {}",
-                    contract.name,
+                    entry.contract,
                     names.join("\n  ")
-                )
-            });
+                ));
+            }
             entries.push(entry);
             failed = true;
             continue;
@@ -481,6 +597,8 @@ fn spec_entries_json(entries: &[SpecCheckEntry]) -> Vec<serde_json::Value> {
         .map(|entry| {
             serde_json::json!({
                 "contract": entry.contract,
+                "target": entry.target,
+                "signature": entry.signature,
                 "file": entry.file,
                 "line": entry.line,
                 "status": entry.status,
@@ -490,6 +608,117 @@ fn spec_entries_json(entries: &[SpecCheckEntry]) -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+/// Resolve whether `symbol` matches `target`:
+///
+/// 1. name: `target.path.last()` == `symbol.name`;
+/// 2. file anchor (if present): suffix match on `symbol.file`;
+/// 3. module-only match: `target.path[..-1]` is a component-suffix of
+///    `symbol.module_path` or `file_module_path(symbol.file)` (no owner type);
+/// 4. owner match: if `target.path.len() >= 3`, `target.path[..-2]` is a
+///    component-suffix of module_path and `target.path[-2]` matches
+///    `symbol.type_name` or owner class via `symbol.scope_id`;
+/// 5. signature: if present, matches `symbol.sig_key` after dropping all
+///    whitespace.
+fn target_matches(
+    target: &codegraph_proof::contract::ContractTarget,
+    signature: Option<&str>,
+    symbol: &codegraph_core::Symbol,
+    index: &codegraph_graph::GraphIndex,
+) -> bool {
+    // 1. name
+    if target.path.is_empty() || target.name() != symbol.name {
+        return false;
+    }
+
+    // 2. file anchor (if present): suffix match on `symbol.file`.
+    if let Some(file) = &target.file {
+        let rel = file.replace('\\', "/");
+        if !symbol.file.ends_with(&rel) {
+            return false;
+        }
+    }
+
+    // 3+4. Try module-only then module+owner matching.
+    let module_prefix_match = |prefix: &[&str]| -> bool {
+        symbol.module_path.as_deref().is_some_and(|mp| {
+            let comps: Vec<&str> = mp.split("::").collect();
+            comps.len() >= prefix.len() && comps[comps.len() - prefix.len()..] == prefix[..]
+        }) || {
+            let fm = file_module_path(&symbol.file);
+            let comps: Vec<&str> = fm.split("::").collect();
+            comps.len() >= prefix.len() && comps[comps.len() - prefix.len()..] == prefix[..]
+        }
+    };
+
+    // Module-only: path[:-1] is module prefix, no owner type.
+    let module_only_prefix: Vec<&str> = target.path[..target.path.len() - 1]
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    if module_prefix_match(&module_only_prefix) {
+        // No owner to check.
+    } else if target.path.len() >= 3 {
+        // Module+owner: path[:-2] is module prefix, path[-2] is owner type.
+        let module_prefix2: Vec<&str> = target.path[..target.path.len() - 2]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        if !module_prefix_match(&module_prefix2) {
+            return false;
+        }
+        let owner = &target.path[target.path.len() - 2];
+        let owner_matches = symbol.type_name.as_deref() == Some(owner)
+            || index
+                .symbol_by_id(symbol.scope_id)
+                .is_some_and(|s| s.name == *owner || s.type_name.as_deref() == Some(owner));
+        if !owner_matches {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 5. signature overload
+    if let Some(sig) = signature {
+        let want = sig.replace([' ', '\t', '\n', '\r'], "");
+        let have = symbol.sig_key.as_deref().unwrap_or("");
+        if want != have {
+            return false;
+        }
+    }
+    true
+}
+
+/// Đồ án module từ path file: `crates/codegraph-lint/src/rhai.rs` →
+/// `codegraph_lint::rhai`.
+fn file_module_path(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut parts: Vec<String> = Vec::new();
+    for seg in segments.iter().rev() {
+        if seg.is_empty()
+            || *seg == "src"
+            || *seg == "lib.rs"
+            || *seg == "main.rs"
+            || *seg == "mod.rs"
+        {
+            continue;
+        }
+        if parts.is_empty() {
+            // First segment from end: filename stem
+            let name = seg.trim_end_matches(".rs").replace('-', "_");
+            parts.push(name);
+        } else if *seg == "crates" {
+            // Keep the crate name
+            parts.push("crates".to_string());
+        } else {
+            let name = seg.replace('-', "_");
+            parts.push(name);
+        }
+    }
+    parts.reverse();
+    parts.join("::")
 }
 
 fn print_spec_results(entries: &[SpecCheckEntry], json: bool) -> Result<()> {
@@ -514,6 +743,9 @@ fn print_spec_entries(entries: &[SpecCheckEntry]) {
             "proved" => {
                 proved += 1;
                 println!("✓ {} — proved ({} VCs)", entry.contract, entry.vcs);
+            }
+            "coverage_only" => {
+                println!("✓ {} — coverage-only", entry.contract);
             }
             "refuted" => {
                 refuted += 1;
@@ -580,6 +812,7 @@ async fn cmd_lint(root: &Utf8Path, command: LintCmd, registry: Option<&str>) -> 
             lint,
             spec,
             allow_unknown,
+            strict_spec,
             paths,
             diff,
             format,
@@ -589,7 +822,7 @@ async fn cmd_lint(root: &Utf8Path, command: LintCmd, registry: Option<&str>) -> 
                 root,
                 lint,
                 spec,
-                allow_unknown,
+                allow_unknown || !strict_spec,
                 paths,
                 diff,
                 format,
@@ -620,6 +853,11 @@ async fn cmd_lint(root: &Utf8Path, command: LintCmd, registry: Option<&str>) -> 
             Ok(())
         }
         LintCmd::Pack { command } => lint_pack(root, command, reg),
+        LintCmd::Contracts {
+            require_solver,
+            allow_unknown,
+            format,
+        } => lint_contracts(root, format, require_solver, allow_unknown).await,
     }
 }
 
@@ -878,6 +1116,10 @@ enum LintCmd {
         /// (spec) Exit 0 when a contract verdict is unknown; only refutations fail.
         #[arg(long)]
         allow_unknown: bool,
+        /// (spec) Fail on `unknown` verdicts too. Default: unknown is reported
+        /// but does not fail (call contracts / solver coverage may be incomplete).
+        #[arg(long)]
+        strict_spec: bool,
         /// File or directory paths to scope the check to (default: whole repo).
         paths: Vec<PathBuf>,
         /// Read a unified diff from a file path or `-` (stdin) and check only changed symbols.
@@ -919,6 +1161,21 @@ enum LintCmd {
     },
     /// Print the effective resolved policy as TOML.
     Policy,
+    /// Check contract vacuity without resolving symbols: empty/`true`-only,
+    /// tautological clauses, unsatisfiable preconditions. Uses the configured
+    /// solver when available (Z3 requires `--features solver-z3`).
+    Contracts {
+        /// Fail when a contract cannot be checked because no solver is available.
+        #[arg(long)]
+        require_solver: bool,
+        /// Accepted for symmetry with `check --spec`; contracts have no
+        /// symbol-resolution verdicts to allow.
+        #[arg(long)]
+        allow_unknown: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value = "human")]
+        format: OutFormat,
+    },
     /// Manage built-in policy packs and the pack registry.
     Pack {
         #[command(subcommand)]
@@ -997,7 +1254,18 @@ async fn main() -> Result<()> {
             progress,
             agent,
             no_hooks,
-        } => cmd_init(&root, !no_index, progress, agent.as_deref(), no_hooks).await,
+            lint_stop,
+        } => {
+            cmd_init(
+                &root,
+                !no_index,
+                progress,
+                agent.as_deref(),
+                no_hooks,
+                lint_stop,
+            )
+            .await
+        }
         Cmd::Deinit => cmd_deinit(&root),
         Cmd::Clean => cmd_clean(&root),
         Cmd::Lint { command, registry } => cmd_lint(&root, command, registry.as_deref()).await,
@@ -1108,9 +1376,23 @@ async fn cmd_init(
     show_progress: bool,
     agent: Option<&str>,
     no_hooks: bool,
+    lint_stop: bool,
 ) -> Result<()> {
     let dir = codegraph_extract::init_project(root)?;
     eprintln!("initialized {}", dir);
+
+    if lint_stop {
+        let policy = root.join(".codegraph").join("policy.toml");
+        if !policy.exists() {
+            bail!(
+                "--lint-stop requires {}; run `codegraph lint init` first",
+                policy
+            );
+        }
+        codegraph_extract::config::set_hook_lint_on_stop(root, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        eprintln!("• Stop lint gate enabled in .codegraph/config.toml");
+    }
     let capabilities = codegraph_core::Capabilities {
         solver_z3: cfg!(feature = "solver-z3"),
         dynamic_modules: false,
@@ -1644,8 +1926,20 @@ async fn cmd_hook(root: &Utf8Path, _agent: &str, explain: bool) -> Result<()> {
         return Ok(());
     }
 
+    if payload.event.eq_ignore_ascii_case("Stop") {
+        return cmd_hook_stop(&root, &payload, explain).await;
+    }
+
     if !payload.event.eq_ignore_ascii_case("PostToolUse") {
         return Ok(());
+    }
+
+    // Track files the agent just edited so a later Stop gate can lint only
+    // what changed this turn. File-editing tools only; shell edits are not
+    // predictable here and are covered by CI instead.
+    if let Some(file) = session_edit_file(&payload) {
+        let session_id = payload.session_id.as_deref().unwrap_or("");
+        let _ = record_session_edit(&root, session_id, &file);
     }
 
     let Some(result) = payload.tool_result.clone() else {
@@ -1828,6 +2122,238 @@ fn append_text(value: &mut Value, block: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// True when any of `paths` is modified (tracked diff vs HEAD) or untracked.
+/// Used by the Stop gate to detect agent edits to the lint policy/config.
+fn git_changed(root: &Utf8Path, paths: &[&str]) -> bool {
+    let tracked = std::process::Command::new("git")
+        .args(["diff", "--name-only", "HEAD", "--"])
+        .args(paths)
+        .current_dir(root)
+        .output();
+    if let Ok(out) = tracked {
+        if !out.stdout.is_empty() {
+            return true;
+        }
+    }
+    let untracked = std::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard", "--"])
+        .args(paths)
+        .current_dir(root)
+        .output();
+    untracked.map(|out| !out.stdout.is_empty()).unwrap_or(false)
+}
+
+/// `codegraph hook` Stop gate.
+///
+/// Runs when the agent is about to finish a turn. Blocks (`{"decision":
+/// "block", "reason": …}` on stdout, exit 0) when any edited in-scope file
+/// still lacks a proof contract at severity `required` or higher. Fail-open on
+/// any infrastructure error so the agent can always finish its turn.
+async fn cmd_hook_stop(
+    root: &Utf8Path,
+    payload: &codegraph_hook::HookPayload,
+    explain: bool,
+) -> Result<()> {
+    // Already blocking once this turn — don't repeat forever.
+    if payload.stop_hook_active {
+        if explain {
+            eprintln!("codegraph hook: stop already active this turn — allow");
+        }
+        return Ok(());
+    }
+
+    // Grok fires an observe-only Stop at session end (reason == "end_turn").
+    // Claude Code does not send `reason` on Stop; absence means allow here.
+    if let Some(reason) = &payload.stop_reason {
+        if reason != "end_turn" {
+            if explain {
+                eprintln!(
+                    "codegraph hook: Stop reason {:?} is not a gate — allow",
+                    reason
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    // Opt-in via [hooks] lint_on_stop in .codegraph/config.toml.
+    let hooks = codegraph_hook::config::load(&root.to_path_buf()).0;
+    if !hooks.lint_on_stop {
+        if explain {
+            eprintln!("codegraph hook: [hooks] lint_on_stop is disabled — allow");
+        }
+        return Ok(());
+    }
+
+    // No policy → nothing to enforce.
+    let policy_path = root.join(".codegraph").join("policy.toml");
+    if !policy_path.exists() {
+        if explain {
+            eprintln!("codegraph hook: no .codegraph/policy.toml — allow");
+        }
+        return Ok(());
+    }
+
+    // The agent must not silently weaken the gate by editing the policy or
+    // disabling lint_on_stop. Ask the user to review instead of blocking
+    // forever.
+    if hooks.protect_lint_config
+        && git_changed(root, &[".codegraph/policy.toml", ".codegraph/config.toml"])
+    {
+        if explain {
+            eprintln!("codegraph hook: lint policy/config changed — block for review");
+        }
+        println!(
+            "{}",
+            json!({
+                "decision": "block",
+                "reason": "CodeGraph lint policy/config changed this turn — ask the user to review before finishing.",
+            })
+        );
+        return Ok(());
+    }
+
+    let session_id = payload.session_id.as_deref().unwrap_or("");
+    let session_file = root
+        .join(".codegraph")
+        .join(format!("sessions/{session_id}.files"));
+    let Ok(edited) = std::fs::read_to_string(&session_file) else {
+        if explain {
+            eprintln!("codegraph hook: no edited-file record for session {session_id} — allow");
+        }
+        return Ok(());
+    };
+
+    let files: Vec<String> = edited
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        if explain {
+            eprintln!("codegraph hook: no edited files recorded — allow");
+        }
+        return Ok(());
+    }
+
+    // Lint only changed in-scope files at the required threshold.
+    let out = match run_lint_on_files(root, &files).await {
+        Ok(out) => out,
+        Err(e) => {
+            if explain {
+                eprintln!("codegraph hook: lint failed: {e}");
+            }
+            return Ok(());
+        }
+    };
+
+    // Non-zero exit without JSON is an infrastructure error — fail-open.
+    let Some(violations) = out.get("violations").and_then(Value::as_array) else {
+        if explain {
+            eprintln!("codegraph hook: lint produced no usable JSON — allow");
+        }
+        return Ok(());
+    };
+
+    if violations.is_empty() {
+        if explain {
+            eprintln!("codegraph hook: no lint violations — allow");
+        }
+        return Ok(());
+    }
+
+    // Block the stop: report up to 20 violations with hints.
+    let msg: String = violations
+        .iter()
+        .take(20)
+        .map(|v| {
+            let file = v.get("file").and_then(Value::as_str).unwrap_or("?");
+            let line = v.get("line").and_then(Value::as_u64).unwrap_or(0);
+            let message = v.get("message").and_then(Value::as_str).unwrap_or("");
+            let hint = v.get("fix_hint").and_then(Value::as_str).unwrap_or("");
+            format!("{file}:{line} {message} — {hint}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let decision = json!({
+        "decision": "block",
+        "reason": format!("CodeGraph lint (required+):\n{msg}"),
+    });
+    println!("{}", serde_json::to_string(&decision)?);
+    Ok(())
+}
+
+/// Run `codegraph lint check --lint --fail-on required --format json` on the
+/// given files and return the parsed JSON output.
+async fn run_lint_on_files(root: &Utf8Path, files: &[String]) -> Result<Value> {
+    let binary = std::env::var("CODEGRAPH_BIN").unwrap_or_else(|_| "codegraph".to_string());
+    let args: Vec<String> = std::iter::once("lint".to_string())
+        .chain([
+            "check".to_string(),
+            "--lint".to_string(),
+            "--fail-on".to_string(),
+            "required".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ])
+        .chain(files.iter().cloned())
+        .collect();
+    let root = root.to_path_buf();
+    let binary_owned = binary;
+    let result = tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new(&binary_owned)
+            .args(&args)
+            .current_dir(&root)
+            .output()
+            .map_err(|e| anyhow::anyhow!("running {binary_owned} lint: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str::<Value>(&stdout)
+            .map_err(|e| anyhow::anyhow!("lint JSON parse: {e} — {stdout}"))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("lint task join: {e}"))?;
+    result
+}
+
+/// Record that the agent just edited a file, for the later Stop gate to read.
+fn record_session_edit(root: &Utf8Path, session_id: &str, file: &str) -> Result<()> {
+    let dir = root.join(".codegraph").join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{session_id}.files"));
+    let mut existing = String::new();
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        existing = content;
+    }
+    let already = existing.lines().any(|l| l.trim() == file);
+    if !already {
+        let entry = if existing.is_empty() || existing.ends_with('\n') {
+            format!("{file}\n")
+        } else {
+            format!("\n{file}\n")
+        };
+        std::fs::write(&path, format!("{existing}{entry}"))?;
+    }
+    Ok(())
+}
+
+/// Extract the file a PostToolUse file-editing tool just wrote, if any.
+fn session_edit_file(payload: &codegraph_hook::HookPayload) -> Option<String> {
+    let input = payload.tool_input.as_object()?;
+    let (tool_name, path_key) = match payload.tool_name.as_str() {
+        "Write" | "search_replace" => ("file_path", "file_path"),
+        "Edit" | "MultiEdit" => ("file_path", "file_path"),
+        _ => return None,
+    };
+    let _ = tool_name;
+    input
+        .get(path_key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// `codegraph embed --model <x>`: pre-download model vào global cache để

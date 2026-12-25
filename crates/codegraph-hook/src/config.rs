@@ -20,6 +20,12 @@ pub struct HooksConfig {
     pub enabled: bool,
     pub freshness: String,
     pub max_matches: usize,
+    /// Run `codegraph lint check --lint --fail-on required` on changed files
+    /// when a `Stop` hook fires. Opt-in; defaults to `false`.
+    pub lint_on_stop: bool,
+    /// Block a Stop when `.codegraph/policy.toml` or `config.toml` changed this
+    /// turn, so the agent cannot silently weaken the lint gate. Default `true`.
+    pub protect_lint_config: bool,
 }
 
 impl HooksConfig {
@@ -29,12 +35,16 @@ impl HooksConfig {
                 enabled: true,
                 freshness: "strict".to_string(),
                 max_matches: 200,
+                lint_on_stop: false,
+                protect_lint_config: true,
             };
         };
         parse_hooks(&value).unwrap_or(Self {
             enabled: true,
             freshness: "strict".to_string(),
             max_matches: 200,
+            lint_on_stop: false,
+            protect_lint_config: true,
         })
     }
 }
@@ -108,6 +118,14 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
             .and_then(|v| v.as_integer())
             .unwrap_or(200)
             .max(0) as usize,
+        lint_on_stop: table
+            .get("lint_on_stop")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        protect_lint_config: table
+            .get("protect_lint_config")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     })
 }
 
@@ -150,6 +168,7 @@ mod tests {
         assert!(hooks.enabled);
         assert_eq!(hooks.freshness, "strict");
         assert_eq!(hooks.max_matches, 200);
+        assert!(!hooks.lint_on_stop);
         let modules = default_modules();
         assert!(modules.contains_key("grep"));
         assert!(modules.contains_key("rg"));

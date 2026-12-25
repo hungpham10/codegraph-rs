@@ -248,6 +248,7 @@ mod tests {
             language: "rust".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         };
         let mem = symbols_mem(&HashMap::from([(100, sym)]));
         assert_eq!(mem.entries, 1);

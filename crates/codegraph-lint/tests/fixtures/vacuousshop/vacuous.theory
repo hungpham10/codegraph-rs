@@ -1,0 +1,27 @@
+# Vacuous contracts for vacuousshop fixture.
+#
+# trueFunc, emptyFunc: vacuous → flagged.
+# realFunc: meaningful requires/ensures → clean.
+# noParamFunc: skip_no_params skips 0-param functions → clean.
+# loopFunc: has a loop but no invariant → flagged.
+
+fn trueFunc {
+    requires true;
+    ensures true;
+}
+
+fn emptyFunc { }
+
+fn realFunc {
+    requires n > 0;
+    ensures n > 0;
+}
+
+fn noParamFunc {
+    requires true;
+    ensures true;
+}
+
+fn loopFunc {
+    requires n > 0;
+}

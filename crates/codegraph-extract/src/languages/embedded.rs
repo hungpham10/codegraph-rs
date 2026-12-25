@@ -121,6 +121,7 @@ fn component_symbol(path: &str, language: &str, source: &str) -> Symbol {
         language: language.to_string(),
         impl_trait: None,
         sig_key: None,
+        module_path: None,
     }
 }
 

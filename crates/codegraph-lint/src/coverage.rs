@@ -144,6 +144,7 @@ mod tests {
             language: "rust".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         }
     }
 
