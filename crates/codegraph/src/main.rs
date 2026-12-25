@@ -576,8 +576,11 @@ async fn spec_evaluate(
             .iter()
             .map(|r| r.description().to_string())
             .collect();
-        if !matches!(status, ProofStatus::Proved) {
-            entry.detail = output.report.clone();
+        if matches!(status, ProofStatus::Refuted) {
+            // Unknown verdicts only need their completeness reasons; repeating
+            // the full structural report for every unknown contract floods the
+            // agent's context window.
+            entry.detail = output.report.as_deref().map(trim_proof_report);
         }
 
         if matches!(status, ProofStatus::Refuted)
@@ -797,6 +800,17 @@ fn print_spec_detail(entry: &SpecCheckEntry) {
     for line in detail.lines() {
         println!("  {line}");
     }
+}
+
+/// Drop the shared "This report describes structural evidence…" footer so a
+/// list of refuted contracts does not repeat the same boilerplate N times.
+fn trim_proof_report(report: &str) -> String {
+    report
+        .split("\n---\nThis report describes")
+        .next()
+        .unwrap_or(report)
+        .trim_end()
+        .to_string()
 }
 
 /// `codegraph lint <subcommand>` — convention linter over the workspace.
