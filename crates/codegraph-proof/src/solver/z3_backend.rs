@@ -254,7 +254,12 @@ impl Z3Backend {
                 acc.ok_or(SolverUnknownReason::TranslationFailure)
             }
             Expr::Load(_) | Expr::Store { .. } => Err(SolverUnknownReason::TranslationFailure),
-            // Theory calls are expanded before a spec reaches the solver.
+            // .len() là độ dài của một slice/string/array — biểu diễn như một
+            // biến int không ràng buộc (vô số đến khi ràng buộc). Các hợp
+            // `len > 0` / `len != 0` là precondition hợp lệ.
+            Expr::Call { name, args } if args.is_empty() && name.ends_with(".len") => {
+                self.mk_var(name, Sort::Int(64))
+            }
             Expr::Call { .. } => Err(SolverUnknownReason::TranslationFailure),
             Expr::Forall { .. } | Expr::Exists { .. } => {
                 Err(SolverUnknownReason::TranslationFailure)
@@ -280,6 +285,12 @@ impl Z3Backend {
                     return Ok(cached.clone().into());
                 }
                 let var = ast::Int::new_const(name);
+                // `x.len()` is never negative. Asserting the axiom on first use
+                // makes `len >= 0` a tautology while `len > 0` stays meaningful.
+                if name.ends_with(".len") {
+                    let non_negative = var.ge(0);
+                    self.solver.assert(&non_negative);
+                }
                 self.int_cache.insert(name.to_string(), var.clone());
                 Ok(var.into())
             }

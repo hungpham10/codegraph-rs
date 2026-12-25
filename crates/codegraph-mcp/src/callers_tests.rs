@@ -34,6 +34,7 @@ async fn callers_timeout_resume_dispatch() {
         language: "rust".into(),
         impl_trait: None,
         sig_key: None,
+        module_path: None,
     };
     let mut idx = GraphIndex::open(&dsn).await.unwrap();
     idx.ingest(

@@ -99,10 +99,16 @@ params = { layers = [{ name = "controller", paths = ["src/controllers/**", "**/*
 use = "testing.missing_test"
 params = { require = true, test_paths = ["tests/**", "**/*_test.rs", "**/*_test.go", "**/test_*.py"], selectors = [{ layers = ["service"] }, { min_lines = 20 }] }
 
-# --- proof (requires `[proof] theory_files` in .codegraph/config.toml) ---
+# --- proof (requires `[codegraph.flow.settings] theory_files` in .codegraph/config.toml) ---
+# `proof.missing_spec` flags functions without a contract; `proof.vacuous_spec`
+# rejects empty / `true`-only contracts. Start with missing_spec, add vacuous_spec
+# once the scoped functions have real clauses.
 # [[rhai.rule]]
 # use = "proof.missing_spec"
 # params = { kinds = ["function", "method"], skip_tests = true }
+# [[rhai.rule]]
+# use = "proof.vacuous_spec"
+# params = { kinds = ["function", "method"], skip_no_params = true, require_invariant_for_loops = true }
 
 # --- testing (coverage estimate + threshold) ---
 # A logic function counts as covered when a test file calls it (call-graph

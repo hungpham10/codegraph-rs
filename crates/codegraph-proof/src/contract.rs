@@ -22,14 +22,173 @@ pub struct LoopClause {
     pub expr: Expr,
 }
 
-/// A function contract, anchored to a symbol by name.
+/// Summary of a contract's clause-level facts, used by the `proof.vacuous_spec`
+/// lint rule to reject weak contracts (empty, `true`-only, tautological) without
+/// needing Z3.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractSummary {
+    pub clauses: usize,
+    pub requires: usize,
+    pub ensures: usize,
+    pub invariants: usize,
+    /// `true` when there are 0 clauses or every clause is a syntactic `true`.
+    pub all_true: bool,
+    /// `true` when any clause is a syntactic tautology (`x == x`, `a || !a`, …).
+    pub tautology: bool,
+    /// `true` when a `requires` is syntactically contradictory (`false`, `x && !x`).
+    pub contradictory_requires: bool,
+    /// `true` when any clause mentions a variable.
+    pub mentions_var: bool,
+    /// Contract is coverage-only; vacuity/proof checks skip it.
+    pub coverage_only: bool,
+}
+
+/// Analyse clause-level facts without Z3. Syntactic checks only: complex
+/// expressions are treated as "not obviously vacuous".
+pub fn summarize(contract: &Contract) -> ContractSummary {
+    let clauses = contract.requires.len()
+        + contract.ensures.len()
+        + contract.invariants.len()
+        + contract.decreases.len();
+
+    let all_true = clauses > 0
+        && contract
+            .requires
+            .iter()
+            .all(|e| matches!(e, Expr::Bool(true)))
+        && contract
+            .ensures
+            .iter()
+            .all(|e| matches!(e, Expr::Bool(true)))
+        && contract
+            .invariants
+            .iter()
+            .all(|c| matches!(&c.expr, Expr::Bool(true)))
+        && contract
+            .decreases
+            .iter()
+            .all(|c| matches!(&c.expr, Expr::Bool(true)));
+
+    let tautology = contract.requires.iter().any(is_syntactic_tautology)
+        || contract.ensures.iter().any(is_syntactic_tautology)
+        || contract
+            .invariants
+            .iter()
+            .any(|c| is_syntactic_tautology(&c.expr));
+
+    let contradictory_requires = contract.requires.iter().any(is_syntactic_contradiction);
+
+    let mentions_var = contract.requires.iter().any(expr_has_var)
+        || contract.ensures.iter().any(expr_has_var)
+        || contract.invariants.iter().any(|c| expr_has_var(&c.expr))
+        || contract.decreases.iter().any(|c| expr_has_var(&c.expr));
+
+    ContractSummary {
+        clauses,
+        requires: contract.requires.len(),
+        ensures: contract.ensures.len(),
+        invariants: contract.invariants.len(),
+        all_true,
+        tautology,
+        contradictory_requires,
+        mentions_var,
+        coverage_only: contract.coverage_only,
+    }
+}
+
+/// True when the expression contains a `Var`/`Call` whose name is not a
+/// built-in literal. Used to distinguish coverage-only contracts (no inputs)
+/// from contracts that could constrain something.
+fn expr_has_var(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(_) => true,
+        Expr::Call { args, .. } => args.iter().any(expr_has_var),
+        Expr::Not(a) | Expr::Load(a) => expr_has_var(a),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(expr_has_var),
+        Expr::Implies(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Mod(a, b)
+        | Expr::Pow(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b) => expr_has_var(a) || expr_has_var(b),
+        Expr::Ite { cond, then, els } => {
+            expr_has_var(cond) || expr_has_var(then) || expr_has_var(els)
+        }
+        Expr::Store { addr, value } => expr_has_var(addr) || expr_has_var(value),
+        Expr::Forall { body, .. } | Expr::Exists { body, .. } => expr_has_var(body),
+        _ => false,
+    }
+}
+
+/// Syntactic tautologies the lint rule can reject without Z3.
+fn is_syntactic_tautology(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(true) => true,
+        Expr::Eq(a, b) | Expr::Le(a, b) | Expr::Ge(a, b) => *a == *b,
+        Expr::Implies(a, b) => *a == *b,
+        Expr::Or(items) => items
+            .iter()
+            .any(|e| matches!(e, Expr::Not(inner) if items.iter().any(|other| *other == **inner))),
+        Expr::Not(inner) => matches!(inner.as_ref(), Expr::Bool(false)),
+        _ => false,
+    }
+}
+
+/// Syntactic contradictions the lint rule can reject without Z3.
+fn is_syntactic_contradiction(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(false) => true,
+        Expr::Not(inner) => matches!(inner.as_ref(), Expr::Bool(true)),
+        Expr::And(items) => items
+            .iter()
+            .any(|e| matches!(e, Expr::Not(inner) if items.iter().any(|other| *other == **inner))),
+        _ => false,
+    }
+}
+
+/// Định danh contract: tên hàm + (tùy chọn) module/owner path + signature key.
+///
+/// Ví dụ: `codegraph_lint::rhai::SpecDecls::load` hoặc
+/// `"crates/codegraph-sboxes/src/codegen.rs"::Codegen::new as "(GraphIndex,&[u64],&SboxConfig)(Result<(),SboxConfigError>)"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractTarget {
+    /// File anchor tuỳ chọn (tuyệt đối hoặc repo-relative).
+    pub file: Option<String>,
+    /// Thành phần path: `["codegraph_lint", "rhai", "SpecDecls", "load"]`.
+    pub path: Vec<String>,
+}
+
+impl ContractTarget {
+    /// Tên cuối cùng của path — khớp với `Symbol.name`.
+    pub fn name(&self) -> &str {
+        self.path.last().map(|s| s.as_str()).unwrap_or("")
+    }
+}
+
+/// A function contract, anchored to a symbol by target-defined identity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contract {
-    pub name: String,
+    pub target: ContractTarget,
+    pub signature: Option<String>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub invariants: Vec<LoopClause>,
     pub decreases: Vec<LoopClause>,
+    /// Contract is coverage-only: the function has no expressible clause
+    /// (zero-arg/self-only, or the engine lacks `result`/state modelling).
+    /// Vacuity and proof checks skip it; coverage still counts it.
+    pub coverage_only: bool,
 }
 
 /// Lower a contract against a function's chain.
@@ -483,5 +642,30 @@ mod tests {
         let c = contract("fn f { requires ite(n > 0, old(n), 0) > 0; }");
         let err = lower_contract(&c, &chain(), &labels(), &params(&["n"]), &[]).unwrap_err();
         assert!(err.message.contains("`old(…)`"), "{}", err.message);
+    }
+
+    #[test]
+    fn contract_summary_flags_empty() {
+        let c = contract("fn f { }");
+        assert!(summarize(&c).clauses == 0);
+    }
+
+    #[test]
+    fn contract_summary_flags_all_true() {
+        let c = contract("fn f { requires true; ensures true; }");
+        let s = summarize(&c);
+        assert!(s.all_true);
+    }
+
+    #[test]
+    fn contract_summary_flags_tautology() {
+        let c = contract("fn f { requires x == x; }");
+        assert!(summarize(&c).tautology);
+    }
+
+    #[test]
+    fn contract_summary_flags_contradiction() {
+        let c = contract("fn f { requires false; }");
+        assert!(summarize(&c).contradictory_requires);
     }
 }

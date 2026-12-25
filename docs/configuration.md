@@ -430,17 +430,31 @@ Controls radare2 analysis of binaries found in the repo (requires `radare2` on `
 
 ### `[proof]`
 
-Selects the solver used by `codegraph_proof` for specification obligations. The default is `none`, which reports every obligation `unknown` with `solver_unavailable`.
+Selects the solver used by `codegraph_proof` for specification obligations. The default is `z3` (the `codegraph` crate enables `solver-z3` by default). A binary built without the feature reports every obligation `unknown` with `solver_unavailable`; it never falls back to another backend.
+
+This is the **V1 flat layout**. In **V2** (`version = 2` in `.codegraph/config.toml`), proof settings live under `[codegraph.flow.settings]` instead — `proof_from_flow` maps `flow.settings` into `ProofConfig`, so `theory_files`, `solver`, `solver_timeout_ms`, `solver_rlimit`, `theories`, `theory_defs`, and `replay_mode` all go in that settings table. A flat `[proof]` table at the top level of a V2 file is an unknown section and is ignored.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `solver` | `"none"` \| `"z3"` | `"none"` | Backend selection. `"z3"` requires a binary built with the `solver-z3` feature; without it the result stays `unknown` |
+| `solver` | `"none"` \| `"z3"` | `"z3"` | Backend selection. `"z3"` requires a binary built with the `solver-z3` feature (enabled by default in the `codegraph` crate); without it the result stays `unknown` |
 | `solver_timeout_ms` | `u64` | `30000` | Per-query timeout; must be greater than 0 |
 | `solver_rlimit` | `u64` | `10000000` | Z3 resource limit; must be greater than 0 |
 | `theories` | array of strings | `["math", "physics"]` | Built-in theory sets available to spec expressions: `math` (`abs`, `min`, `max`, `dist2`) and `physics` (`kinetic_energy`, `momentum`, `photon_energy`, `hamiltonian`). An unknown set name is a configuration error |
 | `theory_defs` | array of tables | `[]` | User-authored definitions available to spec expressions. Each entry is `{ name, params = [{ name, sort }], body = <expr> }`; `<expr>` uses the spec expression shape `{ kind, args }`. A spec references a definition with `{ kind = "call", args = { name = "…", args = [ … ] } }`. Definitions are macro-expanded before validation; wrong arity or unknown names become unsupported obligations, never silent passes |
 | `theory_files` | array of strings | `[]` | `.theory` files parsed for definitions, relative to the project root. A missing file or a parse error is a configuration error. Definitions from files override built-ins and `theory_defs` of the same name; spec-level `defs` override both |
-| `replay_mode` | `"off"` \| `"policy"` \| `"guided"` \| `"auto"` | `"off"` | Sandbox replay of refuted spec obligations (Phase 7b). `"off"` keeps structural-only replay; `"policy"` runs the compiled entry under a uniform branch policy with configured mocks only; `"guided"` forces each recorded branch arm and synthesizes zero mocks for missing callees; `"auto"` = policy first, guided only on mixed polarity. `validated` carries `evidence: "unsteered"` or `"guided"` — guided only establishes lowered-CFG realizability, not runtime reachability. Loops/switch/try paths are never validated. Each replay costs one JIT compile (~tens of ms). Mocks for `policy` come from `[sandbox] mock_dirs` (default `sandbox/mocks/`, `*.rhai` files declaring `fn <name>(args) { ... }`); a `validated` verdict is relative to mock semantics — a wrong mock yields a wrong verdict. Also settable per call via the `replay_mode` argument of `codegraph_proof`, which takes precedence over this key |
+| `replay_mode` | `"off"` \| `"policy"` \| `"guided"` \| `"auto"` | `"auto"` | Sandbox replay of refuted spec obligations (Phase 7b). `"auto"` = policy first, guided only on mixed polarity; `"off"` keeps structural-only replay; `"policy"` runs the compiled entry under a uniform branch policy with configured mocks only; `"guided"` forces each recorded branch arm and synthesizes zero mocks for missing callees. `validated` carries `evidence: "unsteered"` or `"guided"` — guided only establishes lowered-CFG realizability, not runtime reachability. Loops/switch/try paths are never validated. Each replay costs one JIT compile (~tens of ms). Mocks for `policy` come from `[sandbox] mock_dirs` (default `sandbox/mocks/`, `*.rhai` files declaring `fn <name>(args) { ... }`); a `validated` verdict is relative to mock semantics — a wrong mock yields a wrong verdict. Also settable per call via the `replay_mode` argument of `codegraph_proof`, which takes precedence over this key |
+
+#### `[hooks]`
+
+Global CodeGraph hook settings, read by `codegraph hook`.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | `bool` | `true` | Master switch for tool-enrichment hooks |
+| `freshness` | `string` | `"strict"` | Index freshness policy for enrichment |
+| `max_matches` | `u64` | `200` | Max matches per enriched grep/find |
+| `lint_on_stop` | `bool` | `false` | Run `codegraph lint check --lint --fail-on required` on files edited this turn when the `Stop` hook fires. Opt-in; fail-open on infrastructure errors |
+| `protect_lint_config` | `bool` | `true` | Block a `Stop` when `.codegraph/policy.toml` or `config.toml` changed this turn, so the agent cannot silently weaken the lint gate |
 
 An unknown solver name, an unknown theory set, or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
 

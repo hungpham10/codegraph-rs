@@ -1,0 +1,3 @@
+[codegraph.flow.settings]
+solver = "none"
+theory_files = ["vacuous.theory"]

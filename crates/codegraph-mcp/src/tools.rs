@@ -1288,7 +1288,7 @@ pub async fn dispatch_with_api(
 /// Kết quả resolve symbol theo `id` hoặc `name` cho các tool lấy target.
 enum Target {
     /// Symbol khớp duy nhất.
-    Symbol(Symbol),
+    Symbol(Box<Symbol>),
     /// Trùng tên — payload JSON cho LLM retry với `id`.
     Ambiguous(Value),
 }
@@ -1309,7 +1309,7 @@ async fn resolve_target(
 ) -> Result<Target> {
     if let Some(id) = args.get(id_key).and_then(|v| v.as_u64()) {
         return match api.symbol_by_id(id).await {
-            Some(s) => Ok(Target::Symbol(s)),
+            Some(s) => Ok(Target::Symbol(Box::new(s))),
             None => Err(Error::Invalid(format!("symbol id {id} not found"))),
         };
     }
@@ -1332,7 +1332,7 @@ async fn resolve_target(
             .cloned()
             .collect();
         if preferred.len() == 1 {
-            return Ok(Target::Symbol(preferred[0].clone()));
+            return Ok(Target::Symbol(Box::new(preferred[0].clone())));
         }
         if preferred.len() > 1 {
             return Ok(Target::Ambiguous(json!({
@@ -1356,7 +1356,7 @@ async fn resolve_target(
         })));
     }
     match r.symbol {
-        Some(s) => Ok(Target::Symbol(s)),
+        Some(s) => Ok(Target::Symbol(Box::new(s))),
         None => Err(Error::Invalid(format!("symbol {name:?} not found"))),
     }
 }
@@ -1537,6 +1537,7 @@ fn normalize_response(value: &mut Value, root: &str, detail: DetailLevel, style:
                 "language",
                 "impl_trait",
                 "sig_key",
+                "module_path",
             ];
             let symbol = ["id", "name", "kind", "file", "line"]
                 .iter()

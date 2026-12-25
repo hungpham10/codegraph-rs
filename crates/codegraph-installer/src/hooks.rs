@@ -24,6 +24,7 @@ use std::path::Path;
 const LEGACY_WRAPPER: &str = "codegraph-route.sh";
 const HOOK_TIMEOUT_PRE: u64 = 5;
 const HOOK_TIMEOUT_POST: u64 = 15;
+const HOOK_TIMEOUT_STOP: u64 = 120;
 
 /// Install hooks for detected agents (Claude Code; Grok Build reads the same
 /// file through its Claude compatibility layer).
@@ -70,7 +71,7 @@ pub fn is_installed(root: &Utf8Path) -> bool {
     let Some(hooks) = value.get("hooks").and_then(Value::as_object) else {
         return false;
     };
-    ["PreToolUse", "PostToolUse"].iter().all(|event| {
+    ["PreToolUse", "PostToolUse", "Stop"].iter().all(|event| {
         hooks
             .get(*event)
             .and_then(Value::as_array)
@@ -115,6 +116,7 @@ fn install_claude(settings: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
     for (event, timeout) in [
         ("PreToolUse", HOOK_TIMEOUT_PRE),
         ("PostToolUse", HOOK_TIMEOUT_POST),
+        ("Stop", HOOK_TIMEOUT_STOP),
     ] {
         let arr = obj
             .entry(event)
@@ -176,11 +178,11 @@ fn has_codegraph_hook(entries: &[Value]) -> bool {
 pub fn uninstall(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut changed = Vec::new();
     let settings = root.join(".claude").join("settings.local.json");
-    if settings.exists() && remove_from(&settings, &["PreToolUse", "PostToolUse"])? {
+    if settings.exists() && remove_from(&settings, &["PreToolUse", "PostToolUse", "Stop"])? {
         changed.push(settings);
     }
     let grok = root.join(".grok").join("hooks").join("codegraph.json");
-    if grok.exists() && remove_from(&grok, &["PreToolUse", "PostToolUse"])? {
+    if grok.exists() && remove_from(&grok, &["PreToolUse", "PostToolUse", "Stop"])? {
         // Older versions wrote this file for Grok alongside Claude's settings,
         // which ran every hook twice. Drop it once CodeGraph's entries are gone
         // and nothing else lives in it.

@@ -560,6 +560,47 @@ async fn specshop_requires_a_contract_per_function() {
 }
 
 #[tokio::test]
+async fn vacuousshop_flags_vacuous_contracts() {
+    let (root, idx) = index_for("vacuousshop").await;
+    let p = fixture_policy(&root);
+    let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
+
+    // trueFunc: all `true` clauses → flagged.
+    assert!(
+        rules_for(&report, "trueFunc").contains("proof.vacuous_spec"),
+        "expected vacuous_spec for trueFunc, got {report:?}"
+    );
+    // emptyFunc: no clauses → flagged.
+    assert!(
+        rules_for(&report, "emptyFunc").contains("proof.vacuous_spec"),
+        "expected vacuous_spec for emptyFunc, got {report:?}"
+    );
+    // loopFunc: has a loop but no invariant → flagged.
+    assert!(
+        rules_for(&report, "loopFunc").contains("proof.vacuous_spec"),
+        "expected vacuous_spec for loopFunc, got {report:?}"
+    );
+
+    // realFunc: meaningful requires/ensures → clean.
+    assert!(
+        !rules_for(&report, "realFunc").contains("proof.vacuous_spec"),
+        "realFunc should not be vacuous, got {report:?}"
+    );
+
+    // noParamFunc: skip_no_params skips 0-param functions → clean.
+    assert!(
+        !rules_for(&report, "noParamFunc").contains("proof.vacuous_spec"),
+        "noParamFunc should be skipped, got {report:?}"
+    );
+
+    // `missing_spec` stays silent for realFunc (has a contract).
+    assert!(
+        !rules_for(&report, "realFunc").contains("proof.missing_spec"),
+        "realFunc has a contract, got {report:?}"
+    );
+}
+
+#[tokio::test]
 async fn missing_spec_rule_is_silent_without_theory_files() {
     // goshop configures no `[proof] theory_files`, so the engine publishes no
     // `has_spec` field and the rule stays quiet instead of flagging everything.

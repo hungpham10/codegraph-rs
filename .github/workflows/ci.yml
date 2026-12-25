@@ -54,6 +54,8 @@ jobs:
           path: crates/codegraph-web/assets/
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p codegraph-graph --features postgres,mysql,redis --tests -- -D warnings
+      - name: Lint conventions
+        run: cargo run -p codegraph -- lint check --lint --fail-on required
 
   # Opt-in Z3 constraint layer (Phase 6). The default workspace build has no
   # native Z3 dependency; this job installs libz3 and exercises `solver-z3`.
@@ -76,6 +78,25 @@ jobs:
         run: cargo test -p codegraph-mcp --features solver-z3 proof
       - name: Clippy with Z3 backend
         run: cargo clippy -p codegraph-proof --all-targets --features solver-z3 -- -D warnings
+
+  # Contract vacuity with a real solver. Separate from `proof-z3` because the
+  # `codegraph` binary embeds the web assets (download artifact above).
+  contracts-z3:
+    name: contracts (z3)
+    needs: web
+    runs-on: ubuntu-latest
+    env:
+      READ_ONLY_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: codegraph-web-assets
+          path: crates/codegraph-web/assets/
+      - name: Contract vacuity
+        run: cargo run -p codegraph --features solver-z3 -- lint contracts --require-solver
 
   clippy-windows:
     name: clippy (windows)

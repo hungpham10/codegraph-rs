@@ -74,6 +74,9 @@ pub struct LangSpec {
     pub func_kinds: &'static [&'static str],
     /// Class-like node kinds — children thuộc ObjectField scope.
     pub class_kinds: &'static [&'static str],
+    /// Module-like node kinds — nó thành phần của `module_path` (namespace,
+    /// `mod`, package_clause…), push vào scope stack nhưng không làm ObjectField.
+    pub module_kinds: &'static [&'static str],
     /// Parameter node kinds — scope Parameter, scope_id = function chứa.
     pub param_kinds: &'static [&'static str],
     /// Container node chứa parameter (Python `parameters`) — walker special-
@@ -111,6 +114,7 @@ impl LangSpec {
             decls: &[],
             func_kinds: &[],
             class_kinds: &[],
+            module_kinds: &[],
             param_kinds: &[],
             param_container_kinds: &[],
             field_from_self_attr: false,
@@ -365,8 +369,18 @@ struct SymbolCtx<'a> {
     language: &'a str,
     symbols: Vec<Symbol>,
     next_id: u64,
-    /// Scope owner stack: `(id, is_class_like)` — innermost scope của node đang xét.
-    scope_stack: Vec<(u64, bool)>,
+    /// Scope owner stack: `(id, kind, name)` — innermost scope của node đang xét.
+    /// kind = Class/Module/Function; dùng để tính scope, module_path, type_name.
+    scope_stack: Vec<(u64, ScopeKind, String)>,
+}
+
+/// Loại scope owner trong stack — dùng để phân biệt class/module/function khi
+/// tính `module_path` và `type_name` cho symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Class,
+    Module,
+    Function,
 }
 
 fn collect_symbols(node: &Node, ctx: &mut SymbolCtx, spec: &'static LangSpec) {
@@ -374,7 +388,7 @@ fn collect_symbols(node: &Node, ctx: &mut SymbolCtx, spec: &'static LangSpec) {
     // Parameter container (Python `parameters`): identifier / typed_parameter /
     // default_parameter con → Parameter symbol với type (nếu có type hint).
     if spec.param_container_kinds.contains(&k) {
-        if let Some(&(fid, _)) = ctx.scope_stack.last() {
+        if let Some(&(fid, _, _)) = ctx.scope_stack.last() {
             for ch in named_children(node) {
                 let (name_node, type_node) = match ch.kind() {
                     "identifier" => (Some(ch), None),
@@ -449,6 +463,7 @@ fn collect_symbols(node: &Node, ctx: &mut SymbolCtx, spec: &'static LangSpec) {
                     language: ctx.language.to_string(),
                     impl_trait: None,
                     sig_key: None,
+                    module_path: None,
                 });
             }
         }
@@ -485,8 +500,8 @@ fn collect_symbols(node: &Node, ctx: &mut SymbolCtx, spec: &'static LangSpec) {
                 .scope_stack
                 .iter()
                 .rev()
-                .find(|(_, is_class)| *is_class)
-                .map(|(id, _)| *id);
+                .find(|(_, kind, _)| matches!(kind, ScopeKind::Class))
+                .map(|(id, _, _)| *id);
             if let Some(class_id) = class_id {
                 // RHS là call (`Database()`, `np.array()`) → type = callee text;
                 // RHS identifier thuần (`self.db = database`) → None (không có
@@ -523,6 +538,7 @@ fn collect_symbols(node: &Node, ctx: &mut SymbolCtx, spec: &'static LangSpec) {
                         language: ctx.language.to_string(),
                         impl_trait: None,
                         sig_key: None,
+                        module_path: None,
                     });
                 }
             }
@@ -540,9 +556,25 @@ fn collect_symbols(node: &Node, ctx: &mut SymbolCtx, spec: &'static LangSpec) {
             .unwrap_or(skind);
         if let Some(id) = push_symbol(ctx, node, spec, skind, k) {
             let is_class = spec.class_kinds.contains(&k);
-            let is_scope = is_class || spec.func_kinds.contains(&k);
+            let is_module = spec.module_kinds.contains(&k);
+            let is_scope = is_class || is_module || spec.func_kinds.contains(&k);
+            let scope_kind = if is_class {
+                ScopeKind::Class
+            } else if is_module {
+                ScopeKind::Module
+            } else {
+                // is_scope guarantees func_kinds here.
+                ScopeKind::Function
+            };
             if is_scope {
-                ctx.scope_stack.push((id, is_class));
+                // Lấy tên symbol vừa tạo từ symbols (push_symbol đã insert).
+                let scope_name = ctx
+                    .symbols
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                ctx.scope_stack.push((id, scope_kind, scope_name));
             }
             for ch in named_children(node) {
                 collect_symbols(&ch, ctx, spec);
@@ -614,17 +646,33 @@ fn push_symbol(
     let (scope, scope_id) = if spec.param_kinds.contains(&node_kind) {
         (
             ScopeLevel::Parameter,
-            ctx.scope_stack.last().map(|(i, _)| *i).unwrap_or(0),
+            ctx.scope_stack.last().map(|(i, _, _)| *i).unwrap_or(0),
         )
-    } else if let Some(&(sid, is_class)) = ctx.scope_stack.last() {
-        if is_class {
-            (ScopeLevel::ObjectField, sid)
-        } else {
-            (ScopeLevel::Local, sid)
+    } else if let Some(&(sid, ref kind, _)) = ctx.scope_stack.last() {
+        match kind {
+            ScopeKind::Class => (ScopeLevel::ObjectField, sid),
+            ScopeKind::Module => (ScopeLevel::Global, sid),
+            ScopeKind::Function => (ScopeLevel::Local, sid),
         }
     } else {
         (ScopeLevel::Global, 0)
     };
+
+    // `module_path` = đường dẫn module/không gian tên, ví dụ
+    // `codegraph_lint::rhai::tests`. Bắt đầu từ `file_module_path(file)` (mỗi
+    // tệp là một module), thêm tên các module trong stack — bỏ đoạn trùng ở
+    // ranh giới (VD file `rhai.rs` + `mod tests` → `codegraph_lint::rhai::tests`,
+    // không thành `codegraph_lint::rhai::rhai::tests`).
+    let mut module_path = file_module_path(ctx.file);
+    for (_id, kind, module_name) in ctx.scope_stack.iter().rev() {
+        if !matches!(kind, ScopeKind::Module) {
+            continue;
+        }
+        let last_segment = module_path.rsplit("::").next().unwrap_or("");
+        if last_segment != module_name.as_str() {
+            module_path = format!("{}::{}", module_path, module_name);
+        }
+    }
 
     // C/C++: `Foo();` / `~Foo();` (khai báo constructor/destructor không body)
     // parse thành `declaration`/`field_declaration` với function_declarator —
@@ -713,6 +761,7 @@ fn push_symbol(
         language: ctx.language.to_string(),
         impl_trait,
         sig_key,
+        module_path: Some(module_path),
     });
     Some(id)
 }
@@ -778,6 +827,23 @@ fn link_impl_methods_to_def(symbols: &mut [Symbol]) {
             }
         }
     }
+
+    // Đặt type_name cho method nếu chưa có (Rust method trong impl không có
+    // receiver type ghi sẵn). Lấy tên từ class def mà method đang thuộc về
+    // (scope_id sau khi đã re-point về def id ở trên).
+    let id_to_name: HashMap<u64, String> = symbols
+        .iter()
+        .filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Enum) && s.type_name.is_none())
+        .map(|s| (s.id, s.name.clone()))
+        .collect();
+
+    for s in symbols.iter_mut() {
+        if s.kind == SymbolKind::Method && s.type_name.is_none() {
+            if let Some(class_name) = id_to_name.get(&s.scope_id) {
+                s.type_name = Some(class_name.clone());
+            }
+        }
+    }
 }
 
 /// Rút base name từ type string: `Foo<T>` → `Foo`, `*Foo`/`&Foo` → `Foo`,
@@ -789,6 +855,41 @@ fn base_type_name(tn: &str) -> String {
     };
     let s = s.trim().trim_start_matches(['*', '&']);
     s.rsplit(['.', ':']).next().unwrap_or(s).trim().to_string()
+}
+
+/// Đồ án module từ path file: `crates/codegraph-lint/src/rhai.rs` →
+/// `codegraph_lint::rhai`, `src/utils/mod.rs` → `utils`, file ngoài `src/`
+/// → suffix_path (VD `lib.rs` → `lib`, `test_foo.rs` → `test_foo`). Kí tự `-`
+/// thay bằng `_`.
+fn file_module_path(path: &str) -> String {
+    let p = path.trim_start_matches("./");
+    let segments: Vec<&str> = p.split('/').collect();
+    let mut start = 0;
+    if segments.len() > 2 && segments[0] == "crates" {
+        start = 1; // bỏ "crates", dùng tên crate làm module gốc
+    } else if segments.len() > 1 && segments[0] == "src" {
+        start = 1;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for seg in segments.iter().skip(start) {
+        if *seg == "src" || seg.is_empty() {
+            continue;
+        }
+        if *seg == "lib.rs" || *seg == "main.rs" || *seg == "mod.rs" {
+            continue;
+        }
+        let name = seg.trim_end_matches(".rs").replace('-', "_");
+        parts.push(name);
+    }
+    if parts.is_empty() {
+        // fallback: dùng tên file (không có extension)
+        if let Some(last) = segments.last() {
+            parts.push(last.trim_end_matches(".rs").replace('-', "_"));
+        } else {
+            parts.push(String::new());
+        }
+    }
+    parts.join("::")
 }
 
 /// A node that directly or indirectly holds annotation leaves: either a known

@@ -8,7 +8,7 @@
 //! breaks precedence fails `cargo build` instead of silently reparsing
 //! differently. That is why this file replaced a recursive-descent parser.
 
-use crate::contract::Contract;
+use crate::contract::{Contract, ContractTarget};
 use crate::spec::{Expr, Param, Sort};
 use crate::theory::lexer::Token;
 use crate::theory::parse::{ClauseItem, FileItem, ParseFailure, loop_clause};
@@ -34,6 +34,7 @@ extern {
         "ensures" => Token::Ensures,
         "invariant" => Token::Invariant,
         "decreases" => Token::Decreases,
+        "coverage_only" => Token::CoverageOnly,
         "=>" => Token::Implication,
         "||" => Token::Or,
         "&&" => Token::And,
@@ -55,6 +56,9 @@ extern {
         ")" => Token::RParen,
         "," => Token::Comma,
         ":" => Token::Colon,
+        "::" => Token::PathSep,
+        "as" => Token::As,
+        "str_lit" => Token::Str(<String>),
         ";" => Token::Semicolon,
         "{" => Token::LBrace,
         "}" => Token::RBrace,
@@ -86,18 +90,17 @@ Item: FileItem = {
         "decreases" <decreases:Expr> ";"? "}" => {
         FileItem::Obligation(ObligationDef { name, params, invariant, decreases })
     },
-    // Contract: `fn name { requires …; ensures …; invariant loop(0): …; }`.
-    "fn" <contract:ContractBody> => FileItem::Contract(contract),
-};
-
-ContractBody: Contract = {
-    <name:Ident> "{" <clauses:ClauseSeq> "}" => {
+    // Contract: `fn module::Type::name { requires …; }`
+    // or `fn "path/to/file.rs"::Type::name as "(int)(void)" { … }`.
+    "fn" <target:Target> <sig:Signature> "{" <clauses:ClauseSeq> "}" => {
         let mut contract = Contract {
-            name,
+            target,
+            signature: sig,
             requires: Vec::new(),
             ensures: Vec::new(),
             invariants: Vec::new(),
             decreases: Vec::new(),
+            coverage_only: false,
         };
         for clause in clauses {
             match clause {
@@ -105,10 +108,46 @@ ContractBody: Contract = {
                 ClauseItem::Ensures(expr) => contract.ensures.push(expr),
                 ClauseItem::Invariant(clause) => contract.invariants.push(clause),
                 ClauseItem::Decreases(clause) => contract.decreases.push(clause),
+                ClauseItem::CoverageOnly => contract.coverage_only = true,
             }
         }
-        contract
+        FileItem::Contract(contract)
     },
+};
+
+/// Target-defined contract identity: `"path"::module::Type::name` or
+/// `module::Type::name`.
+Target: ContractTarget = {
+    <file:Str> "::" <path:Path> => ContractTarget { file: Some(file), path },
+    <path:Path> => ContractTarget { file: None, path },
+};
+
+/// Path components joined by `::` or `.`, e.g. `codegraph_lint::rhai::SpecDecls::load`.
+Path: Vec<String> = {
+    <first:Ident> <rest:PathRest> => {
+        let mut v = vec![first];
+        v.extend(rest);
+        v
+    },
+};
+
+PathRest: Vec<String> = {
+    => vec![],
+    "::" <name:Ident> <rest:PathRest> => {
+        let mut v = vec![name];
+        v.extend(rest);
+        v
+    },
+};
+
+/// Optional overload signature: `as "(int)(void)"`.
+Signature: Option<String> = {
+    => None,
+    "as" <sig:Str> => Some(sig),
+};
+
+Str: String = {
+    "str_lit" => <>,
 };
 
 /// Clauses separated by `;`, with an optional `;` before `}`.
@@ -134,6 +173,7 @@ Clauses: Vec<ClauseItem> = {
 Clause: ClauseItem = {
     "requires" <expr:Expr> => ClauseItem::Requires(expr),
     "ensures" <expr:Expr> => ClauseItem::Ensures(expr),
+    "coverage_only" => ClauseItem::CoverageOnly,
     <start:@L> "invariant" "loop" "(" <index:Int> ")" ":" <expr:Expr> =>?
         loop_clause(input, index, expr, start).map(ClauseItem::Invariant),
     <start:@L> "decreases" "loop" "(" <index:Int> ")" ":" <expr:Expr> =>?

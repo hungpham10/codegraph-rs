@@ -45,6 +45,16 @@ pub struct HookPayload {
     pub workspace_root: Option<Utf8PathBuf>,
     /// The raw command string for shell invocations, if present.
     pub command: Option<String>,
+    /// `Stop` / `SubagentStop` only: true when the agent is already continuing
+    /// due to a previous stop-hook block this turn.
+    pub stop_hook_active: bool,
+    /// `Stop` only: the classified end reason (Grok `reason`, Claude `reason`).
+    /// Grok also sends an observe-only session-end fire with `reason == "end_turn"`.
+    pub stop_reason: Option<String>,
+    /// `Stop` only: Grok `sessionId` / Claude `session_id`.
+    pub session_id: Option<String>,
+    /// `Stop` only: text of the agent's final response this turn.
+    pub last_assistant_message: Option<String>,
 }
 
 impl HookPayload {
@@ -59,6 +69,10 @@ impl HookPayload {
             cwd: None,
             workspace_root: None,
             command: None,
+            stop_hook_active: false,
+            stop_reason: None,
+            session_id: None,
+            last_assistant_message: None,
         }
     }
 
@@ -142,6 +156,32 @@ impl HookPayload {
             .and_then(Value::as_str)
             .map(|s| s.to_string());
 
+        let stop_hook_active = obj
+            .get("stop_hook_active")
+            .or_else(|| obj.get("stopHookActive"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let stop_reason = obj
+            .get("stop_reason")
+            .or_else(|| obj.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let session_id = obj
+            .get("session_id")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let last_assistant_message = obj
+            .get("last_assistant_message")
+            .or_else(|| obj.get("lastAssistantMessage"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         Self {
             event,
             surface,
@@ -151,6 +191,10 @@ impl HookPayload {
             cwd,
             workspace_root,
             command,
+            stop_hook_active,
+            stop_reason,
+            session_id,
+            last_assistant_message,
         }
     }
 

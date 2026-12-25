@@ -1165,5 +1165,6 @@ fn row_to_symbol(row: &MySqlRow) -> Result<Symbol> {
         language,
         impl_trait: None,
         sig_key: None,
+        module_path: None,
     })
 }

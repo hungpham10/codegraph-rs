@@ -311,10 +311,10 @@ pub struct ProofSettings {
 impl Default for ProofSettings {
     fn default() -> Self {
         Self {
-            solver: ProofSolver::None,
+            solver: ProofSolver::Z3,
             timeout_ms: DEFAULT_PROOF_TIMEOUT_MS,
             rlimit: DEFAULT_PROOF_RLIMIT,
-            replay_mode: ReplayMode::Off,
+            replay_mode: ReplayMode::Auto,
             theories: DEFAULT_PROOF_THEORIES
                 .iter()
                 .map(|s| s.to_string())
@@ -328,12 +328,12 @@ impl Default for ProofSettings {
 impl ProofConfig {
     /// Resolve `[proof]` into typed settings.
     ///
-    /// An absent table or field falls back to `solver = "none"`; an unknown
+    /// An absent table or field falls back to `solver = "z3"`; an unknown
     /// solver name or a zero limit is a configuration error.
     pub fn resolve(&self) -> Result<ProofSettings, String> {
         let solver = match self.solver.as_deref() {
             Some(raw) => ProofSolver::parse(raw)?,
-            None => ProofSolver::None,
+            None => ProofSolver::Z3,
         };
         let timeout_ms = self.solver_timeout_ms.unwrap_or(DEFAULT_PROOF_TIMEOUT_MS);
         let rlimit = self.solver_rlimit.unwrap_or(DEFAULT_PROOF_RLIMIT);
@@ -345,7 +345,7 @@ impl ProofConfig {
         }
         let replay_mode = match self.replay_mode.as_deref() {
             Some(raw) => ReplayMode::parse(raw)?,
-            None => ReplayMode::Off,
+            None => ReplayMode::Auto,
         };
         let theories = match &self.theories {
             Some(list) => list.clone(),
@@ -428,6 +428,27 @@ pub struct EffectRuleView {
 
 fn effect_config_path(root: &Utf8Path) -> Utf8PathBuf {
     root.join(".codegraph").join("config.toml")
+}
+
+/// Set `[hooks] lint_on_stop` in `.codegraph/config.toml`, preserving all other
+/// sections and comments. Creates the `[hooks]` table if absent.
+pub fn set_hook_lint_on_stop(root: &Utf8Path, enabled: bool) -> Result<(), String> {
+    let path = effect_config_path(root);
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path))?;
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("parsing {}: {e}", path))?;
+
+    if !doc.contains_key("hooks") {
+        doc["hooks"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let hooks = doc["hooks"]
+        .as_table_mut()
+        .ok_or_else(|| "[hooks] is not a table".to_string())?;
+    hooks["lint_on_stop"] = toml_edit::value(enabled);
+
+    std::fs::write(&path, doc.to_string()).map_err(|e| format!("writing {}: {e}", path))?;
+    Ok(())
 }
 
 /// Đọc `[[effect_rules]]` hiện có (raw — kể cả effect string không hợp lệ).
@@ -1572,17 +1593,16 @@ type = "sqlite"
 # aliases = [["instances", "replicas"]]  # chuẩn hoá key khi tra cứu
 
 # [proof]
-# Solver cho `codegraph_proof` spec obligations. Mặc định "none" (mọi
-# obligation trả `unknown` với reason `solver_unavailable`).
-# solver = "z3" cần binary build kèm feature `solver-z3` (native libz3);
-# thiếu feature → vẫn `unknown`, KHÔNG fallback sang solver khác.
-# solver = "none"
+# Solver cho `codegraph_proof` spec obligations. Mặc định "z3" (default build
+# crate `codegraph`). Binary không kèm feature `solver-z3` → vẫn `unknown`,
+# KHÔNG fallback sang solver khác.
+# solver = "z3"
 # solver_timeout_ms = 30000      # timeout mỗi query (phải > 0)
 # solver_rlimit = 10000000       # Z3 resource limit (phải > 0)
-# replay_mode = "off"            # sandbox replay cho obligation bị refuted:
-#   "off" (mặc định, structural_only như trước) | "policy" (chạy unsteered với
-#   BranchPolicy + mock đã cấu hình) | "guided" (ép từng arm đã ghi, tự tổng hợp
-#   mock 0 khi thiếu) | "auto" (policy trước, guided chỉ khi mixed polarity).
+# replay_mode = "auto"           # sandbox replay cho obligation bị refuted:
+#   "auto" (mặc định: policy trước, guided chỉ khi mixed polarity) | "off"
+#   (structural_only như trước) | "policy" (chạy unsteered với BranchPolicy +
+#   mock đã cấu hình) | "guided" (ép từng arm đã ghi, tự tổng hợp mock 0 khi thiếu).
 #   validated kèm evidence "unsteered"/"guided"; loop/switch/try không bao giờ
 #   được validated. Mỗi replay tốn một lần JIT compile (~tens of ms).
 
@@ -2236,13 +2256,14 @@ marker = "try_start"
     }
 
     #[test]
-    fn proof_defaults_to_none_when_section_absent() {
+    fn proof_defaults_to_z3_when_section_absent() {
         let fx = CfgFixture::without_config();
         let cfg = ExtractConfig::load(fx.root());
         let settings = cfg.proof_settings().unwrap();
-        assert_eq!(settings.solver, ProofSolver::None);
+        assert_eq!(settings.solver, ProofSolver::Z3);
         assert_eq!(settings.timeout_ms, DEFAULT_PROOF_TIMEOUT_MS);
         assert_eq!(settings.rlimit, DEFAULT_PROOF_RLIMIT);
+        assert_eq!(settings.replay_mode, ReplayMode::Auto);
     }
 
     #[test]
@@ -2299,7 +2320,7 @@ solver_rlimit = 42
         assert_eq!(settings.solver, ProofSolver::Z3);
         assert_eq!(settings.timeout_ms, 1234);
         assert_eq!(settings.rlimit, 42);
-        assert_eq!(settings.replay_mode, ReplayMode::Off);
+        assert_eq!(settings.replay_mode, ReplayMode::Auto);
     }
 
     #[test]

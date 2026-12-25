@@ -1,0 +1,21 @@
+version = 1
+
+[[rhai.rule]]
+use = "proof.missing_spec"
+paths = ["crates/codegraph-sboxes/src/**"]
+exclude = [
+    "crates/codegraph-sboxes/src/config.rs",
+    "crates/codegraph-sboxes/src/rhai.rs",
+]
+params = { kinds = ["function", "method"], skip_tests = true }
+severity = "required"
+
+[[rhai.rule]]
+use = "proof.vacuous_spec"
+paths = ["crates/codegraph-sboxes/src/**"]
+exclude = [
+    "crates/codegraph-sboxes/src/config.rs",
+    "crates/codegraph-sboxes/src/rhai.rs",
+]
+params = { kinds = ["function", "method"], skip_tests = true, skip_no_params = true, require_invariant_for_loops = true }
+severity = "required"

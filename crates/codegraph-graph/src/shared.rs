@@ -343,6 +343,7 @@ mod tests {
             language: "ts".into(),
             impl_trait: None,
             sig_key: None,
+            module_path: None,
         }
     }
 

@@ -13,13 +13,14 @@ pub mod solver;
 pub mod spec;
 pub mod symbolic;
 pub mod theory;
+pub mod vacuity;
 pub mod vc;
 
 use codegraph_core::{Error, FlowResult, Result, TraceAction};
 use codegraph_graph::FlowStepKind;
 use serde::{Deserialize, Serialize};
 
-pub use contract::{lower_contract, Contract, LoopClause};
+pub use contract::{lower_contract, summarize, Contract, ContractSummary, LoopClause};
 pub use ir::{ExplorationBudget, IncompletenessReason};
 pub use replay::{
     branch_decisions, format_proof_report, ConversionError, ConvertedArg, ReplayEvidence,
@@ -28,6 +29,7 @@ pub use replay::{
 pub use solver::{SolverConfig, SolverSelection, VcResult};
 pub use spec::{CallSummary, Expr, LocatedExpr, LoopInvariant, Param, Sort, Spec, SpecError};
 pub use theory::{Definition, ObligationDef};
+pub use vacuity::{check_contract, VacuityIssue, VacuityReport};
 pub use vc::{
     SpecGap, SpecProof, SpecRequirement, UnsupportedFeature, VcKind, VcNodeRef, VcOutcome,
     VerificationCondition,
@@ -735,6 +737,7 @@ mod tests {
                 type_name: Some(String::new()),
                 impl_trait: None,
                 sig_key: Some(String::new()),
+                module_path: None,
             },
             chain,
             chain_desc: vec![],

@@ -111,18 +111,30 @@ max_lines = 120
 | `style.naming` | Style | Name matches the configured glob per kind | `warning` |
 | `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
 | `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
-| `proof.missing_spec` | Proof | Function or method with no `fn` contract in `[proof] theory_files` | `warning` |
+| `proof.missing_spec` | Proof | Function or method with no `fn` contract in `[codegraph.flow.settings] theory_files` | `warning` |
+| `proof.vacuous_spec` | Proof | Empty, `true`-only, tautological, or contradictory contract | `warning` |
 
 Builtin rules are language-agnostic. Layout conventions that are specific to a
 project or stack (Go `cmd/` entrypoints, package test files, …) are written as
 project-local rules under `.codegraph/rules/`; see "Directory rules" below and
 the `codegraph-development-workflow` skill.
 
-`proof.missing_spec` only runs when `[proof] theory_files` lists at least one
-file; without it the engine publishes no `has_spec` value and the rule stays
-silent rather than reporting every function. Symbols in test files are skipped
+`proof.missing_spec` only runs when `theory_files` lists at least one file
+(`[codegraph.flow.settings] theory_files` in the V2 config layout); without it
+the engine publishes no `has_spec` value and the rule stays silent rather than
+reporting every function. Symbols in test files are skipped
 (`skip_tests = false` disables that), and `kinds` narrows it below the default
-`["function", "method"]`. See [`spec-language-design.md`](spec-language-design.md).
+`["function", "method"]`.
+
+`proof.vacuous_spec` rejects contracts that prove nothing: empty contracts,
+literal-`true`-only contracts, syntactic tautologies, contradictory
+preconditions, and loop functions without an invariant. `skip_no_params = true`
+exempts zero-arg/self-only functions (the engine has no `result`/state model to
+express a meaningful clause for them). A contract may also declare
+`coverage_only;` explicitly; that marker counts for `proof.missing_spec`, is
+skipped by `proof.vacuous_spec`, and is reported as `coverage-only` by
+`codegraph lint check --spec` / `codegraph lint contracts`. See
+[`spec-language-design.md`](spec-language-design.md).
 
 Severity model (least → most serious): `info`, `warning`, `required`,
 `blocking`. Layers are mapped from file-path globs; boundary edges are
@@ -292,6 +304,94 @@ codegraph lint guide            (read conventions)
   → fix violations (sorted blocking → info, each with a fix_hint)
   → re-check until clean
 ```
+
+### Stop hook (`codegraph hook` Stop event)
+
+`codegraph hook` handles the `Stop`/`SubagentStop` event. When
+`[hooks] lint_on_stop = true` is set in `.codegraph/config.toml`, the hook
+runs `codegraph lint check --lint --fail-on required --format json` on every
+file the agent edited this turn (tracked via `.codegraph/sessions/*.files`)
+and prints `{"decision":"block","reason":…}` when any required+ violation is
+found. Grok Build and Claude Code both honor the `decision: "block"` output
+and keep the turn open for the agent to fix.
+
+The hook is fail-open: a missing/broken policy, a bad rule, or an index error
+prints a warning to stderr and allows the turn. Install via
+`codegraph init` (writes `PreToolUse`, `PostToolUse`, and `Stop` into
+`.claude/settings.local.json`) or opt out of the lint gate by leaving
+`lint_on_stop` unset (default `false`).
+
+Proof contracts
+---------------
+
+`codegraph lint check` covers two halves:
+
+- `--lint`: convention rules, including `proof.missing_spec` and
+  `proof.vacuous_spec`, over a `fn <target> { … }` contract listed under
+  `theory_files`.
+- `--spec`: proof obligations for each contract, resolved to a function/method
+  by target identity.
+
+Both halves run by default; `--lint` / `--spec` narrow to one half. The proof
+solver defaults to `z3` (the `codegraph` crate enables `solver-z3` by default).
+`unknown` verdicts are reported but do not fail by default, because call
+contracts and solver coverage may be incomplete; pass `--strict-spec` to fail
+on them, or `--allow-unknown` for an explicit opt-out (refutations always fail).
+
+### Contract targets
+
+A contract names its function with a target path:
+
+```
+fn codegraph_sboxes::abi::i64 { requires x >= 0; }
+fn codegraph_sboxes::runtime::SandboxModule::run { requires args != 0; }
+fn "crates/foo/src/bar.rs"::Type::method { … }
+```
+
+The resolver tries module-only first (`path[..-1]` matches `Symbol.module_path`
+or the file-derived module path), then module + owner type (`path[-2]` matches
+`Symbol.type_name`). A bare `fn name` remains supported for compatibility and
+matches every symbol with that name; `--spec` reports those as ambiguous.
+
+C++/Java overloads select by signature:
+
+```
+fn ns::Widget::draw as "(int)(void)" { … }
+fn ns::Widget::draw as "(conststring&)(void)" { … }
+```
+
+`sig_key` is the extractor's `(param_types)(return_type)` string with
+whitespace removed. Languages without `sig_key` cannot disambiguate overloads.
+
+### Vacuity checks
+
+`codegraph lint contracts` checks contract text without resolving symbols:
+
+- syntactic: empty, all-`true`, tautology, contradictory preconditions;
+- semantic (with `--features solver-z3`): `requires` conjunction satisfiable,
+  each clause's negation satisfiable (otherwise it is a tautology).
+
+It prints `✓` / `✗` / `?` per contract and exits non-zero on vacuous contracts.
+`--require-solver` turns "solver unavailable" into a failure, so CI with Z3
+checks semantics rather than only syntax. Calls (`.len()`, theory functions)
+are unsupported by the Z3 backend and report as `?`; the vacuity rules treat
+`?` as unchecked, not as proof.
+
+### Enabling the gate
+
+The Stop hook is installed by `codegraph init`, but the lint gate is opt-in:
+
+```
+codegraph init --lint-stop     # requires .codegraph/policy.toml
+```
+
+This writes `[hooks] lint_on_stop = true`. Leave it unset for tool enrichment
+only. `[hooks] protect_lint_config = true` (default) also blocks a Stop when
+the agent edits `.codegraph/policy.toml` or `config.toml`, so the gate cannot
+be silently weakened.
+
+Start with `proof.missing_spec` at `warning`, add `proof.vacuous_spec` after
+the scoped functions have real clauses, then raise both to `required`.
 
 ## Relationship with CodeGraph
 

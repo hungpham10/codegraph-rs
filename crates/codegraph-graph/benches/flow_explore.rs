@@ -32,6 +32,7 @@ fn symbol(name: &str, id: u64) -> Symbol {
         end_line: 50,
         impl_trait: None,
         sig_key: None,
+        module_path: None,
         signature: None,
         doc: None,
         annotations: Vec::new(),

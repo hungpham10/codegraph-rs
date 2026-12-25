@@ -24,6 +24,7 @@ fn sym(id: u64, name: &str) -> Symbol {
         language: "typescript".into(),
         impl_trait: None,
         sig_key: None,
+        module_path: None,
     }
 }
 

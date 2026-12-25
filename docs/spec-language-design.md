@@ -1,6 +1,9 @@
 # Spec Language Design — contracts on indexed symbols
 
-> **Status**: Design proposal. Not implemented.
+> **Status**: Partially implemented. Contract targets (`module::Type::name`,
+> file anchors, `as "<sig_key>"` overloads), lint coverage/vacuity rules, and
+> `codegraph lint contracts` are shipped; semantic modelling of `result`,
+> memory and container lengths remains open.
 > **Based on**: `codegraph-proof` (VCG + Z3), the `.theory` parser, and the
 > `codegraph lint check` operational model.
 >
@@ -110,9 +113,26 @@ fn process_order {
 - `def Name(params) = expr` is unchanged (pure expression theory).
 - `def Name(params) { invariant <expr>; decreases <expr>; }` is an **obligation
   theory**: a macro producing an invariant/decrease pair.
-- `fn <name> { … }` is a **contract**. No body. The clauses are `requires`,
+- `fn <target> { … }` is a **contract**. No body. The clauses are `requires`,
   `ensures`, `invariant loop(N):`, `decreases loop(N):`, each terminated by `;`
   (the last may omit it).
+- `<target>` is `module::Type::name`, a bare `name`, or an anchored
+  `"path/to/file.rs"::Type::name`. The resolver tries module-only first
+  (`path[..-1]` suffix of `Symbol.module_path` or the file-derived path), then
+  owner type (`path[-2]` equals `Symbol.type_name`). A bare name matches every
+  symbol with that name; `codegraph lint check --spec` reports duplicates as
+  ambiguous.
+- Overloads add a signature selector: `fn ns::Widget::draw as "(int)(void)"`.
+  `sig_key` is the extractor's `(param_types)(return_type)` with whitespace
+  removed; languages without `sig_key` cannot disambiguate overloads.
+- C++/Rust namespaces and `mod` scopes are captured in `Symbol.module_path`
+  (the extractor pushes `Module` onto the scope stack and falls back to the
+  file path for external `mod` files).
+- `coverage_only;` marks a contract whose function has no expressible clause
+  yet (zero-arg/self-only, or the engine lacks `result`/state modelling). It
+  counts for `proof.missing_spec`, is skipped by `proof.vacuous_spec`, and is
+  reported as `coverage-only` by `codegraph lint check --spec` /
+  `codegraph lint contracts`.
 - `loop(N)` is the Nth `LOOP` marker in the symbol's chain, in order of
   appearance.
 - A theory call appears directly as an expression: `invariant loop(0):

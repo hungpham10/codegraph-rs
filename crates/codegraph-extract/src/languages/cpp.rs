@@ -74,6 +74,7 @@ pub static SPEC: LangSpec = LangSpec {
     ],
     func_kinds: &["function_definition", "lambda_expression"],
     class_kinds: &["class_specifier", "struct_specifier", "union_specifier"],
+    module_kinds: &["namespace_definition"],
     param_kinds: &["parameter_declaration"],
     calls: &[CallRule {
         kind: "call_expression",

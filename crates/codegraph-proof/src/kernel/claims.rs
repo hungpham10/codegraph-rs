@@ -645,6 +645,7 @@ mod tests {
                 type_name: Some(String::new()),
                 impl_trait: None,
                 sig_key: Some(String::new()),
+                module_path: None,
             },
             chain,
             chain_desc: vec![],
