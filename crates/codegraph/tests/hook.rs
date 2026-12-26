@@ -643,7 +643,7 @@ fn posttooluse_adaptive_skips_unique_low_fan_in() {
 
     std::fs::write(
         dir.path().join(".codegraph").join("config.toml"),
-        "[hooks]\nenabled = true\nmode = \"adaptive\"\n",
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\n[intel]\nepsilon = 0\n",
     )
     .unwrap();
 

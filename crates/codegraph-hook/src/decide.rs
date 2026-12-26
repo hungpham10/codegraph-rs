@@ -16,10 +16,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::config::{load, load_telemetry};
+use crate::config::{load, load_intel, load_telemetry};
 use crate::enrich::parse_match_lines;
 use crate::envelope::HookPayload;
 use crate::features::extract;
+use crate::intel::IntelEngine;
 use crate::modules::{MatchedModule, ModuleHost, Normalized, ToolInvocation};
 use crate::route::{decide as route_decide, Level};
 use crate::shell::{analyze_command, is_pipe_filter, reassemble_command};
@@ -214,8 +215,8 @@ pub async fn decide_posttooluse(
         crate::state::SessionState::new(session_key_str.clone(), session_source_str.clone());
     let features = extract(api.as_ref(), root, payload, output, &state, started).await;
 
-    // Rule-based decision (shadow at P0).
-    let decision = route_decide(
+    // Rule-based decision (P1 table). Used as fallback and as champion input at P2.
+    let rule_decision = route_decide(
         api.as_ref(),
         root,
         payload,
@@ -224,6 +225,25 @@ pub async fn decide_posttooluse(
         hooks.budget_bytes,
         hooks.shadow,
     );
+
+    // P2 intelligence engine: champion + epsilon-greedy explorer.
+    let intel_cfg = load_intel(root);
+    let mut engine = IntelEngine::new(
+        root.join(".codegraph").join("intel").as_std_path().to_path_buf(),
+        intel_cfg.epsilon,
+        intel_cfg.epsilon_cap_per_session,
+        intel_cfg.p_min,
+    );
+
+    // Feature vector for decision model (scores derived from rule decision + costs).
+    let scores = [
+        rule_level_score(&rule_decision, &features, 0),
+        rule_level_score(&rule_decision, &features, 1),
+        rule_level_score(&rule_decision, &features, 2),
+    ];
+
+    // Explore/exploit pick, masked by P(success) ≥ P_min.
+    let pick = engine.pick(&scores);
 
     // Build telemetry event (always, even when we skip enrich).
     if telemetry_cfg.enabled {
@@ -240,33 +260,42 @@ pub async fn decide_posttooluse(
             repo: repo_hash,
             hook_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         };
+        let (arm, propensity) = if let Some(p) = &pick {
+            (
+                match p.arm {
+                    crate::intel::Arm::Champion => "champion".to_string(),
+                    crate::intel::Arm::Explore => "explore".to_string(),
+                },
+                p.propensity,
+            )
+        } else {
+            ("champion".to_string(), 1.0)
+        };
         let policy = PolicyRef {
             version: "rules-0".to_string(),
             mode: hooks.mode.clone(),
-            arm: if hooks.mode == "adaptive" {
-                "adaptive".to_string()
-            } else {
-                hooks.mode.clone()
-            },
-            propensity: Some(1.0),
+            arm,
+            propensity: Some(propensity),
             experiment: None,
         };
         let decision_body = DecisionBody {
-            level: decision.level.as_str().to_string(),
-            reasons: decision.reasons.clone(),
+            level: pick
+                .map(|p| level_to_str(p.action).to_string())
+                .unwrap_or_else(|| rule_decision.level.as_str().to_string()),
+            reasons: rule_decision.reasons.clone(),
             budget: if hooks.budget_bytes > 0 {
                 Some(BudgetBody {
                     cap: hooks.budget_bytes as u64,
-                    used: decision.est_bytes,
-                    truncated: decision.est_bytes > hooks.budget_bytes as u64,
+                    used: rule_decision.est_bytes,
+                    truncated: rule_decision.est_bytes > hooks.budget_bytes as u64,
                 })
             } else {
                 None
             },
-            p_success: None,
+            p_success: pick.map(|p| sigmoid(p.scores[p.action as usize])),
         };
         let cost = CostBody {
-            block_bytes: decision.est_bytes,
+            block_bytes: rule_decision.est_bytes,
             est_tokens: None,
             tokenizer: None,
             hook_ms: started.elapsed().as_millis() as u64,
@@ -290,16 +319,22 @@ pub async fn decide_posttooluse(
     //   off        -> pass through (no enrichment)
     //   full       -> current behaviour (block + caller/callee/flow)
     //   minimal    -> Level 1 pointer only (id, loc, counts)
-    //   adaptive   -> Level 0/1/2 rule-based router; shadow logs but emits as full
-    let (should_emit, level_for_emission) = match hooks.mode.as_str() {
+    //   adaptive   -> P2 pick (rule-based fallback if no engine)
+    //   shadow     -> emit like full, decision already logged
+    let level_for_emission = match hooks.mode.as_str() {
         "off" => return Ok(None),
-        "full" => (true, None),
-        "minimal" => (true, Some(Level::L1)),
-        "adaptive" => (true, Some(decision.level)),
-        "shadow" => (true, None), // emit like full, decision already logged
-        _ => (true, None),
+        "full" => None,
+        "minimal" => Some(Level::L1),
+        "shadow" => None, // emit like full
+        "adaptive" => pick.map(|p| match p.action {
+            0 => Level::L0,
+            1 => Level::L1,
+            _ => Level::L2,
+        }),
+        _ => None,
     };
-    if !should_emit {
+    if hooks.mode == "adaptive" && pick.is_none() {
+        // All actions masked by P_min — fall back to rule decision.
         return Ok(None);
     }
 
@@ -479,6 +514,47 @@ async fn emit_evidence(
         json: Some(evidence),
         explain: full.explain,
     }))
+}
+
+/// Score for each level given the rule decision + features. Higher = more likely useful.
+fn rule_level_score(decision: &crate::route::Decision, features: &crate::features::Features, action: u32) -> f64 {
+    // Action 0=L0 (skip), 1=L1 (pointer), 2=L2 (evidence).
+    // Use rule decision level as prior, adjusted by cost/ambiguity signals.
+    let rule_level = match decision.level {
+        crate::route::Level::L0 => 0u32,
+        crate::route::Level::L1 => 1u32,
+        crate::route::Level::L2 => 2u32,
+    };
+    let mut score = if action == rule_level { 1.0 } else { -1.0 };
+    // Penalize expensive actions.
+    let cost_penalty = (decision.est_bytes as f64) / 1000.0;
+    score -= cost_penalty * match action {
+        0 => 0.0,
+        1 => 0.5,
+        _ => 1.0,
+    };
+    // Boost L2 when ambiguity/mock present.
+    if action == 2 && (features.ambiguous > 0.0 || features.mock_count > 0.0) {
+        score += 2.0;
+    }
+    // Boost L0 when unique low fan-in.
+    if action == 0 && features.unique_symbols <= 1.0 && features.fan_in <= 1.0 {
+        score += 1.0;
+    }
+    score
+}
+
+/// Map action id to Level string.
+fn level_to_str(action: u32) -> &'static str {
+    match action {
+        0 => "L0",
+        1 => "L1",
+        _ => "L2",
+    }
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
 }
 
 #[cfg(test)]
