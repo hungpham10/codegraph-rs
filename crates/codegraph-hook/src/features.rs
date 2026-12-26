@@ -9,6 +9,7 @@ use camino::Utf8Path;
 use codegraph_api::GraphApi;
 
 use crate::envelope::HookPayload;
+use crate::hmm::{HmmModel, observation_for, Phase as HmmPhase};
 use crate::state::SessionState;
 
 /// Extracted feature vector, ordered deliberately so downstream models can
@@ -57,6 +58,13 @@ pub struct Features {
     pub phase_implement: f64,
     pub phase_verify: f64,
     pub phase_debug: f64,
+    /// HMM posterior over hidden phases (P3). Only nonzero when
+    /// [intel] state_model = "hmm".
+    pub phase_posterior_explore: f64,
+    pub phase_posterior_understand: f64,
+    pub phase_posterior_implement: f64,
+    pub phase_posterior_verify: f64,
+    pub phase_posterior_debug: f64,
     pub edits: f64,
     pub edits_unread: f64,
     pub reads_after_edit: f64,
@@ -72,7 +80,7 @@ pub struct Features {
 
 impl Features {
     /// Total number of feature columns.
-    pub const LEN: usize = 39;
+    pub const LEN: usize = 44;
 
     /// Flatten into `f64` vector in the documented order.
     pub fn as_vec(&self) -> Vec<f64> {
@@ -107,6 +115,11 @@ impl Features {
             self.phase_implement,
             self.phase_verify,
             self.phase_debug,
+            self.phase_posterior_explore,
+            self.phase_posterior_understand,
+            self.phase_posterior_implement,
+            self.phase_posterior_verify,
+            self.phase_posterior_debug,
             self.edits,
             self.edits_unread,
             self.reads_after_edit,
@@ -123,14 +136,14 @@ impl Features {
 /// Extract all features for one PostToolUse decision.
 pub async fn extract(
     api: &GraphApi,
-    root: &Utf8Path,
+    _root: &Utf8Path,
     payload: &HookPayload,
     output: &str,
     state: &SessionState,
     started_at: std::time::Instant,
+    state_model: &str,
 ) -> Features {
     let mut f = Features::default();
-    let _ = root;
 
     // Task.
     let (cat, src) = classify_task(payload, output, state);
@@ -287,6 +300,22 @@ pub async fn extract(
         0.0
     };
     f.tool_calls_in_episode = state.c.tool_calls as f64;
+
+    // HMM posterior over hidden phases (P3).
+    if state_model == "hmm" {
+        let mut obs: Vec<usize> = Vec::new();
+        for s in &state.search {
+            obs.push(observation_for(&s.prog, state.edits.len()));
+        }
+        obs.push(observation_for(&payload.tool_name, state.edits.len()));
+        let model = HmmModel::default();
+        let post = model.forward(&obs);
+        f.phase_posterior_explore = post[HmmPhase::Explore.index()];
+        f.phase_posterior_understand = post[HmmPhase::Understand.index()];
+        f.phase_posterior_implement = post[HmmPhase::Implement.index()];
+        f.phase_posterior_verify = post[HmmPhase::Verify.index()];
+        f.phase_posterior_debug = post[HmmPhase::Debug.index()];
+    }
 
     // Cost signals.
     f.graph_ms = 0.0; // filled by caller if it times graph calls

@@ -69,6 +69,8 @@ pub struct IntelConfig {
     pub epsilon_cap_per_session: u32,
     pub explore_window: String,
     pub p_min: f64,
+    /// State estimation model: "fsm" (heuristic, default) or "hmm".
+    pub state_model: String,
 }
 
 impl HooksConfig {
@@ -267,6 +269,11 @@ pub fn load_intel(root: &Utf8PathBuf) -> IntelConfig {
         .unwrap_or("adjacent")
         .to_string();
     cfg.p_min = table.get("p_min").and_then(|v| v.as_float()).unwrap_or(0.9);
+    cfg.state_model = table
+        .get("state_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fsm")
+        .to_string();
     cfg
 }
 
