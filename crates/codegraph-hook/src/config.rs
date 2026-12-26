@@ -39,7 +39,7 @@ pub struct HooksConfig {
 }
 
 /// Telemetry settings.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TelemetryConfig {
     pub enabled: bool,
     pub dir: String,
@@ -47,6 +47,19 @@ pub struct TelemetryConfig {
     pub max_file_bytes: u64,
     pub keep_days: u64,
     pub sink: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: ".codegraph/telemetry".to_string(),
+            log_queries: false,
+            max_file_bytes: 8 * 1024 * 1024,
+            keep_days: 14,
+            sink: "file".to_string(),
+        }
+    }
 }
 
 /// Intelligence / learning settings.

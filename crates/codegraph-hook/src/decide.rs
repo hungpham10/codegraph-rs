@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{load, load_telemetry};
+use crate::enrich::parse_match_lines;
 use crate::envelope::HookPayload;
 use crate::features::extract;
 use crate::modules::{MatchedModule, ModuleHost, Normalized, ToolInvocation};
-use crate::route::decide as route_decide;
+use crate::route::{decide as route_decide, Level};
 use crate::shell::{analyze_command, is_pipe_filter, reassemble_command};
 use crate::state::session_key;
 use crate::telemetry::{
@@ -226,9 +227,8 @@ pub async fn decide_posttooluse(
 
     // Build telemetry event (always, even when we skip enrich).
     if telemetry_cfg.enabled {
-        let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
-            root.join(".codegraph").join(&telemetry_cfg.dir),
-        ));
+        let sink: Box<dyn crate::telemetry::Sink> =
+            Box::new(crate::telemetry::FileSink::new(root.join(&telemetry_cfg.dir)));
         let telemetry = Telemetry::new(sink);
         let repo_hash = Some(crate::features::sha256_hex(root.to_string().as_ref()));
         let run = RunRef {
@@ -286,8 +286,20 @@ pub async fn decide_posttooluse(
         let _ = telemetry.flush();
     }
 
-    // Only emit enrichment when mode == "full". Adaptive/shadow does not change output at P0.
-    if hooks.mode != "full" {
+    // Mode dispatch:
+    //   off        -> pass through (no enrichment)
+    //   full       -> current behaviour (block + caller/callee/flow)
+    //   minimal    -> Level 1 pointer only (id, loc, counts)
+    //   adaptive   -> Level 0/1/2 rule-based router; shadow logs but emits as full
+    let (should_emit, level_for_emission) = match hooks.mode.as_str() {
+        "off" => return Ok(None),
+        "full" => (true, None),
+        "minimal" => (true, Some(Level::L1)),
+        "adaptive" => (true, Some(decision.level)),
+        "shadow" => (true, None), // emit like full, decision already logged
+        _ => (true, None),
+    };
+    if !should_emit {
         return Ok(None);
     }
 
@@ -296,7 +308,7 @@ pub async fn decide_posttooluse(
         host.apply_settings(id, raw);
     }
 
-    // Native tool path: unchanged behaviour.
+    // Native tool path.
     if payload.surface == crate::envelope::Surface::Tool {
         let Some(inv) = ToolInvocation::from_payload(payload) else {
             return Ok(None);
@@ -304,12 +316,19 @@ pub async fn decide_posttooluse(
         let Some(matched) = route_tool(&host, &inv) else {
             return Ok(None);
         };
-        return host
-            .enrich_module(matched, api.as_ref(), &inv, output)
-            .await;
+        return emit_enriched(
+            api.as_ref(),
+            &host,
+            matched,
+            &inv,
+            output,
+            level_for_emission,
+            hooks.budget_bytes,
+        )
+        .await;
     }
 
-    // Shell path: enrich the segment that produced the result.
+    // Shell path.
     let Some(inv) = shell_invocation_from_payload(payload) else {
         return Ok(None);
     };
@@ -327,8 +346,139 @@ pub async fn decide_posttooluse(
     let Some(matched) = host.route(&seg_inv) else {
         return Ok(None);
     };
-    host.enrich_module(matched, api.as_ref(), &seg_inv, output)
-        .await
+    emit_enriched(
+        api.as_ref(),
+        &host,
+        matched,
+        &seg_inv,
+        output,
+        level_for_emission,
+        hooks.budget_bytes,
+    )
+    .await
+}
+
+/// Emit enrichment through the matched module, honouring `level`:
+/// - `None` -> full block (current behaviour).
+/// - `Some(Level::L0)` -> skip (pass through).
+/// - `Some(Level::L1)` -> compact pointer block.
+/// - `Some(Level::L2)` -> evidence block (budget-capped).
+async fn emit_enriched(
+    api: &GraphApi,
+    host: &ModuleHost,
+    matched: MatchedModule,
+    inv: &ToolInvocation,
+    output: &str,
+    level: Option<Level>,
+    budget_bytes: usize,
+) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
+    match level {
+        Some(Level::L0) => return Ok(None),
+        Some(Level::L2) => {
+            return emit_evidence(api, host, matched, inv, output, budget_bytes).await;
+        }
+        _ => {}
+    }
+    let Some(full) = host.enrich_module(matched, api, inv, output).await? else {
+        return Ok(None);
+    };
+    match level {
+        Some(Level::L1) => {
+            // Replace block with compact pointer; keep explain.
+            let pointer = render_pointer_block(&full);
+            Ok(Some(crate::enrich::Enrichment {
+                block: pointer,
+                json: full.json,
+                explain: full.explain,
+            }))
+        }
+        _ => Ok(Some(full)),
+    }
+}
+
+/// Render a compact L1 pointer block: symbol id/location + caller/callee/impl counts.
+fn render_pointer_block(enrichment: &crate::enrich::Enrichment) -> Option<String> {
+    let Some(block) = &enrichment.block else {
+        return None;
+    };
+    let mut out = String::new();
+    out.push_str("\n-- codegraph enrichment --\n");
+    // The full block is `-- codegraph enrichment --\n{symbol}:{file}:{line}-{end} [{kind}]\n...`;
+    // Extract symbol header lines (skip the leading banner) and compress to id/loc/counts.
+    let mut header = String::new();
+    for line in block.lines().skip(1) {
+        if line.trim().is_empty()
+            || line.starts_with("  callers")
+            || line.starts_with("  callees")
+            || line.starts_with("  flow")
+        {
+            continue;
+        }
+        header.push_str(line);
+        header.push(' ');
+    }
+    if header.trim().is_empty() {
+        return None;
+    }
+    out.push_str(header.trim());
+    out.push('\n');
+    if !enrichment.explain.is_empty() {
+        out.push_str(&format!("  explain: {}\n", enrichment.explain.join("; ")));
+    }
+    Some(out)
+}
+
+/// Emit L2 evidence JSON compact block, budget-capped.
+async fn emit_evidence(
+    api: &GraphApi,
+    host: &ModuleHost,
+    matched: MatchedModule,
+    inv: &ToolInvocation,
+    output: &str,
+    budget_bytes: usize,
+) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
+    let Some(full) = host.enrich_module(matched, api, inv, output).await? else {
+        return Ok(None);
+    };
+    // Build compact evidence JSON from the parsed matches + enriched symbols.
+    let matches = parse_match_lines(output, inv.workspace_root.as_ref());
+    let mut symbols: Vec<serde_json::Value> = Vec::new();
+    for (path, line) in matches.iter().map(|(p, l, _)| (p.clone(), *l)) {
+        if let Some(sym) = api.symbol_at(&path, line).await {
+            let callers = api.callers(sym.id, 1).await.unwrap_or_default();
+            let callees = api.callees(sym.id).await.unwrap_or_default();
+            symbols.push(serde_json::json!({
+                "id": sym.id,
+                "name": sym.name,
+                "kind": sym.kind.as_str(),
+                "loc": format!("{}:{}-{}", sym.file, sym.line, sym.end_line),
+                "rel": {
+                    "callers": callers.len(),
+                    "callees": callees.len(),
+                },
+                "ev": [
+                    {"t": "def", "loc": format!("{}:{}", sym.file, sym.line)}
+                ],
+            }));
+        }
+    }
+    let evidence = serde_json::json!({
+        "v": 1,
+        "trunc": false,
+        "sym": symbols,
+    });
+    let evidence_str = serde_json::to_string(&evidence)?;
+    let truncated = budget_bytes > 0 && evidence_str.len() > budget_bytes;
+    let block = if truncated {
+        format!("\n-- codegraph enrichment --\n{}", &evidence_str[..budget_bytes])
+    } else {
+        format!("\n-- codegraph enrichment --\n{}", evidence_str)
+    };
+    Ok(Some(crate::enrich::Enrichment {
+        block: Some(block),
+        json: Some(evidence),
+        explain: full.explain,
+    }))
 }
 
 #[cfg(test)]

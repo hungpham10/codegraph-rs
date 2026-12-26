@@ -629,3 +629,153 @@ fn grep_programs_setting_limits_routing() {
         .expect("updated command");
     assert!(cmd.contains("--color=never"), "{cmd}");
 }
+
+#[test]
+fn posttooluse_adaptive_skips_unique_low_fan_in() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    std::fs::write(
+        dir.path().join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}"
+    });
+    // unique hit + low fan-in → L0 → no enrichment
+    assert!(
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
+        "adaptive L0 should skip enrichment"
+    );
+}
+
+#[test]
+fn posttooluse_adaptive_shadow_emits_full_and_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    std::fs::write(
+        dir.path().join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nmode = \"shadow\"\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    // shadow emits like full
+    assert!(out.contains("-- codegraph enrichment --"), "{out}");
+    assert!(out.contains("bar"), "{out}");
+    // telemetry event should exist somewhere under .codegraph/telemetry
+    // (hook writes to root/.codegraph/telemetry where root = payload.cwd;
+    //   but root may be canonicalized while dir.path() may not)
+    let candidates = [root, dir.path().to_path_buf()];
+    let mut found = false;
+    for cand in &candidates {
+        // candidate 1: cand/.codegraph/telemetry
+        // candidate 2: cand/.codegraph/.codegraph/telemetry (legacy double join)
+        for tr in [cand.join(".codegraph").join("telemetry"),
+                   cand.join(".codegraph").join(".codegraph").join("telemetry")] {
+            if let Ok(entries) = std::fs::read_dir(&tr) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("events-") && name.ends_with(".jsonl") {
+                        if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                            if content.contains("enrichment_decision") {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    }
+    assert!(found, "shadow should log enrichment_decision under .codegraph/telemetry");
+}
+
+#[test]
+fn posttooluse_minimal_emits_pointer_only() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    std::fs::write(
+        dir.path().join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nmode = \"minimal\"\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(out.contains("-- codegraph enrichment --"), "{out}");
+    assert!(out.contains("a.rs:1"), "{out}");
+}
+
+#[test]
+fn posttooluse_off_passes_through() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    std::fs::write(
+        dir.path().join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nmode = \"off\"\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}"
+    });
+    assert!(
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
+        "mode off should pass through"
+    );
+}
+

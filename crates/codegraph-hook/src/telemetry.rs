@@ -431,7 +431,7 @@ fn parse_yyyymmdd(s: &str) -> Result<u64, std::num::ParseIntError> {
     Ok(days * 86400)
 }
 
-fn today_str() -> String {
+pub fn today_str() -> String {
     // Simplistic UTC date; fine for rollover granularity.
     let secs = now_secs();
     let days = secs / 86400;
