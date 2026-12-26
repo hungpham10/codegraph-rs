@@ -14,12 +14,24 @@ pub mod config;
 pub mod decide;
 pub mod enrich;
 pub mod envelope;
+pub mod features;
 pub mod modules;
 pub mod render;
+pub mod route;
 pub mod shell;
 pub mod stamp;
+pub mod state;
+pub mod telemetry;
 
 pub use config::{load, HooksConfig, ToolModuleRaw};
 pub use decide::{decide_posttooluse, decide_pretooluse, Action};
 pub use envelope::HookPayload;
+pub use features::Features;
 pub use modules::ToolInvocation;
+pub use state::{session_key, SessionSource};
+pub use telemetry::{decision_event, feature_map, outcome_event, usage_event};
+pub use telemetry::{
+    CostBody, DecisionBody, EnrichmentDecision, EpisodeOutcome, EpisodeUsage, EvidenceItem,
+    PerfBody, PolicyRef, RunRef, SegmentBody, Telemetry, TelemetryEvent, TelemetryPayload,
+    VerifyBody,
+};

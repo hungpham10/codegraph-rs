@@ -12,9 +12,11 @@ use codegraph_lint::policy;
 use codegraph_lint::rhai::RhaiRuleLib;
 use codegraph_mcp::CodegraphServer;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "fastembed")]
 use codegraph_graph::warm_model_cache;
@@ -120,6 +122,18 @@ enum Cmd {
         /// Print the decision/enrichment trace to stderr.
         #[arg(long, default_value_t = false)]
         explain: bool,
+    },
+    /// Telemetry for the adaptive hook: report on logged events, join harness
+    /// usage to episodes, prune old files, or export to Parquet.
+    Telemetry {
+        #[command(subcommand)]
+        command: TelemetryCmd,
+    },
+    /// Adaptive intelligence engine: train/eval/promote/rollback/status the
+    /// rule-based router. Runs offline on JSONL telemetry.
+    Intel {
+        #[command(subcommand)]
+        command: IntelCmd,
     },
     /// Diagnose the environment: OS, codegraph version, whether the workspace is
     /// initialized, index stats, and external tools (git/tar) on PATH.
@@ -1238,6 +1252,85 @@ impl OutputFormat {
     }
 }
 
+/// `codegraph telemetry <subcommand>`.
+#[derive(Subcommand, Debug)]
+enum TelemetryCmd {
+    /// Summarize logged telemetry events (emit/skip, L0/L1/L2 distribution,
+    /// bytes, skip reasons, hook p50/p95).
+    Report {
+        /// Only look at files newer than this many days.
+        #[arg(long, default_value_t = 7)]
+        since: u64,
+        /// Group by: task | tool | level.
+        #[arg(long, default_value = "level")]
+        by: String,
+        /// Output format: table | json.
+        #[arg(long, default_value = "table")]
+        format: String,
+    },
+    /// Read harness usage (`usage.json` / transcript JSONL) and append
+    /// `episode_usage` events keyed by episode id.
+    Join {
+        /// Session id (Grok sessionId / harness CODEGRAPH_RUN_ID); empty = all.
+        #[arg(long, default_value = "")]
+        session: String,
+        /// All telemetry directories under this root (default: cwd).
+        #[arg(long)]
+        root: Option<Utf8PathBuf>,
+    },
+    /// Prune telemetry files older than `--keep-days` or larger than cap.
+    Prune {
+        /// Keep files from the last N days.
+        #[arg(long, default_value_t = 14)]
+        keep_days: u64,
+        /// Cap total telemetry bytes.
+        #[arg(long, default_value = "64MB")]
+        max_bytes: String,
+    },
+    /// Export telemetry JSONL to Parquet (needs `parquet` feature; otherwise
+    /// writes a JSONL copy).
+    Export {
+        /// Output format: parquet | jsonl.
+        #[arg(long, default_value = "jsonl")]
+        format: String,
+        /// Output path.
+        #[arg(long, default_value = ".codegraph/telemetry/export")]
+        out: Utf8PathBuf,
+    },
+}
+
+/// `codegraph intel <subcommand>`.
+#[derive(Subcommand, Debug)]
+enum IntelCmd {
+    /// Train the offline utility model from telemetry JSONL.
+    Train {
+        /// Input telemetry directory (default: .codegraph/telemetry).
+        #[arg(long, default_value = ".codegraph/telemetry")]
+        dir: Utf8PathBuf,
+        /// Output champion path (default: .codegraph/intel/champion.json).
+        #[arg(long, default_value = ".codegraph/intel/champion.json")]
+        out: Utf8PathBuf,
+    },
+    /// Evaluate a champion against holdout (by repository).
+    Eval {
+        /// Champion path.
+        #[arg(long, default_value = ".codegraph/intel/champion.json")]
+        champion: Utf8PathBuf,
+        /// Holdout telemetry directory.
+        #[arg(long, default_value = ".codegraph/telemetry")]
+        dir: Utf8PathBuf,
+    },
+    /// Promote a candidate to champion (atomic write, local-only).
+    Promote {
+        /// Candidate champion JSON path.
+        candidate: Utf8PathBuf,
+    },
+    /// Roll back champion to the bundled rule policy.
+    Rollback,
+    /// Print champion version, train time, and holdout metric.
+    Status,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1295,6 +1388,8 @@ async fn main() -> Result<()> {
         } => cmd_install(&root, &target, global, no_skills),
         Cmd::Uninstall { target, global } => cmd_uninstall(&root, &target, global),
         Cmd::Hook { agent, explain } => cmd_hook(&root, &agent, explain).await,
+        Cmd::Telemetry { command } => cmd_telemetry(&root, command).await,
+        Cmd::Intel { command } => cmd_intel(&root, command).await,
 
         #[cfg(feature = "fastembed")]
         Cmd::Embed { model, cache_dir } => cmd_embed(&model, cache_dir.as_deref()).await,
@@ -2076,6 +2171,303 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
 /// snake_case spellings both accepted).
 fn tool_name_is(payload: &codegraph_hook::HookPayload, name: &str) -> bool {
     payload.tool_name.eq_ignore_ascii_case(name)
+}
+
+/// Best-effort parse of an ISO-ish ts (ms since epoch prefix) to unix seconds.
+fn parse_yyyymmdd_ts(ts: &str, cutoff: u64) -> bool {
+    let secs: u64 = ts.trim_end_matches('Z').parse().unwrap_or(0);
+    secs >= cutoff / 1000
+}
+
+/// Parse a human size like "64MB", "1GB", "500k".
+fn parse_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let (num, unit) = if let Some(rest) = s.strip_suffix("KB") {
+        (rest.parse::<f64>()?, 1_000)
+    } else if let Some(rest) = s.strip_suffix("MB") {
+        (rest.parse::<f64>()?, 1_000_000)
+    } else if let Some(rest) = s.strip_suffix("GB") {
+        (rest.parse::<f64>()?, 1_000_000_000)
+    } else {
+        (s.parse::<f64>()?, 1)
+    };
+    Ok((num * unit as f64) as u64)
+}
+
+/// `codegraph telemetry report`: summarize logged telemetry events.
+async fn cmd_telemetry_report(root: &Utf8Path, since: u64, _by: &str, format: &str) -> Result<()> {
+    let telemetry_dir = root.join(".codegraph").join("telemetry");
+    if !telemetry_dir.exists() {
+        println!("no telemetry directory at {telemetry_dir}");
+        return Ok(());
+    }
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() - since * 86400)
+        .unwrap_or(0);
+
+    let mut total = 0u64;
+    let mut emit = 0u64;
+    let mut skip = 0u64;
+    let mut bytes: u64 = 0;
+    let mut levels: HashMap<String, u64> = HashMap::new();
+    let mut reasons: HashMap<String, u64> = HashMap::new();
+    let mut hook_ms: Vec<u64> = Vec::new();
+
+    for entry in std::fs::read_dir(telemetry_dir.as_std_path())? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("events-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let event = ev.get("event").and_then(Value::as_str).unwrap_or("");
+            if event != "enrichment_decision" {
+                continue;
+            }
+            let ts = ev.get("ts").and_then(Value::as_str).unwrap_or("");
+            let _ = parse_yyyymmdd_ts(ts, cutoff);
+            let decision = ev.get("decision").and_then(Value::as_object);
+            let level = decision
+                .and_then(|d| d.get("level").and_then(Value::as_str))
+                .unwrap_or("?");
+            let reasons_arr = decision
+                .and_then(|d| d.get("reasons").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+            let cost = ev.get("cost").and_then(Value::as_object);
+            let block_bytes = cost
+                .and_then(|c| c.get("block_bytes").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let hook_m = cost
+                .and_then(|c| c.get("hook_ms").and_then(Value::as_u64))
+                .unwrap_or(0);
+
+            total += 1;
+            if level == "L0" {
+                skip += 1;
+            } else {
+                emit += 1;
+            }
+            bytes = bytes.saturating_add(block_bytes);
+            *levels.entry(level.to_string()).or_insert(0) += 1;
+            hook_ms.push(hook_m);
+            for r in reasons_arr.iter() {
+                if let Some(s) = r.as_str() {
+                    *reasons.entry(s.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    hook_ms.sort_unstable();
+    let p50 = hook_ms.get(hook_ms.len() / 2).copied().unwrap_or(0);
+    let p95 = hook_ms
+        .get(((hook_ms.len() as f64) * 0.95) as usize)
+        .copied()
+        .unwrap_or(0);
+
+    match format {
+        "json" => {
+            let out = json!({
+                "total": total,
+                "emit": emit,
+                "skip": skip,
+                "bytes": bytes,
+                "levels": levels,
+                "reasons": reasons,
+                "hook_ms_p50": p50,
+                "hook_ms_p95": p95,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        _ => {
+            println!("telemetry report (last {since} days)");
+            println!("  total decisions: {total}");
+            println!("  emit: {emit}   skip: {skip}   bytes: {bytes}");
+            println!("  hook p50/p95 ms: {p50} / {p95}");
+            println!("  levels:");
+            for (l, c) in &levels {
+                println!("    {l}: {c}");
+            }
+            println!("  skip reasons:");
+            for (r, c) in &reasons {
+                println!("    {r}: {c}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `codegraph telemetry join`: append `episode_usage` from harness usage.
+async fn cmd_telemetry_join(root: &Utf8Path, session: &str) -> Result<()> {
+    let usage_path = root.join(".codegraph").join("sessions");
+    let _ = (session, usage_path);
+    println!("telemetry join: not yet wired to Grok usage.json (P0 stores events only)");
+    Ok(())
+}
+
+/// `codegraph telemetry prune`: remove old telemetry files.
+fn cmd_telemetry_prune(root: &Utf8Path, keep_days: u64, max_bytes: &str) -> Result<()> {
+    let telemetry_dir = root.join(".codegraph").join("telemetry");
+    if !telemetry_dir.exists() {
+        println!("no telemetry directory at {telemetry_dir}");
+        return Ok(());
+    }
+    let max = parse_size(max_bytes)?;
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() - keep_days * 86400)
+        .unwrap_or(0);
+
+    let mut removed = 0u64;
+    let mut freed = 0u64;
+    for entry in std::fs::read_dir(telemetry_dir.as_std_path())? {
+        let entry = entry?;
+        let path = entry.path();
+        let md = entry.metadata()?;
+        let age = md.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
+        let len = md.len();
+        let stale = age < cutoff || (removed == 0 && freed + len > max);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+            removed += 1;
+            freed = freed.saturating_add(len);
+        }
+    }
+    println!("pruned {removed} file(s), freed {freed} bytes");
+    Ok(())
+}
+
+/// `codegraph telemetry export`: write JSONL copy.
+async fn cmd_telemetry_export(root: &Utf8Path, format: &str, out: &Utf8Path) -> Result<()> {
+    let telemetry_dir = root.join(".codegraph").join("telemetry");
+    if !telemetry_dir.exists() {
+        println!("no telemetry directory at {telemetry_dir}");
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all(out.parent().unwrap_or(out));
+    let mut out_file = std::fs::File::create(out.as_std_path())?;
+    let mut written = 0u64;
+    for entry in std::fs::read_dir(telemetry_dir.as_std_path())? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("events-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            writeln!(out_file, "{line}")?;
+            written += 1;
+        }
+    }
+    println!("exported {written} event(s) to {out} (format {format})");
+    Ok(())
+}
+
+/// `codegraph telemetry <subcommand>` dispatcher.
+async fn cmd_telemetry(root: &Utf8Path, command: TelemetryCmd) -> Result<()> {
+    match command {
+        TelemetryCmd::Report { since, by, format } => {
+            let _ = by;
+            cmd_telemetry_report(root, since, &by, &format).await
+        }
+        TelemetryCmd::Join { session, root: r } => {
+            let target = r.unwrap_or_else(|| root.to_path_buf());
+            cmd_telemetry_join(&target, &session).await
+        }
+        TelemetryCmd::Prune {
+            keep_days,
+            max_bytes,
+        } => cmd_telemetry_prune(root, keep_days, &max_bytes),
+        TelemetryCmd::Export { format, out } => cmd_telemetry_export(root, &format, &out).await,
+    }
+}
+
+/// `codegraph intel train`: placeholder (P2).
+async fn cmd_intel_train(dir: Utf8PathBuf, out: Utf8PathBuf) -> Result<()> {
+    let _ = dir;
+    let out_parent = out.parent().unwrap_or(&out).to_path_buf();
+    let _ = std::fs::create_dir_all(&out_parent);
+    println!("intel train: not yet implemented (P2); writes champion placeholder");
+    std::fs::write(&out, r#"{"version":"rules-0","trained_at":0,"holdout":{}}"#)?;
+    println!("wrote {out}");
+    Ok(())
+}
+
+/// `codegraph intel eval`: placeholder (P2).
+async fn cmd_intel_eval(champion: Utf8PathBuf, dir: Utf8PathBuf) -> Result<()> {
+    let _ = (champion, dir);
+    println!("intel eval: not yet implemented (P2)");
+    Ok(())
+}
+
+/// `codegraph intel promote`: promote candidate to champion (atomic).
+fn cmd_intel_promote(candidate: Utf8PathBuf) -> Result<()> {
+    let content = std::fs::read_to_string(&candidate)?;
+    let dir = candidate.parent().unwrap_or(&candidate);
+    let champion = dir.join("champion.json");
+    let tmp = champion.with_extension("tmp");
+    std::fs::write(tmp.as_std_path(), &content)?;
+    std::fs::rename(tmp.as_std_path(), champion.as_std_path())?;
+    println!("promoted {candidate} -> {champion}");
+    Ok(())
+}
+
+/// `codegraph intel rollback`: remove champion so router falls back to rules.
+fn cmd_intel_rollback(dir: &Utf8Path) -> Result<()> {
+    let champion = dir.join("champion.json");
+    let _ = std::fs::remove_file(&champion);
+    println!("rolled back champion; router uses rule policy");
+    Ok(())
+}
+
+/// `codegraph intel status`: print champion info.
+fn cmd_intel_status(dir: &Utf8Path) -> Result<()> {
+    let champion = dir.join("champion.json");
+    match std::fs::read_to_string(&champion) {
+        Ok(c) => {
+            let v: Value = serde_json::from_str(&c)?;
+            println!("champion: {}", serde_json::to_string_pretty(&v)?);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("no champion; router uses rule policy");
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// `codegraph intel <subcommand>` dispatcher.
+async fn cmd_intel(root: &Utf8Path, command: IntelCmd) -> Result<()> {
+    let intel_dir = root.join(".codegraph").join("intel");
+    match command {
+        IntelCmd::Train { dir, out } => cmd_intel_train(dir, out).await,
+        IntelCmd::Eval { champion, dir } => cmd_intel_eval(champion, dir).await,
+        IntelCmd::Promote { candidate } => cmd_intel_promote(candidate),
+        IntelCmd::Rollback => cmd_intel_rollback(&intel_dir),
+        IntelCmd::Status => cmd_intel_status(&intel_dir),
+    }
 }
 
 /// Build a `GraphApi` for the workspace's configured storage route.

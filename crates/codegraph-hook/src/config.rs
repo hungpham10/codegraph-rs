@@ -26,6 +26,36 @@ pub struct HooksConfig {
     /// Block a Stop when `.codegraph/policy.toml` or `config.toml` changed this
     /// turn, so the agent cannot silently weaken the lint gate. Default `true`.
     pub protect_lint_config: bool,
+    /// Hook mode: `off` = pass-through, `minimal` = Level 1 only,
+    /// `full` = current behavior, `adaptive` = rule-based router (P1).
+    pub mode: String,
+    /// In adaptive mode: compute the shadow decision and log it, but still emit
+    /// output as `full`. Used to measure what adaptive would have done.
+    pub shadow: bool,
+    /// Hard byte cap on one enrichment block (0 = unlimited, keeps old behavior).
+    pub budget_bytes: usize,
+    /// Hard cap on enrichment emissions per session (0 = unlimited).
+    pub max_per_session: usize,
+}
+
+/// Telemetry settings.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub dir: String,
+    pub log_queries: bool,
+    pub max_file_bytes: u64,
+    pub keep_days: u64,
+    pub sink: String,
+}
+
+/// Intelligence / learning settings.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct IntelConfig {
+    pub epsilon: f64,
+    pub epsilon_cap_per_session: u32,
+    pub explore_window: String,
+    pub p_min: f64,
 }
 
 impl HooksConfig {
@@ -37,6 +67,10 @@ impl HooksConfig {
                 max_matches: 200,
                 lint_on_stop: false,
                 protect_lint_config: true,
+                mode: "full".to_string(),
+                shadow: true,
+                budget_bytes: 0,
+                max_per_session: 0,
             };
         };
         parse_hooks(&value).unwrap_or(Self {
@@ -45,6 +79,10 @@ impl HooksConfig {
             max_matches: 200,
             lint_on_stop: false,
             protect_lint_config: true,
+            mode: "full".to_string(),
+            shadow: true,
+            budget_bytes: 0,
+            max_per_session: 0,
         })
     }
 }
@@ -126,7 +164,97 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
             .get("protect_lint_config")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        mode: table
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("full")
+            .to_string(),
+        shadow: table
+            .get("shadow")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        budget_bytes: table
+            .get("budget_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0)
+            .max(0) as usize,
+        max_per_session: table
+            .get("max_per_session")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0)
+            .max(0) as usize,
     })
+}
+
+pub fn load_telemetry(root: &Utf8PathBuf) -> TelemetryConfig {
+    let mut cfg = TelemetryConfig::default();
+    let Ok(text) = std::fs::read_to_string(root.join(".codegraph").join("config.toml")) else {
+        return cfg;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+        return cfg;
+    };
+    let Some(table) = value.get("telemetry").and_then(|v| v.as_table()) else {
+        return cfg;
+    };
+    cfg.enabled = table
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    cfg.dir = table
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or(".codegraph/telemetry")
+        .to_string();
+    cfg.log_queries = table
+        .get("log_queries")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    cfg.max_file_bytes = table
+        .get("max_file_bytes")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(8 * 1024 * 1024)
+        .max(0) as u64;
+    cfg.keep_days = table
+        .get("keep_days")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(14)
+        .max(0) as u64;
+    cfg.sink = table
+        .get("sink")
+        .and_then(|v| v.as_str())
+        .unwrap_or("file")
+        .to_string();
+    cfg
+}
+
+pub fn load_intel(root: &Utf8PathBuf) -> IntelConfig {
+    let mut cfg = IntelConfig::default();
+    let Ok(text) = std::fs::read_to_string(root.join(".codegraph").join("config.toml")) else {
+        return cfg;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+        return cfg;
+    };
+    let Some(table) = value.get("intel").and_then(|v| v.as_table()) else {
+        return cfg;
+    };
+    cfg.epsilon = table
+        .get("epsilon")
+        .and_then(|v| v.as_float())
+        .unwrap_or(0.05);
+    cfg.epsilon_cap_per_session = table
+        .get("epsilon_cap_per_session")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(2)
+        .max(0) as u32;
+    cfg.explore_window = table
+        .get("explore_window")
+        .and_then(|v| v.as_str())
+        .unwrap_or("adjacent")
+        .to_string();
+    cfg.p_min = table.get("p_min").and_then(|v| v.as_float()).unwrap_or(0.9);
+    cfg
 }
 
 fn parse_modules(value: &toml::Value, modules: &mut BTreeMap<String, ToolModuleRaw>) {

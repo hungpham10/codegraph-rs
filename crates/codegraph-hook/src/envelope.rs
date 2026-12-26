@@ -55,6 +55,15 @@ pub struct HookPayload {
     pub session_id: Option<String>,
     /// `Stop` only: text of the agent's final response this turn.
     pub last_assistant_message: Option<String>,
+    /// `toolUseId` / `tool_use_id` / `toolCallId` when the harness provides it —
+    /// used to correlate a decision event with its tool call and later events.
+    pub tool_call_id: Option<String>,
+    /// `promptId` / `prompt_id` when the harness provides it — identifies the
+    /// user turn / prompt that triggered this tool call.
+    pub prompt_id: Option<String>,
+    /// `turnId` / `turn_id` when the harness provides it — sequence of this turn
+    /// inside the session.
+    pub turn_id: Option<String>,
 }
 
 impl HookPayload {
@@ -73,6 +82,9 @@ impl HookPayload {
             stop_reason: None,
             session_id: None,
             last_assistant_message: None,
+            tool_call_id: None,
+            prompt_id: None,
+            turn_id: None,
         }
     }
 
@@ -182,6 +194,29 @@ impl HookPayload {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let tool_call_id = obj
+            .get("tool_call_id")
+            .or_else(|| obj.get("tool_use_id"))
+            .or_else(|| obj.get("toolCallId"))
+            .or_else(|| obj.get("toolUseId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let prompt_id = obj
+            .get("prompt_id")
+            .or_else(|| obj.get("promptId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let turn_id = obj
+            .get("turn_id")
+            .or_else(|| obj.get("turnId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         Self {
             event,
             surface,
@@ -195,6 +230,9 @@ impl HookPayload {
             stop_reason,
             session_id,
             last_assistant_message,
+            tool_call_id,
+            prompt_id,
+            turn_id,
         }
     }
 
@@ -219,9 +257,62 @@ impl<'de> Deserialize<'de> for HookPayload {
 
 impl Serialize for HookPayload {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        serde_json::to_value(self)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(s)
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(14))?;
+        map.serialize_key("event")?;
+        map.serialize_value(&self.event)?;
+        map.serialize_key("surface")?;
+        map.serialize_value(&match self.surface {
+            Surface::Shell => "shell",
+            Surface::Tool => "tool",
+        })?;
+        map.serialize_key("tool_name")?;
+        map.serialize_value(&self.tool_name)?;
+        map.serialize_key("tool_input")?;
+        map.serialize_value(&self.tool_input)?;
+        if let Some(r) = &self.tool_result {
+            map.serialize_key("tool_result")?;
+            map.serialize_value(r)?;
+        }
+        map.serialize_key("stop_hook_active")?;
+        map.serialize_value(&self.stop_hook_active)?;
+        if let Some(c) = self.cwd.as_deref() {
+            map.serialize_key("cwd")?;
+            map.serialize_value(&c.to_string())?;
+        }
+        if let Some(r) = self.workspace_root.as_deref() {
+            map.serialize_key("workspace_root")?;
+            map.serialize_value(&r.to_string())?;
+        }
+        if let Some(c) = self.command.as_deref() {
+            map.serialize_key("command")?;
+            map.serialize_value(c)?;
+        }
+        if let Some(r) = self.stop_reason.as_deref() {
+            map.serialize_key("stop_reason")?;
+            map.serialize_value(r)?;
+        }
+        if let Some(sid) = self.session_id.as_deref() {
+            map.serialize_key("session_id")?;
+            map.serialize_value(sid)?;
+        }
+        if let Some(m2) = self.last_assistant_message.as_deref() {
+            map.serialize_key("last_assistant_message")?;
+            map.serialize_value(m2)?;
+        }
+        if let Some(t) = self.tool_call_id.as_deref() {
+            map.serialize_key("tool_call_id")?;
+            map.serialize_value(t)?;
+        }
+        if let Some(p) = self.prompt_id.as_deref() {
+            map.serialize_key("prompt_id")?;
+            map.serialize_value(p)?;
+        }
+        if let Some(t) = self.turn_id.as_deref() {
+            map.serialize_key("turn_id")?;
+            map.serialize_value(t)?;
+        }
+        map.end()
     }
 }
 
@@ -249,6 +340,28 @@ impl From<HookPayload> for Value {
         }
         if let Some(c) = p.command.as_deref() {
             m.insert("command".into(), Value::String(c.to_string()));
+        }
+        m.insert("stop_hook_active".into(), Value::Bool(p.stop_hook_active));
+        if let Some(r) = p.stop_reason.as_deref() {
+            m.insert("stop_reason".into(), Value::String(r.to_string()));
+        }
+        if let Some(s) = p.session_id.as_deref() {
+            m.insert("session_id".into(), Value::String(s.to_string()));
+        }
+        if let Some(m2) = p.last_assistant_message.as_deref() {
+            m.insert(
+                "last_assistant_message".into(),
+                Value::String(m2.to_string()),
+            );
+        }
+        if let Some(t) = p.tool_call_id.as_deref() {
+            m.insert("tool_call_id".into(), Value::String(t.to_string()));
+        }
+        if let Some(p) = p.prompt_id.as_deref() {
+            m.insert("prompt_id".into(), Value::String(p.to_string()));
+        }
+        if let Some(t) = p.turn_id.as_deref() {
+            m.insert("turn_id".into(), Value::String(t.to_string()));
         }
         Value::Object(m)
     }
@@ -283,12 +396,36 @@ mod tests {
             "toolInput": { "pattern": "foo", "path": "src" },
             "toolResult": { "type": "Grep", "content": "src/a.rs:1:foo" },
             "toolUseId": "tu_1",
+            "sessionId": "session_1",
+            "promptId": "prompt_1",
+            "turnId": "turn_2",
         });
         let p = HookPayload::from_value(raw);
         assert_eq!(p.event, "PostToolUse");
         assert_eq!(p.surface, Surface::Tool);
         assert_eq!(p.tool_name, "Grep");
         assert!(p.tool_result.is_some());
+        assert_eq!(p.tool_call_id.as_deref(), Some("tu_1"));
+        assert_eq!(p.session_id.as_deref(), Some("session_1"));
+        assert_eq!(p.prompt_id.as_deref(), Some("prompt_1"));
+        assert_eq!(p.turn_id.as_deref(), Some("turn_2"));
+    }
+
+    #[test]
+    fn round_trip_keeps_new_fields() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "read_file",
+            "tool_input": { "target_file": "a.rs" },
+            "tool_call_id": "tu_9",
+            "prompt_id": "prompt_3",
+            "turn_id": "turn_4",
+        });
+        let p = HookPayload::from_value(raw);
+        let back: Value = serde_json::to_value(p).unwrap();
+        assert_eq!(back["tool_call_id"], "tu_9");
+        assert_eq!(back["prompt_id"], "prompt_3");
+        assert_eq!(back["turn_id"], "turn_4");
     }
 
     #[test]

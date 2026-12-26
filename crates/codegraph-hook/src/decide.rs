@@ -14,11 +14,19 @@ use camino::Utf8PathBuf;
 use codegraph_api::GraphApi;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use crate::config::load;
+use crate::config::{load, load_telemetry};
 use crate::envelope::HookPayload;
+use crate::features::extract;
 use crate::modules::{MatchedModule, ModuleHost, Normalized, ToolInvocation};
+use crate::route::decide as route_decide;
 use crate::shell::{analyze_command, is_pipe_filter, reassemble_command};
+use crate::state::session_key;
+use crate::telemetry::{
+    decision_event, feature_map, BudgetBody, CostBody, DecisionBody, EvidenceItem, PolicyRef,
+    RunRef, Telemetry,
+};
 
 /// Action decided by the hook.
 #[derive(Debug, Clone, Default)]
@@ -169,6 +177,10 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
 }
 
 /// PostToolUse decision: enrich the real result.
+///
+/// P0 behavior: telemetry + shadow decision are computed, but output is only
+/// changed when `mode == "full"` (current behavior). `mode == "adaptive"`
+/// does not yet alter output; it logs what it would have done.
 pub async fn decide_posttooluse(
     api: Arc<GraphApi>,
     root: &Utf8PathBuf,
@@ -177,6 +189,105 @@ pub async fn decide_posttooluse(
 ) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
     let (hooks, modules) = load(root);
     if !hooks.enabled || output.is_empty() {
+        return Ok(None);
+    }
+
+    let telemetry_cfg = load_telemetry(root);
+    let started = Instant::now();
+
+    // Session key: harness session_id > CODEGRAPH_RUN_ID > fallback bucket.
+    let (session_key_str, session_source) = session_key(
+        root,
+        payload.root().unwrap_or(root.as_ref()),
+        payload.session_id.as_deref(),
+        std::env::var("CODEGRAPH_RUN_ID").ok().as_deref(),
+    );
+    let session_source_str = match session_source {
+        crate::state::SessionSource::Harness => "harness".to_string(),
+        crate::state::SessionSource::Env => "env".to_string(),
+        crate::state::SessionSource::Fallback => "fallback".to_string(),
+    };
+
+    // Feature extraction (async: calls graph for fan_in/fan_out/etc).
+    let state =
+        crate::state::SessionState::new(session_key_str.clone(), session_source_str.clone());
+    let features = extract(api.as_ref(), root, payload, output, &state, started).await;
+
+    // Rule-based decision (shadow at P0).
+    let decision = route_decide(
+        api.as_ref(),
+        root,
+        payload,
+        output,
+        &features,
+        hooks.budget_bytes,
+        hooks.shadow,
+    );
+
+    // Build telemetry event (always, even when we skip enrich).
+    if telemetry_cfg.enabled {
+        let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
+            root.join(".codegraph").join(&telemetry_cfg.dir),
+        ));
+        let telemetry = Telemetry::new(sink);
+        let repo_hash = Some(crate::features::sha256_hex(root.to_string().as_ref()));
+        let run = RunRef {
+            run_id: session_key_str.clone(),
+            session_id: payload.session_id.clone(),
+            session_source: Some(session_source_str.clone()),
+            episode_id: Some(state.episode),
+            tool_call_id: payload.tool_call_id.clone(),
+            repo: repo_hash,
+            hook_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        let policy = PolicyRef {
+            version: "rules-0".to_string(),
+            mode: hooks.mode.clone(),
+            arm: if hooks.mode == "adaptive" {
+                "adaptive".to_string()
+            } else {
+                hooks.mode.clone()
+            },
+            propensity: Some(1.0),
+            experiment: None,
+        };
+        let decision_body = DecisionBody {
+            level: decision.level.as_str().to_string(),
+            reasons: decision.reasons.clone(),
+            budget: if hooks.budget_bytes > 0 {
+                Some(BudgetBody {
+                    cap: hooks.budget_bytes as u64,
+                    used: decision.est_bytes,
+                    truncated: decision.est_bytes > hooks.budget_bytes as u64,
+                })
+            } else {
+                None
+            },
+            p_success: None,
+        };
+        let cost = CostBody {
+            block_bytes: decision.est_bytes,
+            est_tokens: None,
+            tokenizer: None,
+            hook_ms: started.elapsed().as_millis() as u64,
+            graph_ms: 0,
+            freshness_ms: features.freshness_ms as u64,
+        };
+        let evidence: Vec<EvidenceItem> = Vec::new();
+        let ev = decision_event(
+            run,
+            policy,
+            feature_map(&features),
+            decision_body,
+            cost,
+            evidence,
+        );
+        let _ = telemetry.emit(ev);
+        let _ = telemetry.flush();
+    }
+
+    // Only emit enrichment when mode == "full". Adaptive/shadow does not change output at P0.
+    if hooks.mode != "full" {
         return Ok(None);
     }
 
