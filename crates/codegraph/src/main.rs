@@ -2068,12 +2068,15 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     }
 
     // Never enrich from a stale index: the hook falls back to the real output.
+    // Still record a decision event — a stale index is exactly when the agent is
+    // editing code, and losing those samples would bias the learning dataset.
     if !codegraph_hook::stamp::is_fresh(&root) {
         if explain {
             eprintln!(
                 "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
             );
         }
+        codegraph_hook::decide::log_skipped(&root, &payload, &output, "stale_index");
         return Ok(());
     }
 
@@ -2173,10 +2176,13 @@ fn tool_name_is(payload: &codegraph_hook::HookPayload, name: &str) -> bool {
     payload.tool_name.eq_ignore_ascii_case(name)
 }
 
-/// Best-effort parse of an ISO-ish ts (ms since epoch prefix) to unix seconds.
-fn parse_yyyymmdd_ts(ts: &str, cutoff: u64) -> bool {
-    let secs: u64 = ts.trim_end_matches('Z').parse().unwrap_or(0);
-    secs >= cutoff / 1000
+/// Best-effort check that an event timestamp is inside the window.
+fn within_since(ts: &str, cutoff_secs: u64) -> bool {
+    match codegraph_hook::telemetry::parse_iso8601(ts) {
+        Some(secs) => secs >= cutoff_secs,
+        // Unparseable timestamp: keep the event rather than silently dropping it.
+        None => true,
+    }
 }
 
 /// Parse a human size like "64MB", "1GB", "500k".
@@ -2238,7 +2244,9 @@ async fn cmd_telemetry_report(root: &Utf8Path, since: u64, _by: &str, format: &s
                 continue;
             }
             let ts = ev.get("ts").and_then(Value::as_str).unwrap_or("");
-            let _ = parse_yyyymmdd_ts(ts, cutoff);
+            if !within_since(ts, cutoff) {
+                continue;
+            }
             let decision = ev.get("decision").and_then(Value::as_object);
             let level = decision
                 .and_then(|d| d.get("level").and_then(Value::as_str))

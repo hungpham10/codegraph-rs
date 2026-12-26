@@ -38,12 +38,12 @@ impl Phase {
 /// Observation types derived from tool calls / session behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Observation {
-    Grep = 0,      // grep/rg/native-grep — searching identifiers
-    Read = 1,      // read_file/Read — understanding code
-    ShellEdit = 2, // write/edit — implementing
-    TestRun = 3,   // test/build — verifying
+    Grep = 0,       // grep/rg/native-grep — searching identifiers
+    Read = 1,       // read_file/Read — understanding code
+    ShellEdit = 2,  // write/edit — implementing
+    TestRun = 3,    // test/build — verifying
     ShellOther = 4, // other shell — general exploration
-    Other = 5,     // unknown
+    Other = 5,      // unknown
 }
 
 impl Observation {
@@ -68,9 +68,9 @@ impl Default for HmmModel {
     fn default() -> Self {
         // Heuristic priors: sessions usually start exploring.
         let pi = [
-            0.6, // Explore (0)
-            0.2, // Understand (1)
-            0.1, // Implement (2)
+            0.6,  // Explore (0)
+            0.2,  // Understand (1)
+            0.1,  // Implement (2)
             0.05, // Verify (3)
             0.05, // Debug (4)
         ];
@@ -91,7 +91,7 @@ impl Default for HmmModel {
         a[2][0] = rest; // Explore
         a[2][1] = rest; // Understand
         a[2][4] = rest; // Debug
-        // Debug (4) -> Explore (0)/Understand (1) more likely.
+                        // Debug (4) -> Explore (0)/Understand (1) more likely.
         a[4][0] = 0.3;
         a[4][1] = 0.3;
         a[4][4] = 0.2;
@@ -272,7 +272,10 @@ mod tests {
     fn train_supervised_changes_model() {
         let mut model = HmmModel::default();
         let before = model.b[Phase::Implement.index()][Observation::ShellEdit.index()];
-        let obs = vec![Observation::ShellEdit.index(), Observation::ShellEdit.index()];
+        let obs = vec![
+            Observation::ShellEdit.index(),
+            Observation::ShellEdit.index(),
+        ];
         let states = vec![Phase::Implement.index(), Phase::Implement.index()];
         model.train_supervised(&[(&obs, &states)]);
         let after = model.b[Phase::Implement.index()][Observation::ShellEdit.index()];

@@ -72,22 +72,38 @@ impl Sink for FileSink {
 }
 
 /// Every telemetry event shares this envelope.
+///
+/// `event` comes from the flattened payload tag exactly once; there is no
+/// separate `event` field, which would serialize the key twice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryEvent {
     pub schema: u64,
     pub ts: String,
     pub event_id: String,
-    pub event: String,
     #[serde(flatten)]
     pub payload: TelemetryPayload,
 }
 
+impl TelemetryEvent {
+    /// Event name (`enrichment_decision`, `episode_outcome`, `episode_usage`).
+    pub fn event_name(&self) -> &'static str {
+        match self.payload {
+            TelemetryPayload::EnrichmentDecision(_) => "enrichment_decision",
+            TelemetryPayload::EpisodeOutcome(_) => "episode_outcome",
+            TelemetryPayload::EpisodeUsage(_) => "episode_usage",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event", content = "payload")]
+#[serde(tag = "event")]
 #[allow(clippy::large_enum_variant)]
 pub enum TelemetryPayload {
+    #[serde(rename = "enrichment_decision")]
     EnrichmentDecision(EnrichmentDecision),
+    #[serde(rename = "episode_outcome")]
     EpisodeOutcome(EpisodeOutcome),
+    #[serde(rename = "episode_usage")]
     EpisodeUsage(EpisodeUsage),
 }
 
@@ -249,7 +265,6 @@ pub fn decision_event(
         schema: SCHEMA,
         ts: now_iso(),
         event_id: ulid(),
-        event: "enrichment_decision".to_string(),
         payload: TelemetryPayload::EnrichmentDecision(EnrichmentDecision {
             run,
             policy,
@@ -272,7 +287,6 @@ pub fn outcome_event(
         schema: SCHEMA,
         ts: now_iso(),
         event_id: ulid(),
-        event: "episode_outcome".to_string(),
         payload: TelemetryPayload::EpisodeOutcome(EpisodeOutcome {
             run,
             verify,
@@ -293,7 +307,6 @@ pub fn usage_event(
         schema: SCHEMA,
         ts: now_iso(),
         event_id: ulid(),
-        event: "episode_usage".to_string(),
         payload: TelemetryPayload::EpisodeUsage(EpisodeUsage {
             run,
             segment,
@@ -363,13 +376,36 @@ pub fn feature_map(features: &crate::features::Features) -> Value {
     Value::Object(m)
 }
 
+/// ISO-8601 UTC timestamp (`2026-12-26T12:37:41Z`), no dependency.
 fn now_iso() -> String {
-    // Best-effort ISO-8601 without pulling chrono.
-    let now = SystemTime::now()
+    let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!("{now}Z")
+    iso8601_from_secs(secs)
+}
+
+/// Convert unix seconds to `YYYY-MM-DDTHH:MM:SSZ`.
+fn iso8601_from_secs(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// ULID-ish identifier: timestamp + random hex, good enough for dedupe keys.
@@ -426,55 +462,48 @@ pub fn prune(dir: &Utf8Path, keep_days: u64) -> anyhow::Result<Vec<Utf8PathBuf>>
     Ok(removed)
 }
 
-/// Parse `YYYYMMDD` -> unix seconds at start of day (UTC-ish, good enough for rollover).
+/// Parse `YYYYMMDD` -> unix seconds at start of day (UTC).
 fn parse_yyyymmdd(s: &str) -> Result<u64, std::num::ParseIntError> {
-    let y: u64 = s[0..4].parse()?;
-    let m: u64 = s[4..6].parse()?;
-    let d: u64 = s[6..8].parse()?;
-    // days since epoch rough
-    let days = y * 365 + y / 4 + m * 30 + d;
-    Ok(days * 86400)
+    let y: i64 = s[0..4].parse()?;
+    let m: u32 = s[4..6].parse()?;
+    let d: u32 = s[6..8].parse()?;
+    Ok((days_from_civil(y, m, d).max(0) as u64) * 86_400)
+}
+
+/// Parse an ISO-8601 UTC timestamp (`2026-12-26T12:37:41Z`) to unix seconds.
+/// Accepts a bare `YYYY-MM-DD` too (midnight).
+pub fn parse_iso8601(ts: &str) -> Option<u64> {
+    let year: i64 = ts.get(0..4)?.parse().ok()?;
+    let month: u32 = ts.get(5..7)?.parse().ok()?;
+    let day: u32 = ts.get(8..10)?.parse().ok()?;
+    let (mut h, mut mi, mut s) = (0u64, 0u64, 0u64);
+    if ts.len() >= 19 {
+        h = ts.get(11..13)?.parse().ok()?;
+        mi = ts.get(14..16)?.parse().ok()?;
+        s = ts.get(17..19)?.parse().ok()?;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + h * 3600 + mi * 60 + s)
+}
+
+/// (year, month, day) → days since 1970-01-01. Howard Hinnant's algorithm.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe as i64 - 719_468
 }
 
 pub fn today_str() -> String {
-    // Simplistic UTC date; fine for rollover granularity.
-    let secs = now_secs();
-    let days = secs / 86400;
-    // 1970-01-01 + days. Approximate year.
-    let mut year = 1970;
-    let mut remaining = days;
-    loop {
-        let year_len = if is_leap(year) { 366 } else { 365 };
-        if remaining < year_len {
-            break;
-        }
-        remaining -= year_len;
-        year += 1;
-    }
-    let mut month = 1;
-    let month_len = |m: u32, y: u32| match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(y as u64) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
-    };
-    while remaining >= month_len(month, year as u32) as u64 {
-        remaining -= month_len(month, year as u32) as u64;
-        month += 1;
-    }
-    let day = remaining as u32 + 1;
+    let days = (now_secs() / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
     format!("{year:04}{month:02}{day:02}")
-}
-
-#[allow(clippy::manual_is_multiple_of)]
-fn is_leap(y: u64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
 #[cfg(test)]
@@ -524,6 +553,72 @@ mod tests {
         let ser = serde_json::to_string(&ev).unwrap();
         assert!(ser.contains("\"event\":\"enrichment_decision\""));
         assert!(ser.contains("\"run_id\":\"run_1\""));
+    }
+
+    #[test]
+    fn event_key_serializes_once() {
+        // A duplicate `event` key means the payload tag collided with an
+        // envelope field; consumers would read the wrong value.
+        let ev = decision_event(
+            RunRef {
+                run_id: "r".to_string(),
+                session_id: None,
+                session_source: None,
+                episode_id: None,
+                tool_call_id: None,
+                repo: None,
+                hook_version: None,
+            },
+            PolicyRef {
+                version: "rules-0".to_string(),
+                mode: "full".to_string(),
+                arm: "champion".to_string(),
+                propensity: Some(1.0),
+                experiment: None,
+            },
+            Value::Null,
+            DecisionBody {
+                level: "L1".to_string(),
+                reasons: vec![],
+                budget: None,
+                p_success: None,
+            },
+            CostBody {
+                block_bytes: 1,
+                est_tokens: None,
+                tokenizer: None,
+                hook_ms: 0,
+                graph_ms: 0,
+                freshness_ms: 0,
+            },
+            Vec::new(),
+        );
+        let text = serde_json::to_string(&ev).unwrap();
+        assert_eq!(text.matches("\"event\":").count(), 1, "{text}");
+        assert!(text.contains("\"event\":\"enrichment_decision\""), "{text}");
+        assert_eq!(ev.event_name(), "enrichment_decision");
+        // Round-trip keeps the variant.
+        let back: TelemetryEvent = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.event_name(), "enrichment_decision");
+    }
+
+    #[test]
+    fn iso8601_roundtrip() {
+        assert_eq!(iso8601_from_secs(0), "1970-01-01T00:00:00Z");
+        // 2026-12-26T12:37:41Z
+        let secs = parse_iso8601("2026-12-26T12:37:41Z").unwrap();
+        assert_eq!(iso8601_from_secs(secs), "2026-12-26T12:37:41Z");
+        // Leap day.
+        let leap = parse_iso8601("2024-02-29T00:00:00Z").unwrap();
+        assert_eq!(iso8601_from_secs(leap), "2024-02-29T00:00:00Z");
+        assert!(parse_iso8601("not-a-date").is_none());
+    }
+
+    #[test]
+    fn yyyymmdd_matches_iso_date() {
+        let iso = parse_iso8601("2026-12-26T00:00:00Z").unwrap();
+        assert_eq!(parse_yyyymmdd("20261226").unwrap(), iso);
+        assert_eq!(today_str().len(), 8);
     }
 
     #[test]

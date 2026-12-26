@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{load, load_intel, load_telemetry};
-use crate::enrich::parse_match_lines;
 use crate::envelope::HookPayload;
 use crate::features::extract;
 use crate::intel::IntelEngine;
@@ -178,6 +177,99 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
     }))
 }
 
+/// Log that enrichment was skipped for an operational reason (`stale_index`).
+///
+/// Telemetry must keep flowing while the agent edits code — that is exactly
+/// when the index is stale and most tool calls happen. Text-only features are
+/// still useful (hits, files, tool, session), so the decision is recorded with
+/// graph-backed features left at zero.
+pub fn log_skipped(root: &Utf8PathBuf, payload: &HookPayload, output: &str, reason: &str) {
+    let (hooks, _) = load(root);
+    if !hooks.enabled || output.is_empty() {
+        return;
+    }
+    let telemetry_cfg = load_telemetry(root);
+    if !telemetry_cfg.enabled {
+        return;
+    }
+
+    let (session_key_str, session_source) = session_key(
+        root,
+        payload.root().unwrap_or(root.as_ref()),
+        payload.session_id.as_deref(),
+        std::env::var("CODEGRAPH_RUN_ID").ok().as_deref(),
+    );
+    let source = match session_source {
+        crate::state::SessionSource::Harness => "harness",
+        crate::state::SessionSource::Env => "env",
+        crate::state::SessionSource::Fallback => "fallback",
+    };
+
+    let cwd = payload.root().map(|p| p.to_path_buf());
+    let matches = crate::enrich::parse_match_lines(output, cwd.as_ref());
+    let mut files: Vec<&str> = matches.iter().map(|(p, _, _)| p.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+
+    let features = crate::features::Features {
+        hits: matches.len() as f64,
+        files: files.len() as f64,
+        tool_grep: u8::from(
+            payload
+                .command
+                .as_deref()
+                .is_some_and(|c| c.contains("grep")),
+        ),
+        tool_read: u8::from(matches!(payload.tool_name.as_str(), "read_file" | "Read")),
+        ..Default::default()
+    };
+
+    let run = RunRef {
+        run_id: session_key_str,
+        session_id: payload.session_id.clone(),
+        session_source: Some(source.to_string()),
+        episode_id: None,
+        tool_call_id: payload.tool_call_id.clone(),
+        repo: Some(crate::features::sha256_hex(root.as_str())),
+        hook_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    let policy = PolicyRef {
+        version: "rules-0".to_string(),
+        mode: hooks.mode.clone(),
+        arm: "skipped".to_string(),
+        propensity: Some(1.0),
+        experiment: None,
+    };
+    let decision = DecisionBody {
+        level: "L0".to_string(),
+        reasons: vec![reason.to_string()],
+        budget: None,
+        p_success: None,
+    };
+    let cost = CostBody {
+        block_bytes: 0,
+        est_tokens: None,
+        tokenizer: None,
+        hook_ms: 0,
+        graph_ms: 0,
+        freshness_ms: 0,
+    };
+
+    let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
+        root.join(&telemetry_cfg.dir),
+    ));
+    let telemetry = Telemetry::new(sink);
+    let _ = telemetry.emit(decision_event(
+        run,
+        policy,
+        feature_map(&features),
+        decision,
+        cost,
+        Vec::new(),
+    ));
+    let _ = telemetry.flush();
+}
+
 /// PostToolUse decision: enrich the real result.
 ///
 /// P0 behavior: telemetry + shadow decision are computed, but output is only
@@ -214,7 +306,7 @@ pub async fn decide_posttooluse(
     // Feature extraction (async: calls graph for fan_in/fan_out/etc).
     let state =
         crate::state::SessionState::new(session_key_str.clone(), session_source_str.clone());
-    let features = extract(
+    let (features, scan) = extract(
         api.as_ref(),
         root,
         payload,
@@ -273,19 +365,21 @@ pub async fn decide_posttooluse(
             repo: repo_hash,
             hook_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         };
-        let (arm, propensity) = if let Some(p) = &pick {
-            (
+        // Without a trained champion the pick is the rule table's verdict; label
+        // it as such instead of claiming a learned policy acted.
+        let has_champion = engine.champion.is_some();
+        let (arm, propensity) = match (&pick, has_champion) {
+            (Some(p), true) => (
                 match p.arm {
                     crate::intel::Arm::Champion => "champion".to_string(),
                     crate::intel::Arm::Explore => "explore".to_string(),
                 },
                 p.propensity,
-            )
-        } else {
-            ("champion".to_string(), 1.0)
+            ),
+            _ => ("rules".to_string(), 1.0),
         };
         let policy = PolicyRef {
-            version: "rules-0".to_string(),
+            version: if has_champion { "champion" } else { "rules-0" }.to_string(),
             mode: hooks.mode.clone(),
             arm,
             propensity: Some(propensity),
@@ -305,7 +399,13 @@ pub async fn decide_posttooluse(
             } else {
                 None
             },
-            p_success: pick.map(|p| sigmoid(p.scores[p.action as usize])),
+            // Only meaningful once a champion exists: the rule table's score is a
+            // heuristic prior, not a calibrated success probability.
+            p_success: if has_champion {
+                pick.map(|p| sigmoid(p.scores[p.action as usize]))
+            } else {
+                None
+            },
         };
         let cost = CostBody {
             block_bytes: rule_decision.est_bytes,
@@ -372,6 +472,7 @@ pub async fn decide_posttooluse(
             output,
             level_for_emission,
             hooks.budget_bytes,
+            &scan,
         )
         .await;
     }
@@ -402,6 +503,7 @@ pub async fn decide_posttooluse(
         output,
         level_for_emission,
         hooks.budget_bytes,
+        &scan,
     )
     .await
 }
@@ -411,6 +513,7 @@ pub async fn decide_posttooluse(
 /// - `Some(Level::L0)` -> skip (pass through).
 /// - `Some(Level::L1)` -> compact pointer block.
 /// - `Some(Level::L2)` -> evidence block (budget-capped).
+#[allow(clippy::too_many_arguments)]
 async fn emit_enriched(
     api: &GraphApi,
     host: &ModuleHost,
@@ -419,11 +522,12 @@ async fn emit_enriched(
     output: &str,
     level: Option<Level>,
     budget_bytes: usize,
+    scan: &crate::features::GraphScan,
 ) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
     match level {
         Some(Level::L0) => return Ok(None),
         Some(Level::L2) => {
-            return emit_evidence(api, host, matched, inv, output, budget_bytes).await;
+            return emit_evidence(api, host, matched, inv, output, budget_bytes, scan).await;
         }
         _ => {}
     }
@@ -477,6 +581,9 @@ fn render_pointer_block(enrichment: &crate::enrich::Enrichment) -> Option<String
 }
 
 /// Emit L2 evidence JSON compact block, budget-capped.
+///
+/// Reuses the `GraphScan` computed for features so the call-graph is queried
+/// once per distinct symbol per tool result, not again for the evidence block.
 async fn emit_evidence(
     api: &GraphApi,
     host: &ModuleHost,
@@ -484,32 +591,30 @@ async fn emit_evidence(
     inv: &ToolInvocation,
     output: &str,
     budget_bytes: usize,
+    scan: &crate::features::GraphScan,
 ) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
     let Some(full) = host.enrich_module(matched, api, inv, output).await? else {
         return Ok(None);
     };
-    // Build compact evidence JSON from the parsed matches + enriched symbols.
-    let matches = parse_match_lines(output, inv.workspace_root.as_ref());
-    let mut symbols: Vec<serde_json::Value> = Vec::new();
-    for (path, line) in matches.iter().map(|(p, l, _)| (p.clone(), *l)) {
-        if let Some(sym) = api.symbol_at(&path, line).await {
-            let callers = api.callers(sym.id, 1).await.unwrap_or_default();
-            let callees = api.callees(sym.id).await.unwrap_or_default();
-            symbols.push(serde_json::json!({
-                "id": sym.id,
-                "name": sym.name,
-                "kind": sym.kind.as_str(),
-                "loc": format!("{}:{}-{}", sym.file, sym.line, sym.end_line),
+    let symbols: Vec<serde_json::Value> = scan
+        .facts
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "name": s.name,
+                "kind": s.kind,
+                "loc": s.loc,
                 "rel": {
-                    "callers": callers.len(),
-                    "callees": callees.len(),
+                    "callers": s.fan_in,
+                    "callees": s.fan_out,
                 },
                 "ev": [
-                    {"t": "def", "loc": format!("{}:{}", sym.file, sym.line)}
+                    {"t": "def", "loc": s.def_loc}
                 ],
-            }));
-        }
-    }
+            })
+        })
+        .collect();
     let evidence = serde_json::json!({
         "v": 1,
         "trunc": false,
@@ -601,6 +706,70 @@ mod tests {
             decide_pretooluse(&root, &payload).unwrap(),
             Action::PassThrough
         ));
+    }
+
+    #[test]
+    fn stale_index_still_logs_a_decision() {
+        // Losing samples while the agent edits code would bias the dataset;
+        // a stale index must record the skip, not go silent.
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(root.join(".codegraph")).unwrap();
+        std::fs::write(
+            root.join(".codegraph").join("config.toml"),
+            "[hooks]\nenabled = true\n",
+        )
+        .unwrap();
+        let payload = HookPayload::from_value(serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_terminal_command",
+            "cwd": root,
+            "tool_input": { "command": "grep -nH foo src/a.rs" },
+            "tool_result": "src/a.rs:1:fn foo() {}\nsrc/a.rs:9:foo();",
+            "session_id": "s-stale",
+        }));
+        log_skipped(
+            &root,
+            &payload,
+            "src/a.rs:1:fn foo() {}\nsrc/a.rs:9:foo();",
+            "stale_index",
+        );
+
+        let telemetry_dir = root.join(".codegraph").join("telemetry");
+        let mut text = String::new();
+        for entry in std::fs::read_dir(&telemetry_dir).unwrap().flatten() {
+            if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                text.push_str(&content);
+            }
+        }
+        assert!(text.contains("\"reasons\":[\"stale_index\"]"), "{text}");
+        assert_eq!(text.matches("\"event\":").count(), 1, "{text}");
+        assert!(text.contains("\"hits\":2"), "{text}");
+        assert!(text.contains("\"files\":1"), "{text}");
+    }
+
+    #[test]
+    fn stale_skip_is_silent_when_hooks_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(root.join(".codegraph")).unwrap();
+        std::fs::write(
+            root.join(".codegraph").join("config.toml"),
+            "[hooks]\nenabled = false\n",
+        )
+        .unwrap();
+        let payload = HookPayload::from_value(serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_terminal_command",
+            "cwd": root,
+            "tool_input": { "command": "grep -nH foo a.rs" },
+            "tool_result": "a.rs:1:fn foo() {}",
+        }));
+        log_skipped(&root, &payload, "a.rs:1:fn foo() {}", "stale_index");
+        assert!(
+            !root.join(".codegraph").join("telemetry").exists(),
+            "disabled hooks must not write telemetry"
+        );
     }
 
     #[test]
