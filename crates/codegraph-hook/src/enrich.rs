@@ -14,12 +14,8 @@ use std::collections::{BTreeMap, HashSet};
 use crate::modules::ToolInvocation;
 
 /// Parse `path:line:content` lines (grep/rg style) into unique `(path, line, content)`.
-pub fn parse_match_lines(
-    output: &str,
-    root: Option<&Utf8PathBuf>,
-) -> Vec<(String, u32, String)> {
-    let mut seen: std::collections::HashSet<(String, u32)> =
-        std::collections::HashSet::new();
+pub fn parse_match_lines(output: &str, root: Option<&Utf8PathBuf>) -> Vec<(String, u32, String)> {
+    let mut seen: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
     let mut out: Vec<(String, u32, String)> = Vec::new();
     for line in output.lines() {
         let Some((path, line_str, content)) = split_match_line(line) else {
@@ -35,7 +31,11 @@ pub fn parse_match_lines(
 
 /// Parse a single `path:line:content` line into (path, line, content).
 pub fn split_match_line(s: &str) -> Option<(&str, u32, &str)> {
-    let start = if s.len() >= 2 && s.as_bytes()[1] == b':' { 2 } else { 0 };
+    let start = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        2
+    } else {
+        0
+    };
     let colon = s[start..].find(':')?;
     let colon = start + colon;
     let path = &s[..colon];

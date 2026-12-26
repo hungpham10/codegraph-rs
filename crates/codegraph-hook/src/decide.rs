@@ -195,6 +195,7 @@ pub async fn decide_posttooluse(
     }
 
     let telemetry_cfg = load_telemetry(root);
+    let intel_cfg = load_intel(root);
     let started = Instant::now();
 
     // Session key: harness session_id > CODEGRAPH_RUN_ID > fallback bucket.
@@ -213,7 +214,16 @@ pub async fn decide_posttooluse(
     // Feature extraction (async: calls graph for fan_in/fan_out/etc).
     let state =
         crate::state::SessionState::new(session_key_str.clone(), session_source_str.clone());
-    let features = extract(api.as_ref(), root, payload, output, &state, started).await;
+    let features = extract(
+        api.as_ref(),
+        root,
+        payload,
+        output,
+        &state,
+        started,
+        &intel_cfg.state_model,
+    )
+    .await;
 
     // Rule-based decision (P1 table). Used as fallback and as champion input at P2.
     let rule_decision = route_decide(
@@ -227,9 +237,11 @@ pub async fn decide_posttooluse(
     );
 
     // P2 intelligence engine: champion + epsilon-greedy explorer.
-    let intel_cfg = load_intel(root);
     let mut engine = IntelEngine::new(
-        root.join(".codegraph").join("intel").as_std_path().to_path_buf(),
+        root.join(".codegraph")
+            .join("intel")
+            .as_std_path()
+            .to_path_buf(),
         intel_cfg.epsilon,
         intel_cfg.epsilon_cap_per_session,
         intel_cfg.p_min,
@@ -247,8 +259,9 @@ pub async fn decide_posttooluse(
 
     // Build telemetry event (always, even when we skip enrich).
     if telemetry_cfg.enabled {
-        let sink: Box<dyn crate::telemetry::Sink> =
-            Box::new(crate::telemetry::FileSink::new(root.join(&telemetry_cfg.dir)));
+        let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
+            root.join(&telemetry_cfg.dir),
+        ));
         let telemetry = Telemetry::new(sink);
         let repo_hash = Some(crate::features::sha256_hex(root.to_string().as_ref()));
         let run = RunRef {
@@ -505,7 +518,10 @@ async fn emit_evidence(
     let evidence_str = serde_json::to_string(&evidence)?;
     let truncated = budget_bytes > 0 && evidence_str.len() > budget_bytes;
     let block = if truncated {
-        format!("\n-- codegraph enrichment --\n{}", &evidence_str[..budget_bytes])
+        format!(
+            "\n-- codegraph enrichment --\n{}",
+            &evidence_str[..budget_bytes]
+        )
     } else {
         format!("\n-- codegraph enrichment --\n{}", evidence_str)
     };
@@ -517,7 +533,11 @@ async fn emit_evidence(
 }
 
 /// Score for each level given the rule decision + features. Higher = more likely useful.
-fn rule_level_score(decision: &crate::route::Decision, features: &crate::features::Features, action: u32) -> f64 {
+fn rule_level_score(
+    decision: &crate::route::Decision,
+    features: &crate::features::Features,
+    action: u32,
+) -> f64 {
     // Action 0=L0 (skip), 1=L1 (pointer), 2=L2 (evidence).
     // Use rule decision level as prior, adjusted by cost/ambiguity signals.
     let rule_level = match decision.level {
@@ -528,11 +548,12 @@ fn rule_level_score(decision: &crate::route::Decision, features: &crate::feature
     let mut score = if action == rule_level { 1.0 } else { -1.0 };
     // Penalize expensive actions.
     let cost_penalty = (decision.est_bytes as f64) / 1000.0;
-    score -= cost_penalty * match action {
-        0 => 0.0,
-        1 => 0.5,
-        _ => 1.0,
-    };
+    score -= cost_penalty
+        * match action {
+            0 => 0.0,
+            1 => 0.5,
+            _ => 1.0,
+        };
     // Boost L2 when ambiguity/mock present.
     if action == 2 && (features.ambiguous > 0.0 || features.mock_count > 0.0) {
         score += 2.0;

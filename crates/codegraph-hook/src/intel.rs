@@ -40,7 +40,7 @@ pub enum Arm {
 /// Kết quả chọn action.
 #[derive(Debug, Clone, Copy)]
 pub struct DecisionPick {
-    pub action: u32,   // 0=L0, 1=L1, 2=L2
+    pub action: u32, // 0=L0, 1=L1, 2=L2
     pub arm: Arm,
     pub propensity: f64,
     pub scores: [f64; 3],
@@ -156,11 +156,7 @@ impl IntelEngine {
     /// Chọn action cho một quyết định, áp mask P(success) ≥ P_min.
     /// Trả về `None` nếu mọi action đều bị mask (không nên xảy ra với default weights=0).
     pub fn pick(&mut self, scores: &[f64; 3]) -> Option<DecisionPick> {
-        let champion_action = self
-            .champion
-            .as_ref()
-            .map(|_| argmax(scores))
-            .unwrap_or(1);
+        let champion_action = self.champion.as_ref().map(|_| argmax(scores)).unwrap_or(1);
         let adjacent = match champion_action {
             0 => vec![1],
             1 => vec![0, 2],

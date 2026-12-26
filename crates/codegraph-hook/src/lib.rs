@@ -15,6 +15,7 @@ pub mod decide;
 pub mod enrich;
 pub mod envelope;
 pub mod features;
+pub mod hmm;
 pub mod intel;
 pub mod modules;
 pub mod render;

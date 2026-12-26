@@ -209,7 +209,10 @@ pub fn session_key(
 fn state_path(root: &Utf8Path, key: &str) -> Utf8PathBuf {
     // Slashes in a key (e.g. a raw cwd) would escape `.codegraph/sessions/`;
     // hex keys are safe, but guard anyway.
-    let safe: String = key.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
+    let safe: String = key
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
     root.join(".codegraph")
         .join("sessions")
         .join(format!("{safe}.json"))
