@@ -1876,7 +1876,7 @@ fn cmd_uninstall(root: &Utf8Path, target: &str, global: bool) -> Result<()> {
 /// `codegraph hook`: read one agent hook payload from stdin and emit a
 /// decision (PreToolUse) or enrichment (PostToolUse). Always exits 0; any
 /// failure is a silent pass-through.
-async fn cmd_hook(root: &Utf8Path, _agent: &str, explain: bool) -> Result<()> {
+async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     let payload = match codegraph_hook::HookPayload::read_stdin() {
         Ok(p) => p,
         Err(e) => {
@@ -2030,6 +2030,25 @@ async fn cmd_hook(root: &Utf8Path, _agent: &str, explain: bool) -> Result<()> {
         })
         .unwrap_or(false);
 
+    // On Grok, a `read_file`/`Read` result is an object whose schema Grok
+    // validates against. Appending the enrichment block to any of its fields
+    // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
+    // never reaches the model. Send the block as `additionalContext` instead,
+    // which Grok accepts regardless of tool shape.
+    let grok_read = agent.eq_ignore_ascii_case("grok")
+        && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
+
+    if !truncated && grok_read {
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": block,
+            }
+        });
+        println!("{out}");
+        return Ok(());
+    }
+
     // Prefer appending to the model-facing text in the result itself; fall
     // back to additionalContext when the shape is unknown or truncated.
     let mut updated = result.clone();
@@ -2051,6 +2070,12 @@ async fn cmd_hook(root: &Utf8Path, _agent: &str, explain: bool) -> Result<()> {
         println!("{out}");
     }
     Ok(())
+}
+
+/// True when `payload` names the given tool (Grok camelCase and Claude
+/// snake_case spellings both accepted).
+fn tool_name_is(payload: &codegraph_hook::HookPayload, name: &str) -> bool {
+    payload.tool_name.eq_ignore_ascii_case(name)
 }
 
 /// Build a `GraphApi` for the workspace's configured storage route.

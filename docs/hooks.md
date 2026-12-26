@@ -147,6 +147,9 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"run_terminal_command",
 - `sed` enrichment handles numeric line ranges; regex addresses and write
   scripts pass through.
 - Native tool result shapes vary between harnesses; when a shape cannot be
-  echoed safely, CodeGraph uses `additionalContext`.
+  echoed safely, CodeGraph uses `additionalContext`. On Grok, `read_file` /
+  `Read` results are objects whose schema Grok validates against, so the
+  enrichment block is always sent as `additionalContext` rather than
+  `updatedToolOutput`.
 - Hook installation targets Linux/macOS only; Windows users should rely on
   the MCP server and skills.
