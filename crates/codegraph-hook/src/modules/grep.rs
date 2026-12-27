@@ -255,11 +255,7 @@ impl ToolModule for GrepModule {
         }
         let by_symbol = aggregate(&enriched, self.settings.max_matches);
         let block = render_block(&by_symbol, &self.settings.format);
-        let json = if self.settings.format == "json" {
-            Some(serde_json::to_value(&by_symbol)?)
-        } else {
-            None
-        };
+        let json = Some(serde_json::to_value(&by_symbol)?);
         Ok(Some(Enrichment {
             block: Some(block),
             json,

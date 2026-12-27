@@ -418,6 +418,38 @@ pub async fn decide_posttooluse(
     // Explore/exploit pick, masked by P(success) ≥ P_min.
     let pick = engine.pick(&scores);
 
+    // R2: adaptive must not pick L2 when no evidence can be produced. When the
+    // feature scan found no resolvable symbols, mask action 2 so the engine
+    // never chooses an empty block. `scan.facts` is empty whenever the grep
+    // output could not be resolved to indexed symbols (non-code files,
+    // unindexed paths, read_file with no symbol intersection).
+    let evidence_possible = !scan.facts.is_empty();
+    let evidence_masked_pick = if hooks.mode == "adaptive" && !evidence_possible {
+        // Mask L2: fall back to L0 or L1 depending on rule decision.
+        match rule_decision.level {
+            crate::route::Level::L0 => Some(crate::intel::DecisionPick {
+                action: 0,
+                arm: crate::intel::Arm::Champion,
+                propensity: 1.0,
+                scores: [rule_level_score(&rule_decision, &features, 0), 0.0, 0.0],
+            }),
+            crate::route::Level::L1 => Some(crate::intel::DecisionPick {
+                action: 1,
+                arm: crate::intel::Arm::Champion,
+                propensity: 1.0,
+                scores: [0.0, rule_level_score(&rule_decision, &features, 1), 0.0],
+            }),
+            crate::route::Level::L2 => Some(crate::intel::DecisionPick {
+                action: 0,
+                arm: crate::intel::Arm::Champion,
+                propensity: 1.0,
+                scores: [rule_level_score(&rule_decision, &features, 0), 0.0, 0.0],
+            }),
+        }
+    } else {
+        pick
+    };
+
     // Mode dispatch:
     //   off        -> pass through (no enrichment)
     //   full       -> current behaviour (block + caller/callee/flow)
@@ -428,15 +460,15 @@ pub async fn decide_posttooluse(
         "off" => return Ok(None),
         "full" => None,
         "minimal" => Some(Level::L1),
-        "shadow" => None, // emit like full
-        "adaptive" => pick.map(|p| match p.action {
+        "shadow" => None,
+        "adaptive" => evidence_masked_pick.map(|p| match p.action {
             0 => Level::L0,
             1 => Level::L1,
             _ => Level::L2,
         }),
         _ => None,
     };
-    if hooks.mode == "adaptive" && pick.is_none() {
+    if hooks.mode == "adaptive" && evidence_masked_pick.is_none() {
         // All actions masked by P_min — fall back to the rule table's verdict so
         // telemetry still fires and the agent gets a consistent response.
         level_for_emission = Some(match rule_decision.level {
@@ -699,8 +731,13 @@ fn render_pointer_block(enrichment: &crate::enrich::Enrichment) -> Option<String
 
 /// Emit L2 evidence JSON compact block, budget-capped.
 ///
-/// Reuses the `GraphScan` computed for features so the call-graph is queried
-/// once per distinct symbol per tool result, not again for the evidence block.
+/// The module's own enrichment (`full.json`) is preferred because it carries
+/// the symbols that module actually resolved. Falls back to the feature scan
+/// facts only when the module produced no JSON. If there are no symbols at
+/// all, returns `Ok(None)` so an empty block never reaches the model.
+///
+/// Budget is enforced by degrading to the L1 pointer when the evidence block
+/// would exceed `budget_bytes`; it never slices the JSON mid-codepoint.
 async fn emit_evidence(
     api: &GraphApi,
     host: &ModuleHost,
@@ -713,40 +750,64 @@ async fn emit_evidence(
     let Some(full) = host.enrich_module(matched, api, inv, output).await? else {
         return Ok(None);
     };
-    let symbols: Vec<serde_json::Value> = scan
-        .facts
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "id": s.id,
-                "name": s.name,
-                "kind": s.kind,
-                "loc": s.loc,
-                "rel": {
-                    "callers": s.fan_in,
-                    "callees": s.fan_out,
-                },
-                "ev": [
-                    {"t": "def", "loc": s.def_loc}
-                ],
+
+    // Prefer the module's own symbol JSON; fall back to feature-scan facts.
+    let module_json = full.json.clone();
+    let symbols: Vec<serde_json::Value> = match module_json {
+        Some(value) if !value.is_null() => {
+            // Module produced JSON (grep/rg/native-grep: symbol-keyed map;
+            // read: `{"sym": [...]}`). Reuse whatever structure the module
+            // emitted rather than regenerating from the feature scan.
+            match value.get("sym").and_then(|s| s.as_array()) {
+                Some(arr) => arr.clone(),
+                None => vec![value],
+            }
+        }
+        _ => scan
+            .facts
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "kind": s.kind,
+                    "loc": s.loc,
+                    "rel": {
+                        "callers": s.fan_in,
+                        "callees": s.fan_out,
+                    },
+                    "ev": [
+                        {"t": "def", "loc": s.def_loc}
+                    ],
+                })
             })
-        })
-        .collect();
+            .collect(),
+    };
+
+    if symbols.is_empty() {
+        // No symbols to report — emitting an empty body wastes a turn and a
+        // full index load. Let the caller fall back to L1 pointer or nothing.
+        return Ok(None);
+    }
+
     let evidence = serde_json::json!({
         "v": 1,
         "trunc": false,
         "sym": symbols,
     });
     let evidence_str = serde_json::to_string(&evidence)?;
-    let truncated = budget_bytes > 0 && evidence_str.len() > budget_bytes;
-    let block = if truncated {
-        format!(
-            "\n-- codegraph enrichment --\n{}",
-            &evidence_str[..budget_bytes]
-        )
+    let too_big = budget_bytes > 0 && evidence_str.len() > budget_bytes;
+    let block = if too_big {
+        // Degrade to the L1 pointer instead of slicing invalid JSON.
+        return Ok(Some(crate::enrich::Enrichment {
+            block: render_pointer_block(&full),
+            json: full.json,
+            explain: full.explain,
+        }));
     } else {
         format!("\n-- codegraph enrichment --\n{}", evidence_str)
     };
+
     Ok(Some(crate::enrich::Enrichment {
         block: Some(block),
         json: Some(evidence),

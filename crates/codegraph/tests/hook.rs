@@ -507,6 +507,26 @@ fn read_window_keeps_only_intersecting_symbols() {
     );
 }
 
+
+#[test]
+fn grep_in_unindexed_file_emits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // No symbols match, so the L2 body would be empty; hook must emit nothing.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n \"zzz_nonexistent_symbol\" a.rs" },
+        "tool_result": ""
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(out.trim().is_empty(), "empty grep result produces no block: {out}");
+}
+
 #[test]
 fn empty_search_result_is_recorded_as_a_decision() {
     let dir = tempfile::tempdir().unwrap();

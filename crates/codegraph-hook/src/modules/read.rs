@@ -238,11 +238,7 @@ impl ToolModule for ReadModule {
         if block.is_empty() {
             return Ok(None);
         }
-        let json = if self.settings.format == "json" {
-            Some(serde_json::to_value(&by_symbol)?)
-        } else {
-            None
-        };
+        let json = Some(serde_json::to_value(&by_symbol)?);
         Ok(Some(Enrichment {
             block: Some(block),
             json,
