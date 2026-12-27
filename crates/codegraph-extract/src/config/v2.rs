@@ -39,6 +39,14 @@ pub(super) struct ConfigV2 {
     #[serde(default)]
     #[allow(dead_code)]
     hooks: Option<toml::Value>,
+    /// Hook telemetry settings (`[telemetry]`), owned by `codegraph-hook`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    telemetry: Option<toml::Value>,
+    /// Hook learning-engine settings (`[intel]`), owned by `codegraph-hook`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    intel: Option<toml::Value>,
     /// Sections this version does not know (a V1 table left behind, or another
     /// tool's). Preserved and warned about instead of rejecting the file.
     #[serde(default, flatten)]
@@ -415,4 +423,31 @@ fn setting_strings(table: &toml::Table, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_owned_sections_are_not_unknown() {
+        // `[hooks]`, `[telemetry]` and `[intel]` are consumed by codegraph-hook;
+        // the graph runtime must parse them without warning about unknown keys.
+        let text = r#"
+version = 2
+[hooks]
+enabled = true
+mode = "adaptive"
+[telemetry]
+enabled = true
+[intel]
+epsilon = 0.05
+"#;
+        let cfg: ConfigV2 = toml::from_str(text).expect("config parses");
+        assert!(
+            cfg.extra.is_empty(),
+            "unexpected unknown sections: {:?}",
+            cfg.extra.keys().collect::<Vec<_>>()
+        );
+    }
 }
