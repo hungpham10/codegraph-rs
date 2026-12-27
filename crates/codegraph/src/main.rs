@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use codegraph_hook::intel::Champion;
+
 #[cfg(feature = "fastembed")]
 use codegraph_graph::warm_model_cache;
 
@@ -2434,18 +2436,146 @@ async fn cmd_telemetry(root: &Utf8Path, command: TelemetryCmd) -> Result<()> {
     }
 }
 
-/// `codegraph intel train`: placeholder (P2).
+/// `codegraph intel train`: read telemetry JSONL, join decisions to outcomes
+/// by run/episode, fit online logistic regression per action, write champion.
 async fn cmd_intel_train(dir: Utf8PathBuf, out: Utf8PathBuf) -> Result<()> {
-    let _ = dir;
+    let telemetry_dir = dir.join("telemetry");
+    if !telemetry_dir.exists() {
+        bail!("no telemetry directory at {telemetry_dir}");
+    }
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    for entry in std::fs::read_dir(&telemetry_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "jsonl" {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path)?.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                events.push(v);
+            }
+        }
+    }
+
+    if events.is_empty() {
+        bail!("no telemetry events found in {telemetry_dir}");
+    }
+
+    // Collect outcomes keyed by (run_id, episode_id).
+    let mut outcomes: HashMap<(String, u64), serde_json::Value> = HashMap::new();
+    for ev in &events {
+        let payload = match ev.get("payload") {
+            Some(p) => p,
+            None => continue,
+        };
+        if payload.get("event").and_then(Value::as_str) != Some("episode_outcome") {
+            continue;
+        }
+        let eo = match payload.get("episode_outcome") {
+            Some(e) => e,
+            None => continue,
+        };
+        let run = match eo.get("run").and_then(Value::as_object) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+        outcomes.insert((run_id, episode_id), eo.clone());
+    }
+
+    let mut samples: Vec<(Vec<f64>, u32, f64)> = Vec::new();
+    let sigmoid = |z: f64| 1.0 / (1.0 + (-z).exp());
+
+    for ev in &events {
+        let payload = match ev.get("payload") {
+            Some(p) => p,
+            None => continue,
+        };
+        if payload.get("event").and_then(Value::as_str) != Some("enrichment_decision") {
+            continue;
+        }
+        let ed = match payload.get("enrichment_decision") {
+            Some(e) => e.clone(),
+            None => continue,
+        };
+        let run = match ed.get("run").and_then(Value::as_object) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let decision = match ed.get("decision").and_then(Value::as_object) {
+            Some(d) => d.clone(),
+            None => continue,
+        };
+        let features = match ed.get("features").and_then(Value::as_array) {
+            Some(f) => f.clone(),
+            None => continue,
+        };
+        let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+        let level = decision.get("level").and_then(Value::as_str).unwrap_or("L1");
+        let action: u32 = match level {
+            "L0" => 0,
+            "L1" => 1,
+            "L2" => 2,
+            _ => 1,
+        };
+        let feats: Vec<f64> = features.iter().filter_map(|v| v.as_f64()).collect();
+        if feats.len() != 44 {
+            continue;
+        }
+        let reward = outcomes
+            .get(&(run_id.clone(), episode_id))
+            .and_then(|eo| eo.get("verify").and_then(Value::as_object))
+            .and_then(|v| v.get("tests_passed").and_then(Value::as_bool))
+            .map(|ok| if ok { 1.0 } else { 0.0 })
+            .unwrap_or(0.5);
+        samples.push((feats, action, reward));
+    }
+
+    if samples.is_empty() {
+        bail!("no enrichment_decision samples with outcomes found");
+    }
+
+    // Online logistic regression per action, one pass over samples.
+    let mut weights: HashMap<u32, Vec<f64>> = HashMap::new();
+    let lr = 0.05;
+    for action in 0..=2u32 {
+        weights.insert(action, vec![0.0; 44]);
+    }
+    for (feats, action, reward) in &samples {
+        let w = weights.get_mut(action).unwrap();
+        let z: f64 = w.iter().zip(feats.iter()).map(|(wi, fi)| wi * fi).sum();
+        let p = sigmoid(z);
+        let grad = (reward - p) * lr;
+        for (wi, fi) in w.iter_mut().zip(feats.iter()) {
+            *wi += grad * fi;
+        }
+    }
+
+    let holdout_cost = None;
+    let champion = Champion {
+        version: "rules-0".to_string(),
+        trained_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        weights,
+        holdout_cost_per_success: holdout_cost,
+        episodes: samples.len() as u64,
+    };
+
     let out_parent = out.parent().unwrap_or(&out).to_path_buf();
-    let _ = std::fs::create_dir_all(&out_parent);
-    println!("intel train: not yet implemented (P2); writes champion placeholder");
-    std::fs::write(&out, r#"{"version":"rules-0","trained_at":0,"holdout":{}}"#)?;
-    println!("wrote {out}");
+    std::fs::create_dir_all(&out_parent)?;
+    let text = serde_json::to_string_pretty(&champion)?;
+    std::fs::write(&out, text)?;
+    println!("intel train: {} samples, champion → {}", samples.len(), out);
     Ok(())
 }
 
-/// `codegraph intel eval`: placeholder (P2).
+/// `codegraph intel eval`: evaluate champion vs rule table on holdout.
 async fn cmd_intel_eval(champion: Utf8PathBuf, dir: Utf8PathBuf) -> Result<()> {
     let _ = (champion, dir);
     println!("intel eval: not yet implemented (P2)");

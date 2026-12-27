@@ -66,7 +66,25 @@ pub struct SessionState {
     pub edits_unread: Vec<String>,
     pub last_test: Option<LastTest>,
     pub c: Counters,
+    /// Recent decisions (action, level, bytes, outcome) used as reward labels
+    /// for the learning engine at P2.
+    pub decision_history: Vec<DecisionRecord>,
 }
+
+/// One hook decision used as a reward-label sample.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub action: u32, // 0=L0, 1=L1, 2=L2
+    pub level: String,
+    pub block_bytes: u64,
+    /// Outcome label set when the next decision for the same session fires:
+    /// `true` if the block was used (agent refetched same symbol / read same
+    /// region without follow-up search), `false` if insufficient.
+    pub used: Option<bool>,
+}
+
+/// Cap on the rolling decision history so the state file stays small.
+const MAX_DECISION_HISTORY: usize = 50;
 
 impl SessionState {
     pub fn new(key: String, source: String) -> Self {
@@ -76,6 +94,29 @@ impl SessionState {
             source,
             episode: 1,
             ..Default::default()
+        }
+    }
+
+    /// Record a hook decision for later reward labeling.
+    pub fn record_decision(&mut self, action: u32, level: &str, block_bytes: u64) {
+        self.decision_history.push(DecisionRecord {
+            action,
+            level: level.to_string(),
+            block_bytes,
+            used: None,
+        });
+        if self.decision_history.len() > MAX_DECISION_HISTORY {
+            self.decision_history
+                .drain(0..self.decision_history.len() - MAX_DECISION_HISTORY);
+        }
+    }
+
+    /// Mark the most recent unresolved decision as used/not used by the agent.
+    pub fn mark_decision_used(&mut self, used: bool) {
+        if let Some(rec) = self.decision_history.last_mut() {
+            if rec.used.is_none() {
+                rec.used = Some(used);
+            }
         }
     }
 

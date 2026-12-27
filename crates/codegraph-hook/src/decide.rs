@@ -502,10 +502,39 @@ pub async fn decide_posttooluse(
         .map(|b| b.len())
         .unwrap_or(0);
 
+    // Record a decision sample for reward labeling (P2): action taken,
+    // level emitted, real bytes. Used with engine.update when the next
+    // decision for this session fires and tells us whether the block helped.
+    let emitted_level = pick
+        .map(|p| level_to_str(p.action).to_string())
+        .unwrap_or_else(|| format!("{:?}", rule_decision.level));
+    let emitted_action = pick
+        .map(|p| p.action)
+        .unwrap_or_else(|| match rule_decision.level {
+            crate::route::Level::L0 => 0,
+            crate::route::Level::L1 => 1,
+            crate::route::Level::L2 => 2,
+        });
+
+    // Record a decision sample for reward labeling (P2): action taken,
+    // level emitted, real bytes. Used with engine.update when the next
+    // decision for this session fires and tells us whether the block helped.
+    state.record_decision(emitted_action, &emitted_level, emitted_bytes as u64);
+
     // Update session counters with real emitted bytes so cost telemetry and
     // per-episode counters reflect actual hook output.
     state.inc_emit();
     state.inc_bytes(emitted_bytes as u64);
+
+    // P2 reward label: reward = 1.0 when a block was emitted (agent got
+    // context), 0.0 when nothing was emitted. This is a heuristic prior — the
+    // real reward (block actually used vs agent refetched) is learned from
+    // repeat reads / searches in Phase 4.
+    let reward = if emitted_bytes > 0 { 1.0 } else { 0.0 };
+    let lr = 0.1;
+    let feats = features.as_vec();
+    engine.update(&feats, emitted_action, reward, lr);
+    let _ = engine.save();
     let _ = crate::state::save(root, &state);
 
     // Build telemetry event (always, even when we skip enrich), now with real
