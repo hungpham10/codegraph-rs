@@ -15,14 +15,21 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
         if e.show_symbol {
             match &e.symbol {
                 Some(sym) => {
+                    // The header is the definition range: a hit inside a long
+                    // function otherwise reports the matched line as the start
+                    // and reads as if the symbol began there.
                     out.push_str(&format!(
-                        "{}:{}-{}  {}  [{}]\n",
+                        "{}:{}-{}  {}  [{}]",
                         e.file,
-                        e.line,
+                        sym.line,
                         e.end_line,
                         sym.name,
                         sym.kind.as_str()
                     ));
+                    if e.line != sym.line {
+                        out.push_str(&format!("  match:{}", e.line));
+                    }
+                    out.push('\n');
                 }
                 None => {
                     out.push_str(&format!(
@@ -159,6 +166,36 @@ mod tests {
     fn render_block_empty() {
         let out = render_block(&BTreeMap::new(), "block");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn header_starts_at_the_definition_not_the_matched_line() {
+        // A grep hit deep inside a function: the block must name where the
+        // symbol starts, or the agent reads the reported line as the start and
+        // goes looking for the definition itself.
+        let mut by_symbol = BTreeMap::new();
+        by_symbol.insert(
+            "check@report.rs:83".to_string(),
+            vec![EnrichedSymbol {
+                symbol: Some(sym("check_closeness", "report.rs", 73)),
+                file: "report.rs".to_string(),
+                line: 83,
+                end_line: 105,
+                show_symbol: true,
+                file_only: false,
+                callers: vec![],
+                callees: vec![],
+                flow: None,
+                referenced: None,
+                explain: vec![],
+            }],
+        );
+        let out = render_block(&by_symbol, "block");
+        assert!(
+            out.contains("report.rs:73-105  check_closeness  [function]"),
+            "{out}"
+        );
+        assert!(out.contains("match:83"), "{out}");
     }
 
     #[test]

@@ -36,6 +36,10 @@ pub struct HooksConfig {
     pub budget_bytes: usize,
     /// Hard cap on enrichment emissions per session (0 = unlimited).
     pub max_per_session: usize,
+    /// Skip a shell `grep`/`rg` whose result is a few lines of one file: the
+    /// block repeats the line the command already printed, and answering it
+    /// costs a full index load. Default `true`.
+    pub skip_trivial_shell: bool,
 }
 
 /// Telemetry settings.
@@ -86,6 +90,7 @@ impl HooksConfig {
                 shadow: true,
                 budget_bytes: 0,
                 max_per_session: 0,
+                skip_trivial_shell: true,
             };
         };
         parse_hooks(&value).unwrap_or(Self {
@@ -98,6 +103,7 @@ impl HooksConfig {
             shadow: true,
             budget_bytes: 0,
             max_per_session: 0,
+            skip_trivial_shell: true,
         })
     }
 }
@@ -198,6 +204,10 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
             .and_then(|v| v.as_integer())
             .unwrap_or(0)
             .max(0) as usize,
+        skip_trivial_shell: table
+            .get("skip_trivial_shell")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     })
 }
 

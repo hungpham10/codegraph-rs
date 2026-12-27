@@ -22,6 +22,9 @@ pub struct GrepModule {
 struct ToolModuleSettings {
     pub programs: Vec<String>,
     pub normalize: bool,
+    /// Prefix the program with `command` so a shell function or alias of the
+    /// same name cannot intercept the call.
+    pub bypass_function: bool,
     pub action: String,
     pub include_symbol: bool,
     pub include_callers: bool,
@@ -44,6 +47,7 @@ impl GrepModule {
             settings: ToolModuleSettings {
                 programs: vec!["grep".to_string(), "egrep".to_string(), "fgrep".to_string()],
                 normalize: true,
+                bypass_function: true,
                 action: "enrich".to_string(),
                 include_symbol: true,
                 include_callers: true,
@@ -68,6 +72,10 @@ impl GrepModule {
             settings: ToolModuleSettings {
                 programs: programs_from_raw(raw, &["grep", "egrep", "fgrep"]),
                 normalize: s.get("normalize").and_then(|v| v.as_bool()).unwrap_or(true),
+                bypass_function: s
+                    .get("bypass_function")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
                 action: s
                     .get("action")
                     .and_then(|v| v.as_str())
@@ -190,6 +198,13 @@ impl ToolModule for GrepModule {
             new_argv.insert(1, "-H".to_string());
         }
         new_argv.insert(1, "--color=never".to_string());
+        // A shell function or alias named `grep` shadows the binary: a wrapper
+        // that adds ugrep flags turns BRE alternation (`a\|b`) into a pattern
+        // that matches nothing, and the agent then re-runs the search by hand.
+        // `command` runs the program itself, skipping functions and aliases.
+        if self.settings.bypass_function && !new_argv[0].contains('/') {
+            new_argv.insert(0, "command".to_string());
+        }
         let mut explain = Vec::new();
         explain.push(format!(
             "grep module: normalized {} -> {}",
@@ -389,5 +404,54 @@ mod tests {
         let m = parse_grep_output(out, None);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].1, 42);
+    }
+
+    fn shell_inv(command: &str) -> ToolInvocation {
+        ToolInvocation {
+            surface: crate::envelope::Surface::Shell,
+            program: "grep".to_string(),
+            subcommand: None,
+            argv: command.split_whitespace().map(str::to_string).collect(),
+            tool_input: serde_json::Value::Null,
+            cwd: None,
+            workspace_root: None,
+            raw: Some(command.to_string()),
+        }
+    }
+
+    #[test]
+    fn normalize_runs_the_binary_past_a_shell_function() {
+        // `grep` may be a zsh function wrapping ugrep; `\|` fails there and the
+        // search comes back empty, so the rewrite must skip the function.
+        let module = GrepModule::new();
+        let n = module
+            .normalize(&shell_inv(r#"grep -n "into_data\|try_into_data" src/"#))
+            .unwrap()
+            .expect("normalized");
+        let cmd = n.command.expect("command");
+        assert!(cmd.starts_with("command grep "), "{cmd}");
+    }
+
+    #[test]
+    fn bypass_function_can_be_disabled() {
+        let mut raw = crate::config::ToolModuleRaw::default();
+        raw.settings
+            .insert("bypass_function".into(), serde_json::json!(false));
+        let module = GrepModule::from_raw(&raw);
+        let n = module
+            .normalize(&shell_inv("grep -n foo src/"))
+            .unwrap()
+            .expect("normalized");
+        assert!(!n.command.unwrap().contains("command grep"));
+    }
+
+    #[test]
+    fn absolute_program_is_not_prefixed() {
+        let module = GrepModule::new();
+        let mut inv = shell_inv("/usr/bin/grep -n foo src/");
+        inv.argv[0] = "/usr/bin/grep".to_string();
+        let n = module.normalize(&inv).unwrap().expect("normalized");
+        let cmd = n.command.expect("command");
+        assert!(cmd.starts_with("/usr/bin/grep "), "{cmd}");
     }
 }

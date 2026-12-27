@@ -2056,6 +2056,22 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     };
     let output = collect_text(&result);
     if output.is_empty() {
+        // A search that found nothing is routine. An empty result from a search
+        // that should have found something is an environment failure, and
+        // recording it keeps those runs out of the hook's cost numbers.
+        if codegraph_hook::decide::is_grep_command(&payload) {
+            codegraph_hook::decide::log_skipped(&root, &payload, "", "empty_result");
+        }
+        return Ok(());
+    }
+
+    // A short shell search answers itself; deciding that here keeps the index
+    // out of the hook process entirely.
+    if let Some(reason) = codegraph_hook::decide::prescreen_skip(&root, &payload, &output) {
+        if explain {
+            eprintln!("codegraph hook: skipping enrichment ({reason})");
+        }
+        codegraph_hook::decide::log_skipped(&root, &payload, &output, reason);
         return Ok(());
     }
     if explain {

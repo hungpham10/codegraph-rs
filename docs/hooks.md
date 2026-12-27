@@ -57,6 +57,10 @@ src/order.rs:42-78  process_order  [function]
   flow: process_order → CALL_ENTER → save → CALL_EXIT
 ```
 
+The header is the definition range, so a hit deep inside a long function still
+names where the symbol starts; `match:83` follows it when the matched line is
+not the first line of the symbol.
+
 Multiple grep matches inside one function produce one block. Limits are
 configurable; truncation is noted, never silent.
 
@@ -80,7 +84,14 @@ max_symbols = 20
 max_callers = 10
 max_callees = 10
 max_flow_steps = 20
+bypass_function = true         # run `command grep`, past shell functions
 ```
+
+`bypass_function` rewrites `grep` to `command grep`. A shell function or alias
+named `grep` shadows the binary — a wrapper that adds ugrep flags turns BRE
+alternation (`a\|b`) into a pattern that matches nothing, so the agent sees an
+empty result and re-runs the search by hand. `command` runs the program itself.
+Set it to `false` only where the wrapper is the intended behavior.
 
 Set `include_symbol = false` to keep the location header (`path:line-range`)
 without the function name. `enabled = false` on a module disables it;
@@ -101,6 +112,10 @@ max_callers = 5
 max_callees = 5
 ```
 
+A windowed read (`offset` / `limit`) only summarizes the symbols that intersect
+the window. Repeating the head of a file the agent chose to skip is what sends
+it back to read that head anyway.
+
 `find` and `sed` have their own flags:
 
 ```toml
@@ -113,6 +128,25 @@ max_files = 50
 enrich_ranges = true
 ```
 
+## Adaptive mode
+
+`[hooks] mode = "adaptive"` lets the router choose per result instead of always
+emitting. It skips the block (L0) for a short shell `grep`/`rg` — three matches
+or fewer inside a single symbol, with no ambiguity, mock/fixture hit, failing
+test, or unresolved path. Those results answer themselves: the enclosing line
+is already in the output, so the block goes unused. A `sed` line range keeps its
+block, since the summary lists the file's symbols rather than repeating the
+printed lines.
+
+```toml
+[hooks]
+mode = "adaptive"        # off | minimal | full | adaptive | shadow
+budget_bytes = 600       # cap one block; 0 = unlimited
+```
+
+`shadow` computes the decision and records it, then emits as `full`, so a policy
+can be measured before it changes what the agent sees.
+
 ## Freshness
 
 Enrichment is skipped when the index is stale. `.codegraph/index.stamp` records
@@ -124,6 +158,12 @@ codegraph init
 # or, via MCP:
 codegraph_index {}
 ```
+
+A skip still records a telemetry decision (`reasons: ["stale_index"]`), and so
+does an empty search result (`reasons: ["empty_result"]`). The second matters
+for measurement: a search that should have matched and came back empty points at
+the environment — a shell function shadowing `grep` — rather than at the hook's
+cost, and those runs have to be separated before comparing configurations.
 
 ## Debugging
 

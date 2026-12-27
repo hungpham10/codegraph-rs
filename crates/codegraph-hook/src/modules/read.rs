@@ -158,6 +158,21 @@ impl ToolModule for ReadModule {
             return Ok(None);
         }
 
+        // A windowed read (`offset`/`limit`) sees only those lines, so
+        // summarizing the whole file hands the agent the head of the file it
+        // just chose not to read. Keep the symbols that intersect the window.
+        let window = read_window(inv);
+        let symbols: Vec<_> = match window {
+            Some((start, end)) => symbols
+                .into_iter()
+                .filter(|sym| sym.line <= end && sym.end_line >= start)
+                .collect(),
+            None => symbols,
+        };
+        if symbols.is_empty() {
+            return Ok(None);
+        }
+
         let mut by_symbol: BTreeMap<String, Vec<EnrichedSymbol>> = BTreeMap::new();
         for sym in symbols.iter().take(self.settings.max_symbols) {
             let mut enriched = EnrichedSymbol {
@@ -233,6 +248,31 @@ impl ToolModule for ReadModule {
     }
 }
 
+/// Line window a `read_file` / `Read` call asked for, as an inclusive range.
+///
+/// `None` when the call has neither `offset` nor `limit`: a whole-file read has
+/// no window to intersect, so every symbol in the file is relevant.
+fn read_window(inv: &ToolInvocation) -> Option<(u32, u32)> {
+    let obj = inv.tool_input.as_object()?;
+    let offset = obj
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0);
+    let limit = obj.get("limit").and_then(|v| v.as_u64()).filter(|v| *v > 0);
+    if offset.is_none() && limit.is_none() {
+        return None;
+    }
+    let start = offset.unwrap_or(1) as u32;
+    let end = limit
+        .map(|l| {
+            start
+                .saturating_add(u32::try_from(l).unwrap_or(u32::MAX))
+                .saturating_sub(1)
+        })
+        .unwrap_or(u32::MAX);
+    Some((start, end))
+}
+
 /// Target file path from a `read_file` / `Read` tool input.
 fn read_path(inv: &ToolInvocation) -> Option<String> {
     let obj = inv.tool_input.as_object()?;
@@ -305,5 +345,34 @@ mod tests {
         assert!(!m.settings.include_flow);
         assert_eq!(m.settings.max_symbols, 12);
         assert_eq!(m.settings.max_callers, 5);
+    }
+
+    #[test]
+    fn window_comes_from_offset_and_limit() {
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "offset": 40, "limit": 20 }))),
+            Some((40, 59))
+        );
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "offset": 40 }))),
+            Some((40, u32::MAX))
+        );
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "limit": 20 }))),
+            Some((1, 20))
+        );
+    }
+
+    #[test]
+    fn whole_file_read_has_no_window() {
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "target_file": "a.rs" }))),
+            None
+        );
+        // Zero is not a window: Grok's schema default means "unset".
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "offset": 0, "limit": 0 }))),
+            None
+        );
     }
 }

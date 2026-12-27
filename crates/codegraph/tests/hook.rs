@@ -92,6 +92,12 @@ fn posttooluse_enriches_real_grep_output() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // A one-line hit is skipped by default; this pins the block itself.
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\n",
+    )
+    .unwrap();
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -109,6 +115,68 @@ fn posttooluse_enriches_real_grep_output() {
     assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
     assert!(updated.contains("foo"), "{updated}");
     assert!(updated.contains("bar"), "{updated}");
+}
+
+#[test]
+fn short_shell_grep_is_skipped_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": "a.rs:1:fn foo() {"
+    });
+    assert!(
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
+        "a one-line shell hit should not carry a block"
+    );
+
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join(".codegraph/telemetry"))
+        .expect("telemetry dir")
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(text.contains("\"trivial_shell_search\""), "{text}");
+}
+
+#[test]
+fn short_shell_grep_in_a_test_file_still_enriches() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/a.rs"),
+        "fn check_closeness() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Mock/fixture/test hits are where a block changes the answer, so the
+    // trivial-shell screen leaves them alone.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n check_closeness tests/a.rs" },
+        "tool_result": "tests/a.rs:1:fn check_closeness() {"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
 }
 
 #[test]
@@ -292,6 +360,13 @@ fn posttooluse_enriches_top_level_const() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // One hit: the file-level block is what this covers, so turn the
+    // trivial-shell skip off explicitly.
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\n",
+    )
+    .unwrap();
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -353,8 +428,8 @@ fn pretooluse_normalizes_compound_cd_grep() {
         .as_str()
         .expect("updated command");
     assert!(
-        cmd.contains("cd src && grep"),
-        "grep segment should be normalized and spacing preserved: {cmd}"
+        cmd.contains("cd src && command grep"),
+        "grep segment should be normalized past shell functions and spacing preserved: {cmd}"
     );
     assert!(cmd.contains("-n"), "{cmd}");
     assert!(cmd.contains("-H"), "{cmd}");
@@ -402,6 +477,61 @@ fn read_file_appends_symbol_summary() {
     assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
     assert!(updated.contains("foo"), "{updated}");
     assert!(updated.contains("bar"), "{updated}");
+}
+
+#[test]
+fn read_window_keeps_only_intersecting_symbols() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {\n    bar();\n}\n\nfn bar() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Lines 1-3 only: `bar` starts at line 5 and is outside what was read.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs", "offset": 1, "limit": 3 },
+        "tool_result": "fn foo() {\n    bar();\n}\n"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("foo"), "{updated}");
+    assert!(
+        !updated.contains("a.rs:5-5"),
+        "symbol outside the read window should not be summarized: {updated}"
+    );
+}
+
+#[test]
+fn empty_search_result_is_recorded_as_a_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n \"into_data\\|try_into_data\" a.rs" },
+        "tool_result": ""
+    });
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
+
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join(".codegraph/telemetry"))
+        .expect("telemetry dir")
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(text.contains("\"reasons\":[\"empty_result\"]"), "{text}");
+    assert!(text.contains("\"hits\":0"), "{text}");
 }
 
 #[test]
@@ -548,6 +678,12 @@ fn grok_grep_still_uses_updated_output() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // This covers the Grok output shape, which needs a block to replace.
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\n",
+    )
+    .unwrap();
 
     let payload = json!({
         "hook_event_name": "PostToolUse",

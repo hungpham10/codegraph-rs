@@ -177,6 +177,72 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
     }))
 }
 
+/// Does this payload run a shell `grep`/`rg` search?
+///
+/// Used to label an empty result: a search that matched nothing is normal, but
+/// one that should have matched and came back empty is an environment failure
+/// (a shell function shadowing the binary), and it must not be folded into the
+/// hook's cost.
+pub fn is_grep_command(payload: &HookPayload) -> bool {
+    let Some(cmd) = payload.command.as_deref() else {
+        return false;
+    };
+    crate::shell::analyze_command(cmd, None)
+        .segments
+        .iter()
+        .any(|s| {
+            s.is_search
+                && matches!(
+                    s.program.as_deref(),
+                    Some("grep" | "egrep" | "fgrep" | "rg")
+                )
+        })
+}
+
+/// Decide, from the text alone, that a shell search needs no block.
+///
+/// Reading the graph means loading the whole index into the hook process
+/// (~1.6 s on a mid-size repo), which dwarfs everything else the hook does. A
+/// one-to-three-line shell `grep` has already shown the agent the enclosing
+/// line, so the block adds rows the agent did not ask for at the cost of a full
+/// index load. Anything the router escalates on — ambiguity, a mock or fixture
+/// hit, a failing test, an unresolved path — needs the graph and is left to
+/// [`decide_posttooluse`].
+pub fn prescreen_skip(
+    root: &Utf8PathBuf,
+    payload: &HookPayload,
+    output: &str,
+) -> Option<&'static str> {
+    let (hooks, _) = load(root);
+    if !hooks.enabled || !hooks.skip_trivial_shell {
+        return None;
+    }
+    // Shadow mode exists to record what a policy would have decided, which
+    // needs the features the graph supplies.
+    if !matches!(hooks.mode.as_str(), "full" | "adaptive") {
+        return None;
+    }
+    if payload.surface != crate::envelope::Surface::Shell || !is_grep_command(payload) {
+        return None;
+    }
+    let matches = crate::enrich::parse_match_lines(output, None);
+    if matches.is_empty() || matches.len() > 3 {
+        return None;
+    }
+    let file = &matches[0].0;
+    if matches.iter().any(|(path, _, _)| path != file) {
+        return None;
+    }
+    let low = file.to_ascii_lowercase();
+    if ["mock", "fake", "stub", "fixture", "test", "spec"]
+        .iter()
+        .any(|needle| low.contains(needle))
+    {
+        return None;
+    }
+    Some("trivial_shell_search")
+}
+
 /// Log that enrichment was skipped for an operational reason (`stale_index`).
 ///
 /// Telemetry must keep flowing while the agent edits code — that is exactly
@@ -185,7 +251,7 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
 /// graph-backed features left at zero.
 pub fn log_skipped(root: &Utf8PathBuf, payload: &HookPayload, output: &str, reason: &str) {
     let (hooks, _) = load(root);
-    if !hooks.enabled || output.is_empty() {
+    if !hooks.enabled {
         return;
     }
     let telemetry_cfg = load_telemetry(root);
@@ -846,7 +912,7 @@ mod tests {
             panic!("expected Normalize, got {action:?}");
         };
         let cmd = n.command.unwrap();
-        assert!(cmd.contains("cd src && grep"), "{cmd}");
+        assert!(cmd.contains("cd src && command grep"), "{cmd}");
         assert!(cmd.contains("--color=never"), "{cmd}");
     }
 
@@ -872,7 +938,7 @@ mod tests {
             panic!("expected Normalize, got {action:?}");
         };
         let cmd = n.command.unwrap();
-        assert!(cmd.contains("cat a.rs | grep"), "{cmd}");
+        assert!(cmd.contains("cat a.rs | command grep"), "{cmd}");
         assert!(cmd.ends_with("| head"), "{cmd}");
     }
 
