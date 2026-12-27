@@ -453,8 +453,25 @@ Global CodeGraph hook settings, read by `codegraph hook`.
 | `enabled` | `bool` | `true` | Master switch for tool-enrichment hooks |
 | `freshness` | `string` | `"strict"` | Index freshness policy for enrichment |
 | `max_matches` | `u64` | `200` | Max matches per enriched grep/find |
+| `mode` | `"off"` | `"minimal"` | `"full"` | `"adaptive"` | `"shadow"` | `"full"` | Hook enrichment mode. `"full"` emits the evidence block; `"minimal"` emits only the Level 1 pointer; `"adaptive"` lets the rule table (and the learning engine when trained) choose per invocation; `"shadow"` logs the decision without changing output; `"off"` disables enrichment entirely |
+| `shadow` | `bool` | `false` | Deprecated alias for `mode = "shadow"` |
+| `budget_bytes` | `usize` | `0` | Byte cap for a single emitted enrichment block. `0` = no limit. Applied to the rendered L2 block; over-cap blocks degrade to the L1 pointer |
+| `max_per_session` | `usize` | `0` | Max enriched blocks per session; `0` = no limit |
+| `skip_trivial_shell` | `bool` | `true` | Skip enrichment for a short shell `grep`/`rg` (≤3 matches, one file, not a test/mock path) before loading the index |
 | `lint_on_stop` | `bool` | `false` | Run `codegraph lint check --lint --fail-on required` on files edited this turn when the `Stop` hook fires. Opt-in; fail-open on infrastructure errors |
 | `protect_lint_config` | `bool` | `true` | Block a `Stop` when `.codegraph/policy.toml` or `config.toml` changed this turn, so the agent cannot silently weaken the lint gate |
+
+#### `[intel]`
+
+P2 learning engine settings. Without a trained champion at `.codegraph/intel/champion.json`, the hook falls back to the rule table and these keys have no effect on routing.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `epsilon` | `f64` | `0.05` | Epsilon-greedy exploration probability |
+| `epsilon_cap_per_session` | `usize` | `2` | Max explorations per session |
+| `explore_window` | `"adjacent"` | `"adjacent"` | Adjacent actions only (L0↔L1↔L2) |
+| `p_min` | `f64` | `0.9` | Minimum P(success) to accept an action |
+| `state_model` | `"fsm"` | `"fsm"` | Phase model: `"fsm"` or `"hmm"` |
 
 An unknown solver name, an unknown theory set, or a zero limit is a configuration error. Runtime selection only chooses among backends compiled into the binary; it never substitutes a different solver.
 

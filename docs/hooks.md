@@ -23,8 +23,9 @@ codegraph init
 for detected Claude Code / Grok Build projects:
 
 - `.claude/settings.local.json` — `PreToolUse`/`PostToolUse` entries that run
-  `codegraph hook --agent claude` directly
-- `.grok/hooks/codegraph.json` — same for Grok
+  `codegraph hook --agent claude` directly (Grok Build reads these through its
+  Claude compat layer, so hooks run once instead of twice)
+- Use `codegraph init --agent grok` to run hooks under the Grok dialect
 
 No wrapper file or `.codegraph/hooks/` folder is generated. Pass `--no-hooks`
 to skip hook installation. Agent folders must be trusted (`/hooks-trust` or

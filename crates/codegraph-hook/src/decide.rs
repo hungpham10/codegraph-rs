@@ -370,14 +370,17 @@ pub async fn decide_posttooluse(
     };
 
     // Feature extraction (async: calls graph for fan_in/fan_out/etc).
-    let state =
-        crate::state::SessionState::new(session_key_str.clone(), session_source_str.clone());
+    // Persisted session state so `repeat_search`, `tool_calls_in_episode`,
+    // `edits_unread` and the episode boundary reflect real history instead of
+    // being zero on every invocation. Saved again after each decision below.
+    let mut state = crate::state::load(root, &session_key_str, session_source);
+    state.inc_tool_calls();
     let (features, scan) = extract(
         api.as_ref(),
         root,
         payload,
         output,
-        &state,
+        &mut state,
         started,
         &intel_cfg.state_model,
     )
@@ -415,7 +418,98 @@ pub async fn decide_posttooluse(
     // Explore/exploit pick, masked by P(success) ≥ P_min.
     let pick = engine.pick(&scores);
 
-    // Build telemetry event (always, even when we skip enrich).
+    // Mode dispatch:
+    //   off        -> pass through (no enrichment)
+    //   full       -> current behaviour (block + caller/callee/flow)
+    //   minimal    -> Level 1 pointer only (id, loc, counts)
+    //   adaptive   -> P2 pick (rule-based fallback if no engine)
+    //   shadow     -> emit like full, decision already logged
+    let level_for_emission = match hooks.mode.as_str() {
+        "off" => return Ok(None),
+        "full" => None,
+        "minimal" => Some(Level::L1),
+        "shadow" => None, // emit like full
+        "adaptive" => pick.map(|p| match p.action {
+            0 => Level::L0,
+            1 => Level::L1,
+            _ => Level::L2,
+        }),
+        _ => None,
+    };
+    if hooks.mode == "adaptive" && pick.is_none() {
+        // All actions masked by P_min — fall back to rule decision.
+        return Ok(None);
+    }
+
+    let mut host = ModuleHost::new();
+    for (id, raw) in &modules {
+        host.apply_settings(id, raw);
+    }
+
+    // Emit enrichment (native tool path or shell path), capturing real bytes.
+    let emitted_enrichment = if payload.surface == crate::envelope::Surface::Tool {
+        let Some(inv) = ToolInvocation::from_payload(payload) else {
+            return Ok(None);
+        };
+        let Some(matched) = route_tool(&host, &inv) else {
+            return Ok(None);
+        };
+        emit_enriched(
+            api.as_ref(),
+            &host,
+            matched,
+            &inv,
+            output,
+            level_for_emission,
+            hooks.budget_bytes,
+            &scan,
+        )
+        .await?
+    } else {
+        // Shell path.
+        let Some(inv) = shell_invocation_from_payload(payload) else {
+            return Ok(None);
+        };
+        let base_cwd = inv.root();
+        let analysis = analyze_command(inv.raw.as_deref().unwrap_or_default(), base_cwd);
+
+        let Some(target) = target_segment(&analysis) else {
+            return Ok(None);
+        };
+        let seg = &analysis.segments[target];
+        if seg.unroutable {
+            return Ok(None);
+        }
+        let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[target].as_ref());
+        let Some(matched) = host.route(&seg_inv) else {
+            return Ok(None);
+        };
+        emit_enriched(
+            api.as_ref(),
+            &host,
+            matched,
+            &seg_inv,
+            output,
+            level_for_emission,
+            hooks.budget_bytes,
+            &scan,
+        )
+        .await?
+    };
+    let emitted_bytes = emitted_enrichment
+        .as_ref()
+        .and_then(|e| e.block.as_ref())
+        .map(|b| b.len())
+        .unwrap_or(0);
+
+    // Update session counters with real emitted bytes so cost telemetry and
+    // per-episode counters reflect actual hook output.
+    state.inc_emit();
+    state.inc_bytes(emitted_bytes as u64);
+    let _ = crate::state::save(root, &state);
+
+    // Build telemetry event (always, even when we skip enrich), now with real
+    // block bytes. Safe because mode==off returned above.
     if telemetry_cfg.enabled {
         let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
             root.join(&telemetry_cfg.dir),
@@ -459,8 +553,8 @@ pub async fn decide_posttooluse(
             budget: if hooks.budget_bytes > 0 {
                 Some(BudgetBody {
                     cap: hooks.budget_bytes as u64,
-                    used: rule_decision.est_bytes,
-                    truncated: rule_decision.est_bytes > hooks.budget_bytes as u64,
+                    used: emitted_bytes as u64,
+                    truncated: emitted_bytes > hooks.budget_bytes,
                 })
             } else {
                 None
@@ -474,7 +568,7 @@ pub async fn decide_posttooluse(
             },
         };
         let cost = CostBody {
-            block_bytes: rule_decision.est_bytes,
+            block_bytes: emitted_bytes as u64,
             est_tokens: None,
             tokenizer: None,
             hook_ms: started.elapsed().as_millis() as u64,
@@ -494,84 +588,7 @@ pub async fn decide_posttooluse(
         let _ = telemetry.flush();
     }
 
-    // Mode dispatch:
-    //   off        -> pass through (no enrichment)
-    //   full       -> current behaviour (block + caller/callee/flow)
-    //   minimal    -> Level 1 pointer only (id, loc, counts)
-    //   adaptive   -> P2 pick (rule-based fallback if no engine)
-    //   shadow     -> emit like full, decision already logged
-    let level_for_emission = match hooks.mode.as_str() {
-        "off" => return Ok(None),
-        "full" => None,
-        "minimal" => Some(Level::L1),
-        "shadow" => None, // emit like full
-        "adaptive" => pick.map(|p| match p.action {
-            0 => Level::L0,
-            1 => Level::L1,
-            _ => Level::L2,
-        }),
-        _ => None,
-    };
-    if hooks.mode == "adaptive" && pick.is_none() {
-        // All actions masked by P_min — fall back to rule decision.
-        return Ok(None);
-    }
-
-    let mut host = ModuleHost::new();
-    for (id, raw) in &modules {
-        host.apply_settings(id, raw);
-    }
-
-    // Native tool path.
-    if payload.surface == crate::envelope::Surface::Tool {
-        let Some(inv) = ToolInvocation::from_payload(payload) else {
-            return Ok(None);
-        };
-        let Some(matched) = route_tool(&host, &inv) else {
-            return Ok(None);
-        };
-        return emit_enriched(
-            api.as_ref(),
-            &host,
-            matched,
-            &inv,
-            output,
-            level_for_emission,
-            hooks.budget_bytes,
-            &scan,
-        )
-        .await;
-    }
-
-    // Shell path.
-    let Some(inv) = shell_invocation_from_payload(payload) else {
-        return Ok(None);
-    };
-    let base_cwd = inv.root();
-    let analysis = analyze_command(inv.raw.as_deref().unwrap_or_default(), base_cwd);
-
-    let Some(target) = target_segment(&analysis) else {
-        return Ok(None);
-    };
-    let seg = &analysis.segments[target];
-    if seg.unroutable {
-        return Ok(None);
-    }
-    let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[target].as_ref());
-    let Some(matched) = host.route(&seg_inv) else {
-        return Ok(None);
-    };
-    emit_enriched(
-        api.as_ref(),
-        &host,
-        matched,
-        &seg_inv,
-        output,
-        level_for_emission,
-        hooks.budget_bytes,
-        &scan,
-    )
-    .await
+    Ok(emitted_enrichment)
 }
 
 /// Emit enrichment through the matched module, honouring `level`:

@@ -11,7 +11,6 @@ use codegraph_api::GraphApi;
 use crate::envelope::HookPayload;
 use crate::hmm::{observation_for, HmmModel, Phase as HmmPhase};
 use crate::state::SessionState;
-
 /// Extracted feature vector, ordered deliberately so downstream models can
 /// rely on column positions without re-reading docs.
 #[derive(Debug, Clone, Default)]
@@ -142,7 +141,7 @@ pub async fn extract(
     _root: &Utf8Path,
     payload: &HookPayload,
     output: &str,
-    state: &SessionState,
+    state: &mut SessionState,
     started_at: std::time::Instant,
     state_model: &str,
 ) -> (Features, GraphScan) {
@@ -157,14 +156,19 @@ pub async fn extract(
     match payload.surface {
         crate::envelope::Surface::Shell => {
             f.tool_shell = 1;
+            // Classify from the analyzed command segments so a `command grep`
+            // wrapper still counts as `grep`. `cmd.split_whitespace().next()`
+            // would instead see `command`.
             if let Some(cmd) = &payload.command {
-                let first = cmd.split_whitespace().next().unwrap_or("");
-                match first {
-                    "grep" => f.tool_grep = 1,
-                    "rg" => f.tool_rg = 1,
-                    "find" => f.tool_find = 1,
-                    "sed" => f.tool_sed = 1,
-                    _ => {}
+                let analysis = crate::shell::analyze_command(cmd, None);
+                for seg in &analysis.segments {
+                    match seg.program.as_deref() {
+                        Some("grep" | "egrep" | "fgrep") => f.tool_grep = 1,
+                        Some("rg") => f.tool_rg = 1,
+                        Some("find") => f.tool_find = 1,
+                        Some("sed") => f.tool_sed = 1,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -184,6 +188,13 @@ pub async fn extract(
     // Graph signals: one lookup per distinct symbol, not per matched line.
     let matches = parse_grep_lines(output);
     let scan = gather_symbol_facts(api, &matches).await;
+    state.record_search(
+        &query_of(output),
+        payload.tool_name.as_str(),
+        files,
+        scan.facts.len() as u32,
+        0,
+    );
     f.unique_symbols = scan.facts.len() as f64;
     f.fan_in = scan.sum_fan_in();
     f.fan_out = scan.sum_fan_out();

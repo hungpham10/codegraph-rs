@@ -1538,13 +1538,19 @@ async fn cmd_init(
 
     if !no_hooks {
         let binary = current_exe_path().unwrap_or_else(|_| Utf8PathBuf::from("codegraph"));
-        match codegraph_installer::hooks::install(root, &binary) {
+        match codegraph_installer::hooks::install_with_home(
+            root,
+            &binary,
+            std::env::home_dir().as_deref(),
+            agent,
+        ) {
             Ok(paths) if !paths.is_empty() => {
                 for path in paths {
                     eprintln!("hook config → {path}");
                 }
                 eprintln!(
-                    "• hooks run `codegraph hook`; trust the project in Claude Code / Grok to activate them"
+                    "• hooks run `codegraph hook --agent {}`; trust the project in Claude Code / Grok to activate them",
+                    agent.unwrap_or("claude")
                 );
             }
             Ok(_) if codegraph_installer::hooks::is_installed(root) => {

@@ -1,0 +1,24 @@
+{
+  "text": "{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:83 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b034-0be7-7c71-bef1-6d4f1ade33f9",
+  "requestId": "acf92fab-776c-43f4-9ff0-873e872d0359",
+  "usage": {
+    "input_tokens": 4360,
+    "cache_read_input_tokens": 54016,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 292,
+    "reasoning_tokens": 0,
+    "total_tokens": 58668
+  },
+  "num_turns": 5,
+  "modelUsage": {
+    "upstage/solar-mini-4-5-free": {
+      "inputTokens": 4360,
+      "outputTokens": 292,
+      "cacheReadInputTokens": 54016,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 5
+    }
+  }
+}
