@@ -418,37 +418,12 @@ pub async fn decide_posttooluse(
     // Explore/exploit pick, masked by P(success) ≥ P_min.
     let pick = engine.pick(&scores);
 
-    // R2: adaptive must not pick L2 when no evidence can be produced. When the
-    // feature scan found no resolvable symbols, mask action 2 so the engine
-    // never chooses an empty block. `scan.facts` is empty whenever the grep
-    // output could not be resolved to indexed symbols (non-code files,
-    // unindexed paths, read_file with no symbol intersection).
-    let evidence_possible = !scan.facts.is_empty();
-    let evidence_masked_pick = if hooks.mode == "adaptive" && !evidence_possible {
-        // Mask L2: fall back to L0 or L1 depending on rule decision.
-        match rule_decision.level {
-            crate::route::Level::L0 => Some(crate::intel::DecisionPick {
-                action: 0,
-                arm: crate::intel::Arm::Champion,
-                propensity: 1.0,
-                scores: [rule_level_score(&rule_decision, &features, 0), 0.0, 0.0],
-            }),
-            crate::route::Level::L1 => Some(crate::intel::DecisionPick {
-                action: 1,
-                arm: crate::intel::Arm::Champion,
-                propensity: 1.0,
-                scores: [0.0, rule_level_score(&rule_decision, &features, 1), 0.0],
-            }),
-            crate::route::Level::L2 => Some(crate::intel::DecisionPick {
-                action: 0,
-                arm: crate::intel::Arm::Champion,
-                propensity: 1.0,
-                scores: [rule_level_score(&rule_decision, &features, 0), 0.0, 0.0],
-            }),
-        }
-    } else {
-        pick
-    };
+    // Emptiness is decided by the emitting module, not by the feature scan:
+    // `scan.facts` only describes grep output, so a Read payload (no
+    // `file:line` lines) would look empty even though the read module can
+    // summarize its symbols. `emit_evidence` returns `None` when the module
+    // yields no symbols, and telemetry below reports the level that was
+    // actually emitted.
 
     // Mode dispatch:
     //   off        -> pass through (no enrichment)
@@ -461,14 +436,14 @@ pub async fn decide_posttooluse(
         "full" => None,
         "minimal" => Some(Level::L1),
         "shadow" => None,
-        "adaptive" => evidence_masked_pick.map(|p| match p.action {
+        "adaptive" => pick.map(|p| match p.action {
             0 => Level::L0,
             1 => Level::L1,
             _ => Level::L2,
         }),
         _ => None,
     };
-    if hooks.mode == "adaptive" && evidence_masked_pick.is_none() {
+    if hooks.mode == "adaptive" && pick.is_none() {
         // All actions masked by P_min — fall back to the rule table's verdict so
         // telemetry still fires and the agent gets a consistent response.
         level_for_emission = Some(match rule_decision.level {
@@ -540,22 +515,36 @@ pub async fn decide_posttooluse(
         .unwrap_or(0);
 
     // Record a decision sample for reward labeling (P2): action taken,
-    // level emitted, real bytes. Used with engine.update when the next
-    // decision for this session fires and tells us whether the block helped.
-    let emitted_level = pick
+    // level emitted, real bytes. `emitted_level` is the level that actually
+    // produced output: when the module yielded no symbols the hook emits
+    // nothing, so the transcript and telemetry both see L0.
+    let planned_level = pick
         .map(|p| level_to_str(p.action).to_string())
         .unwrap_or_else(|| format!("{:?}", rule_decision.level));
-    let emitted_action = pick
-        .map(|p| p.action)
-        .unwrap_or_else(|| match rule_decision.level {
-            crate::route::Level::L0 => 0,
-            crate::route::Level::L1 => 1,
-            crate::route::Level::L2 => 2,
-        });
+    let emitted_level = if emitted_bytes == 0 {
+        "L0".to_string()
+    } else if planned_level == "L2"
+        && !emitted_enrichment
+            .as_ref()
+            .and_then(|e| e.block.as_ref())
+            .map(|b| b.contains("\"v\":1"))
+            .unwrap_or(false)
+    {
+        // L2 evidence exceeded the budget and degraded to the pointer block.
+        "L1".to_string()
+    } else {
+        planned_level.clone()
+    };
+    let emitted_action = match emitted_level.as_str() {
+        "L0" => 0,
+        "L1" => 1,
+        _ => 2,
+    };
+    let mut emitted_reasons = rule_decision.reasons.clone();
+    if emitted_bytes == 0 && planned_level != "L0" {
+        emitted_reasons.push("no_symbol".to_string());
+    }
 
-    // Record a decision sample for reward labeling (P2): action taken,
-    // level emitted, real bytes. Used with engine.update when the next
-    // decision for this session fires and tells us whether the block helped.
     state.record_decision(emitted_action, &emitted_level, emitted_bytes as u64);
 
     // Update session counters with real emitted bytes so cost telemetry and
@@ -612,10 +601,8 @@ pub async fn decide_posttooluse(
             experiment: None,
         };
         let decision_body = DecisionBody {
-            level: pick
-                .map(|p| level_to_str(p.action).to_string())
-                .unwrap_or_else(|| rule_decision.level.as_str().to_string()),
-            reasons: rule_decision.reasons.clone(),
+            level: emitted_level.clone(),
+            reasons: emitted_reasons.clone(),
             budget: if hooks.budget_bytes > 0 {
                 Some(BudgetBody {
                     cap: hooks.budget_bytes as u64,
@@ -707,9 +694,13 @@ fn render_pointer_block(enrichment: &crate::enrich::Enrichment) -> Option<String
     // The full block is `-- codegraph enrichment --\n{symbol}:{file}:{line}-{end} [{kind}]\n...`;
     // Extract symbol header lines (skip the leading banner) and compress to id/loc/counts.
     let mut header = String::new();
-    for line in block.lines().skip(1) {
-        if line.trim().is_empty()
-            || line.starts_with("  callers")
+    for line in block.lines() {
+        // The module block starts with a blank line and the banner; neither is
+        // symbol text, and keeping the banner produced a doubled header.
+        if line.trim().is_empty() || line.trim() == "-- codegraph enrichment --" {
+            continue;
+        }
+        if line.starts_with("  callers")
             || line.starts_with("  callees")
             || line.starts_with("  flow")
         {
@@ -726,7 +717,44 @@ fn render_pointer_block(enrichment: &crate::enrich::Enrichment) -> Option<String
     if !enrichment.explain.is_empty() {
         out.push_str(&format!("  explain: {}\n", enrichment.explain.join("; ")));
     }
+    // The pointer is a budgeted level: keep it short so a file with many
+    // symbols does not turn L1 into a block larger than the L2 it replaced.
+    let cap = crate::route::L1_MAX_BYTES as usize;
+    if out.len() > cap {
+        let mut end = cap;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push('…');
+        out.push('\n');
+    }
     Some(out)
+}
+
+/// Flatten a module's enrichment JSON into a symbol list.
+///
+/// Modules emit either `{"sym": [...]}` (evidence shape) or a symbol-keyed map
+/// of per-symbol arrays (`aggregate` output used by grep/read). An empty map
+/// means the module resolved nothing, which must not become a block.
+fn evidence_symbols(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    if let Some(arr) = value.get("sym").and_then(|s| s.as_array()) {
+        return arr.clone();
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = Vec::new();
+            for v in map.values() {
+                match v {
+                    serde_json::Value::Array(items) => out.extend(items.iter().cloned()),
+                    other => out.push(other.clone()),
+                }
+            }
+            out
+        }
+        serde_json::Value::Array(items) => items.clone(),
+        other => vec![other.clone()],
+    }
 }
 
 /// Emit L2 evidence JSON compact block, budget-capped.
@@ -754,15 +782,7 @@ async fn emit_evidence(
     // Prefer the module's own symbol JSON; fall back to feature-scan facts.
     let module_json = full.json.clone();
     let symbols: Vec<serde_json::Value> = match module_json {
-        Some(value) if !value.is_null() => {
-            // Module produced JSON (grep/rg/native-grep: symbol-keyed map;
-            // read: `{"sym": [...]}`). Reuse whatever structure the module
-            // emitted rather than regenerating from the feature scan.
-            match value.get("sym").and_then(|s| s.as_array()) {
-                Some(arr) => arr.clone(),
-                None => vec![value],
-            }
-        }
+        Some(value) if !value.is_null() => evidence_symbols(&value),
         _ => scan
             .facts
             .iter()

@@ -507,6 +507,71 @@ fn read_window_keeps_only_intersecting_symbols() {
     );
 }
 
+#[test]
+fn adaptive_read_emits_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {\n    bar();\n}\n\nfn bar() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    std::fs::write(
+        dir.path().join(".codegraph/config.toml"),
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": content
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(
+        out.contains("-- codegraph enrichment --"),
+        "adaptive read must still emit a block: {out}"
+    );
+    // No empty JSON body: the block must carry symbol text, not `"sym":[]`.
+    assert!(
+        !out.contains("\"sym\":[]"),
+        "empty evidence block leaked: {out}"
+    );
+}
+
+#[test]
+fn adaptive_grep_multi_match_emits_block() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {}\nfn bar() {}\nfn baz() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    std::fs::write(
+        dir.path().join(".codegraph/config.toml"),
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\nskip_trivial_shell = false\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n \"fn \" a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}\na.rs:2:fn bar() {}\na.rs:3:fn baz() {}\n"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(
+        out.contains("-- codegraph enrichment --"),
+        "adaptive grep with symbols must emit a block: {out}"
+    );
+    assert!(
+        !out.contains("\"sym\":[]"),
+        "empty evidence block leaked: {out}"
+    );
+}
 
 #[test]
 fn grep_in_unindexed_file_emits_nothing() {
@@ -524,7 +589,10 @@ fn grep_in_unindexed_file_emits_nothing() {
         "tool_result": ""
     });
     let out = run_hook(&root, &payload, "claude", false);
-    assert!(out.trim().is_empty(), "empty grep result produces no block: {out}");
+    assert!(
+        out.trim().is_empty(),
+        "empty grep result produces no block: {out}"
+    );
 }
 
 #[test]
