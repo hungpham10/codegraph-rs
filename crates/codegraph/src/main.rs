@@ -2481,7 +2481,11 @@ async fn cmd_intel_train(dir: Utf8PathBuf, out: Utf8PathBuf) -> Result<()> {
             Some(r) => r.clone(),
             None => continue,
         };
-        let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
         outcomes.insert((run_id, episode_id), eo.clone());
     }
@@ -2513,9 +2517,16 @@ async fn cmd_intel_train(dir: Utf8PathBuf, out: Utf8PathBuf) -> Result<()> {
             Some(f) => f.clone(),
             None => continue,
         };
-        let run_id = run.get("run_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
-        let level = decision.get("level").and_then(Value::as_str).unwrap_or("L1");
+        let level = decision
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("L1");
         let action: u32 = match level {
             "L0" => 0,
             "L1" => 1,
