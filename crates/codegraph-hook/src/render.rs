@@ -15,19 +15,21 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
         if e.show_symbol {
             match &e.symbol {
                 Some(sym) => {
-                    // The header is the definition range: a hit inside a long
-                    // function otherwise reports the matched line as the start
-                    // and reads as if the symbol began there.
+                    // The header labels the symbol's definition range (`def:`) and
+                    // the line the search actually matched (`hit:`). Reporting only
+                    // the matched line trains the model to answer with the call-site
+                    // line instead of where the symbol is defined.
                     out.push_str(&format!(
-                        "{}:{}-{}  {}  [{}]",
+                        "{} def:{}-{} hit:{}  {}  [{}]",
                         e.file,
                         sym.line,
                         e.end_line,
+                        e.line,
                         sym.name,
                         sym.kind.as_str()
                     ));
-                    if e.line != sym.line {
-                        out.push_str(&format!("  match:{}", e.line));
+                    if e.line == sym.line {
+                        out.push_str("  same");
                     }
                     out.push('\n');
                 }
@@ -182,7 +184,7 @@ mod tests {
         );
         let out = render_block(&by_symbol, "block");
         assert!(out.contains("-- codegraph enrichment --"));
-        assert!(out.contains("src/a.rs:1-11  foo  [function]"));
+        assert!(out.contains("src/a.rs def:1-11 hit:1  foo  [function]  same"));
     }
 
     #[test]
@@ -217,10 +219,10 @@ mod tests {
         );
         let out = render_block(&by_symbol, "block");
         assert!(
-            out.contains("report.rs:73-105  check_closeness  [function]"),
+            out.contains("report.rs def:73-105 hit:83  check_closeness  [function]"),
             "{out}"
         );
-        assert!(out.contains("match:83"), "{out}");
+        assert!(!out.contains("same"), "{out}");
     }
 
     #[test]

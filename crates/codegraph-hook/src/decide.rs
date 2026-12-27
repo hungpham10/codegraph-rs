@@ -1172,4 +1172,18 @@ mod tests {
             Action::PassThrough
         ));
     }
+
+    #[test]
+    fn pointer_block_carries_def_label() {
+        // An L2 block whose definition range differs from the hit line must keep
+        // the `def:` label even when degraded to the L1 pointer by the budget.
+        let full = crate::enrich::Enrichment {
+            block: Some("report.rs def:73-105 hit:83  check_closeness  [function]\n".to_string()),
+            json: None,
+            explain: Vec::new(),
+        };
+        let pointer = render_pointer_block(&full).expect("pointer present");
+        assert!(pointer.contains("def:73-105"), "{pointer}");
+        assert!(pointer.contains("hit:83"), "{pointer}");
+    }
 }
