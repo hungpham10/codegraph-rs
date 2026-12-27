@@ -424,7 +424,7 @@ pub async fn decide_posttooluse(
     //   minimal    -> Level 1 pointer only (id, loc, counts)
     //   adaptive   -> P2 pick (rule-based fallback if no engine)
     //   shadow     -> emit like full, decision already logged
-    let level_for_emission = match hooks.mode.as_str() {
+    let mut level_for_emission = match hooks.mode.as_str() {
         "off" => return Ok(None),
         "full" => None,
         "minimal" => Some(Level::L1),
@@ -437,8 +437,13 @@ pub async fn decide_posttooluse(
         _ => None,
     };
     if hooks.mode == "adaptive" && pick.is_none() {
-        // All actions masked by P_min — fall back to rule decision.
-        return Ok(None);
+        // All actions masked by P_min — fall back to the rule table's verdict so
+        // telemetry still fires and the agent gets a consistent response.
+        level_for_emission = Some(match rule_decision.level {
+            crate::route::Level::L0 => Level::L0,
+            crate::route::Level::L1 => Level::L1,
+            crate::route::Level::L2 => Level::L2,
+        });
     }
 
     let mut host = ModuleHost::new();
