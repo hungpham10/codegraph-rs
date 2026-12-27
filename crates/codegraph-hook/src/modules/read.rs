@@ -184,6 +184,8 @@ impl ToolModule for ReadModule {
                 file_only: false,
                 callers: Vec::new(),
                 callees: Vec::new(),
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: Vec::new(),
@@ -194,25 +196,29 @@ impl ToolModule for ReadModule {
                     .callers(sym.id, self.settings.callers_depth as u32)
                     .await
                     .unwrap_or_default();
+                let truncated = callers.len() > self.settings.max_callers;
                 enriched.callers = callers
                     .into_iter()
-                    .take(self.settings.max_callers)
+                    .take(self.settings.max_callers + 1)
                     .map(|mut c| {
                         c.file = relativize_path(&c.file, inv.root());
                         c
                     })
                     .collect();
+                enriched.callers_truncated = truncated;
             }
             if self.settings.include_callees {
                 let callees = api.callees(sym.id).await.unwrap_or_default();
+                let truncated = callees.len() > self.settings.max_callees;
                 enriched.callees = callees
                     .into_iter()
-                    .take(self.settings.max_callees)
+                    .take(self.settings.max_callees + 1)
                     .map(|mut c| {
                         c.file = relativize_path(&c.file, inv.root());
                         c
                     })
                     .collect();
+                enriched.callees_truncated = truncated;
             }
             if self.settings.include_flow {
                 enriched.flow = api.flow(sym.id).await.ok().and_then(|f| {

@@ -73,6 +73,12 @@ pub struct EnrichedSymbol {
     pub file_only: bool,
     pub callers: Vec<Symbol>,
     pub callees: Vec<Symbol>,
+    /// True when the caller list was capped at max_callers + 1.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub callers_truncated: bool,
+    /// True when the callee list was capped at max_callees + 1.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub callees_truncated: bool,
     pub flow: Option<String>,
     pub referenced: Option<Symbol>,
     /// Per-match explain lines collected for `--explain`.
@@ -82,6 +88,10 @@ pub struct EnrichedSymbol {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Enrichment options shared by the grep/rg modules.
@@ -166,6 +176,8 @@ pub async fn enrich_matches(
                             file_only: true,
                             callers: Vec::new(),
                             callees: Vec::new(),
+                            callers_truncated: false,
+                            callees_truncated: false,
                             flow: None,
                             referenced: None,
                             explain: vec![format!(
@@ -193,35 +205,44 @@ pub async fn enrich_matches(
             file_only: false,
             callers: Vec::new(),
             callees: Vec::new(),
+            callers_truncated: false,
+            callees_truncated: false,
             flow: None,
             referenced: None,
             explain: Vec::new(),
         };
 
         if opts.include_callers {
+            // Fetch max_callers + 1 so the render layer can disclose when the
+            // list was capped (e.g. "callers (10/37) +27 more"). Agents that
+            // read the first 10 callers must not mistake them for the full set.
             let callers = api
                 .callers(sym.id, opts.callers_depth as u32)
                 .await
                 .unwrap_or_default();
+            let truncated = callers.len() > opts.max_callers;
             enriched.callers = callers
                 .into_iter()
-                .take(opts.max_callers)
+                .take(opts.max_callers + 1)
                 .map(|mut c| {
                     c.file = relativize_path(&c.file, inv.root());
                     c
                 })
                 .collect();
+            enriched.callers_truncated = truncated;
         }
         if opts.include_callees {
             let callees = api.callees(sym.id).await.unwrap_or_default();
+            let truncated = callees.len() > opts.max_callees;
             enriched.callees = callees
                 .into_iter()
-                .take(opts.max_callees)
+                .take(opts.max_callees + 1)
                 .map(|mut c| {
                     c.file = relativize_path(&c.file, inv.root());
                     c
                 })
                 .collect();
+            enriched.callees_truncated = truncated;
         }
         if opts.include_flow {
             enriched.flow = match opts.flow.as_str() {

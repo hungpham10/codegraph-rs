@@ -47,8 +47,13 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
         if e.symbol.is_some() {
             // callers / callees
             if !e.callers.is_empty() {
+                let total = e.callers.len() + if e.callers_truncated { 1 } else { 0 };
                 out.push_str("  callers (");
                 out.push_str(&e.callers.len().to_string());
+                if e.callers_truncated {
+                    out.push('/');
+                    out.push_str(&total.to_string());
+                }
                 out.push_str("): ");
                 for (i, c) in e.callers.iter().enumerate() {
                     if i > 0 {
@@ -56,17 +61,33 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
                     }
                     out.push_str(&format!("{}:{} {}", c.file, c.line, c.name));
                 }
+                if e.callers_truncated {
+                    let more = e.callers.len().saturating_sub(1);
+                    out.push_str(&format!("; +{} more", more));
+                }
                 out.push('\n');
             }
             if !e.callees.is_empty() {
+                let total = e.callees.len() + if e.callees_truncated { 1 } else { 0 };
                 out.push_str("  callees (");
                 out.push_str(&e.callees.len().to_string());
+                if e.callees_truncated {
+                    out.push('/');
+                    out.push_str(&total.to_string());
+                }
                 out.push_str("): ");
                 for (i, c) in e.callees.iter().enumerate() {
                     if i > 0 {
                         out.push_str("; ");
                     }
                     out.push_str(&format!("{}:{} {}", c.file, c.line, c.name));
+                    if let Some(sig) = &c.signature {
+                        out.push_str(&format!("({})", sig));
+                    }
+                }
+                if e.callees_truncated {
+                    let more = e.callees.len().saturating_sub(1);
+                    out.push_str(&format!("; +{} more", more));
                 }
                 out.push('\n');
             }
@@ -152,6 +173,8 @@ mod tests {
                 file_only: false,
                 callers: vec![],
                 callees: vec![],
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: vec![],
@@ -185,6 +208,8 @@ mod tests {
                 file_only: false,
                 callers: vec![],
                 callees: vec![],
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: vec![],
@@ -212,6 +237,8 @@ mod tests {
                 file_only: false,
                 callers: vec![],
                 callees: vec![],
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: vec![],
@@ -233,6 +260,8 @@ mod tests {
             file_only: false,
             callers: vec![],
             callees: vec![],
+            callers_truncated: false,
+            callees_truncated: false,
             flow: None,
             referenced: None,
             explain: vec![],
