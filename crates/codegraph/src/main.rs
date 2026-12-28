@@ -2110,17 +2110,26 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         );
     }
 
-    // Never enrich from a stale index: the hook falls back to the real output.
-    // Still record a decision event — a stale index is exactly when the agent is
-    // editing code, and losing those samples would bias the learning dataset.
-    if !codegraph_hook::stamp::is_fresh(&root) {
-        if explain {
-            eprintln!(
-                "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
-            );
+    // Enrich from a usable index only. A stamp that cannot be read at all means
+    // no file can be trusted; individual changed files are passed down so their
+    // hits are skipped while unchanged files keep their blocks.
+    let stale = match codegraph_hook::stamp::stale_files(&root) {
+        Some(set) => set,
+        None => {
+            if explain {
+                eprintln!(
+                    "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
+                );
+            }
+            codegraph_hook::decide::log_skipped(&root, &payload, &output, "stale_index");
+            return Ok(());
         }
-        codegraph_hook::decide::log_skipped(&root, &payload, &output, "stale_index");
-        return Ok(());
+    };
+    if explain && !stale.is_empty() {
+        eprintln!(
+            "codegraph hook: {} file(s) changed since indexing — their hits stay unenriched",
+            stale.len()
+        );
     }
 
     let api = match open_graph_api(&root).await {
@@ -2134,7 +2143,9 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     };
 
     let outcome =
-        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output).await {
+        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output, &stale)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(e) => {
                 if explain {
@@ -2311,13 +2322,24 @@ fn missing_search_binary(output: &str) -> Option<&'static str> {
     const BINS: [&str; 3] = ["rg", "fd", "ag"];
     for line in output.lines() {
         let lower = line.to_ascii_lowercase();
-        if !lower.contains("not found") {
+        let lower = lower.trim_start();
+        // Only shell diagnostics count. Prose that quotes the wording (docs,
+        // tests, a hook's own notes) must not trigger a note about the run.
+        let shell_diag = lower.starts_with("zsh:")
+            || lower.starts_with("bash:")
+            || lower.starts_with("sh:")
+            || lower.starts_with("/bin/sh:")
+            || lower.starts_with("/bin/zsh:")
+            || lower.starts_with("command not found");
+        if !shell_diag {
             continue;
         }
         for bin in BINS {
-            if lower.contains(&format!("not found: {bin}"))
+            if (lower.contains("command not found")
+                && (lower.ends_with(bin) || lower.contains(&format!(": {bin}: command not found"))))
                 || lower.contains(&format!("{bin}: not found"))
-                || lower.contains(&format!(": {bin}: command not found"))
+                || lower.contains(&format!("not found: {bin}"))
+                || (lower.contains(bin) && lower.contains("no such file"))
             {
                 return Some(bin);
             }

@@ -334,7 +334,7 @@ fn read_window(inv: &ToolInvocation) -> Option<(u32, u32)> {
 }
 
 /// Target file path from a `read_file` / `Read` tool input.
-fn read_path(inv: &ToolInvocation) -> Option<String> {
+pub(crate) fn read_path(inv: &ToolInvocation) -> Option<String> {
     let obj = inv.tool_input.as_object()?;
     for key in PATH_KEYS {
         if let Some(v) = obj.get(*key).and_then(|v| v.as_str()) {

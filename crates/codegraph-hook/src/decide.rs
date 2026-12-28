@@ -12,7 +12,7 @@
 
 use camino::Utf8PathBuf;
 use codegraph_api::GraphApi;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -364,6 +364,7 @@ pub async fn decide_posttooluse(
     root: &Utf8PathBuf,
     payload: &HookPayload,
     output: &str,
+    stale: &HashSet<String>,
 ) -> anyhow::Result<Option<crate::enrich::Outcome>> {
     let (hooks, modules) = load(root);
     if !hooks.enabled || output.is_empty() {
@@ -434,6 +435,7 @@ pub async fn decide_posttooluse(
     // The module decides eligibility, not the tool name: a shell `rg` arrives
     // as `run_terminal_command`.
     let hijack_module: MatchedModule;
+    let stale_filtered;
 
     let emitted_enrichment = if payload.surface == crate::envelope::Surface::Tool {
         let Some(inv) = ToolInvocation::from_payload(payload) else {
@@ -442,13 +444,24 @@ pub async fn decide_posttooluse(
         let Some(matched) = route_tool(&host, &inv) else {
             return Ok(None);
         };
+        if matched == MatchedModule::Read
+            && crate::modules::read::read_path(&inv)
+                .map(|p| stale.contains(&crate::enrich::resolve_file_path(&p, &inv)))
+                .unwrap_or(false)
+        {
+            // The file changed after indexing: its line numbers may be wrong.
+            return Ok(None);
+        }
+        let filtered = filter_stale_matches(output, &inv, matched, stale);
+        stale_filtered = filtered.is_some();
+        let text = filtered.as_deref().unwrap_or(output);
         hijack_module = matched;
         emit_enriched(
             api.as_ref(),
             &host,
             matched,
             &inv,
-            output,
+            text,
             level_for_emission,
             hooks.budget_bytes,
             &scan,
@@ -472,13 +485,16 @@ pub async fn decide_posttooluse(
         let Some(matched) = host.route(&seg_inv) else {
             return Ok(None);
         };
+        let filtered = filter_stale_matches(output, &seg_inv, matched, stale);
+        stale_filtered = filtered.is_some();
+        let text = filtered.as_deref().unwrap_or(output);
         hijack_module = matched;
         emit_enriched(
             api.as_ref(),
             &host,
             matched,
             &seg_inv,
-            output,
+            text,
             level_for_emission,
             hooks.budget_bytes,
             &scan,
@@ -502,7 +518,7 @@ pub async fn decide_posttooluse(
     // Any grep-family module measures the candidate (shadow) so the threshold
     // comes from data, even when the module only enriches.
     let orig_bytes = output.len();
-    let size_candidate = family_eligible && orig_bytes >= hooks.hijack_min_bytes;
+    let size_candidate = family_eligible && !stale_filtered && orig_bytes >= hooks.hijack_min_bytes;
     // Hits the graph cannot place are kept verbatim in the replacement, so they
     // do not veto hijack. Past a small bound they would dominate the text, and
     // the replacement would be refused by the size check anyway.
@@ -740,6 +756,45 @@ fn cap_block(text: String, cap: usize) -> String {
     out.truncate(end);
     out.push_str("\n… block truncated (codegraph_symbol / codegraph_callers have the detail)\n");
     out
+}
+
+/// Drop match lines whose file changed after indexing.
+///
+/// Only line-oriented match output is filtered; the original result the agent
+/// sees is untouched, because this text is what the enricher reads. Returns
+/// `None` when nothing was dropped, so callers can keep the borrowed original.
+fn filter_stale_matches(
+    output: &str,
+    inv: &ToolInvocation,
+    matched: MatchedModule,
+    stale: &HashSet<String>,
+) -> Option<String> {
+    if stale.is_empty()
+        || !matches!(
+            matched,
+            MatchedModule::Grep
+                | MatchedModule::Rg
+                | MatchedModule::NativeGrep
+                | MatchedModule::Find
+                | MatchedModule::Sed
+        )
+    {
+        return None;
+    }
+    let mut kept = String::with_capacity(output.len());
+    let mut dropped = false;
+    for line in output.lines() {
+        let skip = crate::enrich::split_match_line(line)
+            .map(|(path, _, _)| stale.contains(&crate::enrich::resolve_file_path(path, inv)))
+            .unwrap_or(false);
+        if skip {
+            dropped = true;
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    dropped.then_some(kept)
 }
 
 /// Text to append for an enrichment: the rendered block, else its JSON payload

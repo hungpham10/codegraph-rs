@@ -236,9 +236,19 @@ found".
 
 ## Freshness
 
-Enrichment is skipped when the index is stale. `.codegraph/index.stamp` records
-every indexed file's mtime/size; if any recorded file changed, the hook falls
-back to the real command output. Re-index after editing:
+`.codegraph/index.stamp` records every indexed file's mtime/size. The hook reads
+it per call and works from a **per-file** view:
+
+- A file edited after indexing is stale: its hits are left unenriched (line
+  numbers may have moved), and a `Read` of that file gets no block.
+- Every other file keeps its block, so editing one file no longer disables the
+  hook for the rest of the session.
+- If the stamp itself is unusable (missing, written by another binary version, a
+  different root, or too slow to verify within 2 s), nothing is enriched.
+- Hijack is suppressed while any hit was filtered as stale: a replacement would
+  drop those matches.
+
+Re-index to bring edited files back:
 
 ```bash
 codegraph init
@@ -246,7 +256,7 @@ codegraph init
 codegraph_index {}
 ```
 
-A skip still records a telemetry decision (`reasons: ["stale_index"]`), and so
+A full skip still records a telemetry decision (`reasons: ["stale_index"]`), and so
 does an empty search result (`reasons: ["empty_result"]`). The second matters
 for measurement: a search that should have matched and came back empty points at
 the environment — a shell function shadowing `grep` — rather than at the hook's

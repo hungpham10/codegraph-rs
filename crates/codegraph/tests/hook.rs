@@ -1273,6 +1273,17 @@ fn posttooluse_points_at_the_graph_when_a_search_binary_is_missing() {
         assert!(note.contains("grep -rn"), "{note}");
     }
 
+    // Prose that quotes the wording must not trigger the note either.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n 'not found' docs/hooks.md" },
+        "tool_result": "234:found: rg`, `rg: not found`) and never on a path that merely contains \"not"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("is not installed"), "{out}");
+
     // A path that merely contains "not found" must not trigger the note.
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -1334,4 +1345,69 @@ fn pretooluse_leaves_rg_alone_without_the_option() {
     });
     let out = run_hook(&root, &payload, "grok", false);
     assert!(!out.contains("grep -r"), "{out}");
+}
+
+#[test]
+fn posttooluse_enriches_unchanged_files_after_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn beta() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Edit only a.rs: its hits are stale, b.rs is still indexed exactly.
+    std::fs::write(root.join("a.rs"), "fn alpha() { /* edited */ }\n").unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -rn 'fn' ." },
+        "tool_result": "a.rs:1:fn alpha() { /* edited */ }\nb.rs:1:fn beta() {}"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    let block = updated
+        .split("-- codegraph enrichment --")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no block added: {updated}"));
+    assert!(block.contains("b.rs"), "{block}");
+    assert!(!block.contains("a.rs"), "{block}");
+}
+
+#[test]
+fn read_of_an_unchanged_file_still_enriches_after_another_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn beta() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("a.rs"), "fn alpha() { /* edited */ }\n").unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "b.rs" },
+        "tool_result": "fn beta() {}\n"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let block = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(block.contains("beta"), "{block}");
+
+    // The edited file itself gets no block.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": "fn alpha() { /* edited */ }\n"
+    });
+    assert!(run_hook(&root, &payload, "grok", false).trim().is_empty());
 }
