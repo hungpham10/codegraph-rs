@@ -299,3 +299,6 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"run_terminal_command",
   `updatedToolOutput`.
 - Hook installation targets Linux/macOS only; Windows users should rely on
   the MCP server and skills.
+
+A/B measurements (cost, turns, correctness per scenario) and the harness
+rules are in [benchmarks/hook-ab.md](benchmarks/hook-ab.md).
