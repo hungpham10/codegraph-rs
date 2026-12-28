@@ -451,15 +451,22 @@ Global CodeGraph hook settings, read by `codegraph hook`.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `enabled` | `bool` | `true` | Master switch for tool-enrichment hooks |
-| `freshness` | `string` | `"strict"` | Index freshness policy for enrichment |
+| `freshness` | `string` | `"strict"` | Per-file index check: hits in a file edited after indexing are left unenriched; unchanged files keep their blocks |
 | `max_matches` | `u64` | `200` | Max matches per enriched grep/find |
-| `mode` | `"off"` | `"minimal"` | `"full"` | `"adaptive"` | `"shadow"` | `"full"` | Hook enrichment mode. `"full"` emits the evidence block; `"minimal"` emits only the Level 1 pointer; `"adaptive"` lets the rule table (and the learning engine when trained) choose per invocation; `"shadow"` logs the decision without changing output; `"off"` disables enrichment entirely |
-| `shadow` | `bool` | `false` | Deprecated alias for `mode = "shadow"` |
+| `mode` | `off` / `minimal` / `full` / `adaptive` / `shadow` | `"full"` | Hook enrichment mode. `"full"` emits the evidence block; `"minimal"` emits only the Level 1 pointer; `"adaptive"` picks skip/pointer/evidence per result (`budget_bytes` caps L2); `"shadow"` computes the adaptive decision and emits as `full`; `"off"` disables enrichment |
+| `shadow` | `bool` | `true` | With `adaptive`, log the decision while still emitting `full` |
 | `budget_bytes` | `usize` | `0` | Byte cap for a single emitted enrichment block. `0` = no limit. Applied to the rendered L2 block; over-cap blocks degrade to the L1 pointer |
 | `max_per_session` | `usize` | `0` | Max enriched blocks per session; `0` = no limit |
 | `skip_trivial_shell` | `bool` | `true` | Skip enrichment for a short shell `grep`/`rg` (≤3 matches, one file, not a test/mock path) before loading the index |
 | `lint_on_stop` | `bool` | `false` | Run `codegraph lint check --lint --fail-on required` on files edited this turn when the `Stop` hook fires. Opt-in; fail-open on infrastructure errors |
 | `protect_lint_config` | `bool` | `true` | Block a `Stop` when `.codegraph/policy.toml` or `config.toml` changed this turn, so the agent cannot silently weaken the lint gate |
+| `hijack_action` | `module` / `off` / `hijack` | `"module"` | Override the per-module `action`: `"module"` defers to each module, `"off"` disables hijack, `"hijack"` forces it for grep/rg/native-grep |
+| `hijack_min_bytes` | `usize` | `4000` | Minimum result size before hijack is considered |
+| `hijack_max_bytes` | `usize` | `2000` | Cap on the replacement text; it must also be under half the original output |
+| `hijack_max_symbols` | `usize` | `12` | Symbols listed in a hijack replacement |
+| `hijack_excerpt_lines` | `usize` | `10` | Excerpt lines kept from the original output |
+| `max_block_bytes` | `usize` | `0` | Hard cap on an `enrich` block (bytes); `0` = unlimited. Cut at a line boundary with a pointer to the query tools |
+| `rewrite_rg` | `bool` | `false` | Rewrite a literal `rg` call to `command grep -r -H -n -F` **only when no `rg` is on PATH**. Patterns with regex metachar are left alone |
 
 #### `[intel]`
 
