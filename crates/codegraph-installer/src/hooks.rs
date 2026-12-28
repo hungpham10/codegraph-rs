@@ -64,7 +64,9 @@ pub fn install_with_home(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (root, binary, _home);
+        // Hook files are Unix-only; the Unix branch is the one that reads the
+        // dialect.
+        let _ = (root, binary, _home, dialect);
         Ok(Vec::new())
     }
 }
