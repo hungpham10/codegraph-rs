@@ -201,6 +201,13 @@ budget_bytes = 600       # cap one block; 0 = unlimited
 `shadow` computes the decision and records it, then emits as `full`, so a policy
 can be measured before it changes what the agent sees.
 
+`full` appends the whole block (call-graph context per symbol); `adaptive` caps
+it at the compact L1 pointer or at `budget_bytes` for L2 evidence. On a large
+Rust workspace the measured append was ~4.3 KB per session in `full` versus
+0.4–0.9 KB in `adaptive`, and the smaller blocks also kept the agent from
+re-reading files to interpret them. Use `full` to inspect what a block contains,
+`adaptive` for normal sessions.
+
 ### No ripgrep
 
 Where `rg` is not installed (some CI images and eval sandboxes), set:
