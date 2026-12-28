@@ -201,6 +201,15 @@ budget_bytes = 600       # cap one block; 0 = unlimited
 `shadow` computes the decision and records it, then emits as `full`, so a policy
 can be measured before it changes what the agent sees.
 
+## A missing search binary
+
+When a shell command fails because `rg`, `fd` or `ag` is not installed, the hook
+answers once with a note naming `codegraph_search_symbol` / `codegraph_context`
+and `grep -rn` (which the hook normalizes), instead of leaving the agent to try
+`ls`, `wc` and `sed`. The note fires on the shells' own wording (`command not
+found: rg`, `rg: not found`) and never on a path that merely contains "not
+found".
+
 ## Freshness
 
 Enrichment is skipped when the index is stale. `.codegraph/index.stamp` records

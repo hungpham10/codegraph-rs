@@ -1244,3 +1244,43 @@ fn posttooluse_shadow_records_would_hijack_without_replacing() {
     assert!(text.contains("shadow_would_hijack"), "{text}");
     assert!(text.contains("shadow_orig_bytes"), "{text}");
 }
+
+#[test]
+fn posttooluse_points_at_the_graph_when_a_search_binary_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    for (output, bin) in [
+        ("zsh: command not found: rg", "rg"),
+        ("bash: rg: command not found", "rg"),
+        ("/bin/sh: 1: fd: not found", "fd"),
+    ] {
+        let payload = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_terminal_command",
+            "cwd": root,
+            "tool_input": { "command": format!("{bin} foo src") },
+            "tool_result": output
+        });
+        let out = run_hook(&root, &payload, "grok", false);
+        let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+        let note = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no note for {output}"));
+        assert!(note.contains(bin), "{note}");
+        assert!(note.contains("codegraph_search_symbol"), "{note}");
+        assert!(note.contains("grep -rn"), "{note}");
+    }
+
+    // A path that merely contains "not found" must not trigger the note.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -rn foo ." },
+        "tool_result": "src/not found.txt:3:foo"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("is not installed"), "{out}");
+}

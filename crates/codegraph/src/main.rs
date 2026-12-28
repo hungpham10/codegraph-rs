@@ -2063,6 +2063,25 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         return Ok(());
     };
     let output = collect_text(&result);
+    // A missing binary costs the agent turns: it retries, then falls back to
+    // `ls`/`sed`/`wc` guessing. Point at the graph (and at `grep`, which the
+    // hook normalizes) before any index work.
+    if let Some(bin) = missing_search_binary(&output) {
+        let note = format!(
+            "CodeGraph: `{bin}` is not installed in this environment. \
+             Search by name with codegraph_search_symbol({{\"query\":\"<name>\"}}), or by intent with \
+             codegraph_context({{\"query\":\"<question>\"}}). `grep -rn <pattern> <path>` also works and \
+             the hook enriches it."
+        );
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": note,
+            }
+        });
+        println!("{out}");
+        return Ok(());
+    }
     if output.is_empty() {
         // A search that found nothing is routine. An empty result from a search
         // that should have found something is an environment failure, and
@@ -2281,6 +2300,30 @@ fn replace_text(value: &mut Value, text: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Search binary a shell could not find, when the error output names one.
+///
+/// Matches the shells' own wording (`zsh: command not found: rg`,
+/// `bash: rg: command not found`, `/bin/sh: 1: rg: not found`) rather than a
+/// bare "not found", which would also match ordinary file paths.
+fn missing_search_binary(output: &str) -> Option<&'static str> {
+    const BINS: [&str; 3] = ["rg", "fd", "ag"];
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("not found") {
+            continue;
+        }
+        for bin in BINS {
+            if lower.contains(&format!("not found: {bin}"))
+                || lower.contains(&format!("{bin}: not found"))
+                || lower.contains(&format!(": {bin}: command not found"))
+            {
+                return Some(bin);
+            }
+        }
+    }
+    None
 }
 
 /// True when `payload` names the given tool (Grok camelCase and Claude
