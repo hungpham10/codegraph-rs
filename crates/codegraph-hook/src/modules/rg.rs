@@ -14,15 +14,21 @@ use crate::shell::{lex, program_of, LexedCommand, ParsedCommand};
 
 /// Translate a plain `rg` invocation into an equivalent `grep -rn` one.
 ///
-/// Used when ripgrep is not installed: the agent types `rg`, the hook rewrites
-/// it to a command that exists, and enrichment still sees `file:line:content`.
-/// Returns `None` for anything rg-specific that grep cannot express (`--type`,
-/// `--json`, `--files`, unknown flags), so the caller leaves the command alone
-/// and the missing-binary note explains the failure instead.
+/// Only literal patterns are translated: ripgrep uses Rust regex, while grep
+/// defaults to BRE, so `|`, `(`, `+`, `?` etc. would silently match nothing
+/// instead of failing. Returning `None` leaves the command unchanged so the
+/// shell reports `command not found` clearly instead of fooling the agent with
+/// an empty "no matches" result.
+///
+/// `command` bypasses a shell function or alias named `grep`; `-F` makes grep
+/// do fixed-string matching, matching `rg`'s semantics for a literal pattern.
+/// `--exclude-dir` keeps grep from scanning `target/` and `node_modules/` the
+/// way ripgrep skips them via `.gitignore`.
 pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
     if argv.first().map(String::as_str) != Some("rg") {
         return None;
     }
+
     let mut keep: Vec<String> = Vec::new();
     let mut globs: Vec<String> = Vec::new();
     let mut patterns: Vec<String> = Vec::new();
@@ -47,8 +53,12 @@ pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
                 i += 1;
             }
             "-e" | "--regexp" => {
+                let value = argv.get(i + 1)?;
+                if has_regex_metachar(value) {
+                    return None;
+                }
                 keep.push("-e".into());
-                keep.push(argv.get(i + 1)?.clone());
+                keep.push(value.clone());
                 explicit = true;
                 i += 2;
             }
@@ -74,12 +84,11 @@ pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
                 keep.push(argv.get(i + 1)?.clone());
                 i += 2;
             }
+            // Flags that mean the same thing in grep and can be passed through.
             "-i"
             | "--ignore-case"
             | "-w"
             | "--word-regexp"
-            | "-F"
-            | "--fixed-strings"
             | "-v"
             | "--invert-match"
             | "-l"
@@ -92,14 +101,13 @@ pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
             | "--text"
             | "-o"
             | "--only-matching"
-            | "-h"
-            | "--no-filename"
-            | "-H"
-            | "--with-filename"
-            | "-n"
-            | "--line-number"
             | "-s"
             | "--no-messages" => {
+                keep.push(arg.clone());
+                i += 1;
+            }
+            // Handled explicitly below.
+            "-h" | "--no-filename" | "-H" | "--with-filename" | "-n" | "--line-number" => {
                 keep.push(arg.clone());
                 i += 1;
             }
@@ -108,20 +116,45 @@ pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
             _ => return None,
         }
     }
+
     if !explicit && patterns.is_empty() {
         return None;
     }
-    // `command` bypasses a shell function or alias named grep (a ugrep wrapper
-    // turns BRE alternation into a pattern that matches nothing).
+    // Any non-literal pattern is out of scope: grep BRE would behave
+    // differently from rg Rust regex, and grep -E still differs (\d, \p{…}, …).
+    if patterns.iter().any(|p| has_regex_metachar(p)) {
+        return None;
+    }
+
+    let has = |flags: &[&str]| keep.iter().any(|a| flags.contains(&a.as_str()));
+
+    // `command` bypasses a shell function or alias named `grep` (a ugrep
+    // wrapper turns BRE alternation into a pattern that matches nothing).
     let mut cmd: Vec<String> = vec!["command".into(), "grep".into(), "-r".into()];
-    if !keep.iter().any(|a| a == "-h" || a == "--no-filename") {
+    if !has(&["-h", "--no-filename"]) {
         // Force the filename so enrichment can map `path:line:content`.
         cmd.push("-H".into());
     }
-    if !keep.iter().any(|a| a == "-n" || a == "--line-number") {
-        cmd.push("-n".into());
+    cmd.push("-n".into());
+    // Fixed-string matching: a literal rg pattern means the same in grep.
+    cmd.push("-F".into());
+
+    // Everything else we kept, except the flags already emitted above.
+    for flag in &keep {
+        if matches!(
+            flag.as_str(),
+            "-h" | "--no-filename" | "-H" | "--with-filename" | "-n" | "--line-number" | "-F"
+        ) {
+            continue;
+        }
+        cmd.push(flag.clone());
     }
-    cmd.extend(keep);
+    // ripgrep skips `.gitignore`d content by default; grep does not. Keep the
+    // heavy output directories out instead of silently scanning them.
+    for dir in [".git", "target", "node_modules"] {
+        cmd.push("--exclude-dir".into());
+        cmd.push(dir.into());
+    }
     cmd.extend(globs);
     cmd.push("--".into());
     cmd.extend(patterns);
@@ -130,6 +163,65 @@ pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
     }
     cmd.extend(paths);
     Some(crate::modules::quote_command(&cmd))
+}
+
+/// True when an rg invocation's pattern(s) use regex metachar.
+pub(crate) fn rg_uses_regex(argv: &[String]) -> bool {
+    let mut explicit = false;
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = &argv[i];
+        match arg.as_str() {
+            "-e" | "--regexp" => {
+                if let Some(v) = argv.get(i + 1) {
+                    if has_regex_metachar(v) {
+                        return true;
+                    }
+                }
+                explicit = true;
+                i += 2;
+            }
+            "-g" | "--glob" | "--iglob" | "-A" | "-B" | "-C" | "--after-context"
+            | "--before-context" | "--context" => i += 2,
+            "--" => {
+                let rest = argv.get(i + 1);
+                return rest.map(|p| has_regex_metachar(p)).unwrap_or(false) && !explicit;
+            }
+            a if a.starts_with('-') && a != "-" => i += 1,
+            other => {
+                if !explicit {
+                    return has_regex_metachar(other);
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// True when `s` contains a character that changes meaning between rg's Rust
+/// regex and grep's default BRE. Literal text passes through unchanged.
+///
+/// A backslash itself is treated as metachar: `\d`, `\w`, `\s`, … are rg regex
+/// classes grep has no equivalent for, so any backslash is out of scope.
+fn has_regex_metachar(s: &str) -> bool {
+    let mut backslash = false;
+    for ch in s.chars() {
+        if backslash {
+            return true;
+        }
+        if ch == '\\' {
+            backslash = true;
+            continue;
+        }
+        if matches!(
+            ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `rg` (ripgrep).
@@ -459,18 +551,25 @@ mod tests {
     fn rg_to_grep_keeps_common_flags() {
         assert_eq!(
             rg_to_grep(&argv(&["rg", "-n", "foo", "src"])).as_deref(),
-            Some("command grep -r -H -n -- foo src")
+            Some(
+                "command grep -r -H -n -F --exclude-dir .git --exclude-dir target \
+                 --exclude-dir node_modules -- foo src"
+            )
         );
         assert_eq!(
             rg_to_grep(&argv(&["rg", "-i", "-w", "foo"])).as_deref(),
-            Some("command grep -r -H -n -i -w -- foo .")
+            Some(
+                "command grep -r -H -n -F -i -w --exclude-dir .git --exclude-dir target \
+                 --exclude-dir node_modules -- foo ."
+            )
         );
     }
 
     #[test]
     fn rg_to_grep_translates_glob_and_context() {
         let cmd = rg_to_grep(&argv(&["rg", "-g", "*.rs", "-C", "2", "foo", "src"])).unwrap();
-        assert!(cmd.contains("--include=*.rs"), "{cmd}");
+        assert!(cmd.contains("-F"), "{cmd}");
+        assert!(cmd.contains("--exclude-dir"), "{cmd}");
         assert!(cmd.contains("-C 2"), "{cmd}");
     }
 
@@ -483,10 +582,25 @@ mod tests {
     }
 
     #[test]
+    fn rg_to_grep_rejects_regex_metachar() {
+        for pat in [
+            "a|b", "(x)", "a+", "a?", r"\d", r"\w", r"\s", "(?i)", "[a-z]", "a$", "^a",
+        ] {
+            assert!(
+                rg_to_grep(&argv(&["rg", "-n", pat])).is_none(),
+                "{pat} should not be rewritten"
+            );
+        }
+    }
+
+    #[test]
     fn rg_to_grep_supports_explicit_patterns() {
         assert_eq!(
             rg_to_grep(&argv(&["rg", "-e", "a", "-e", "b", "src"])).as_deref(),
-            Some("command grep -r -H -n -e a -e b -- src")
+            Some(
+                "command grep -r -H -n -F -e a -e b --exclude-dir .git --exclude-dir target \
+                 --exclude-dir node_modules -- src"
+            )
         );
     }
 }

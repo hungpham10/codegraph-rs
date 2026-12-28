@@ -134,7 +134,11 @@ max_matches = 200
 # `action`; "off" disables hijack everywhere; "hijack" forces it for the
 # grep/rg/native-grep family.
 hijack_action = "module"
-# Rewrite a plain `rg` call to `command grep -r -H -n` when ripgrep is absent.
+# Rewrite a plain `rg` call to `command grep -r -H -n -F` when ripgrep is absent.
+# Only literal patterns are rewritten; anything with regex metachar (|, (, +, ?, \d,
+# (?i), …) is left untouched so the shell reports `command not found` clearly instead
+# of silently returning zero lines. grep also does not honor .gitignore, so
+# --exclude-dir is added for .git/target/node_modules.
 rewrite_rg = false
 hijack_min_bytes = 4000
 hijack_max_bytes = 2000

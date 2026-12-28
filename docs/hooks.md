@@ -218,12 +218,21 @@ rewrite_rg = true
 ```
 
 A plain `rg` invocation is then rewritten at `PreToolUse` to
-`command grep -r -H -n ...` before it runs: `command` bypasses a shell function
-or alias named `grep`, and `-H` keeps `path:line:content` so enrichment still
-maps hits. Common flags translate (`-i`, `-w`, `-F`, `-v`, `-l`, `-c`, `-q`,
-`-o`, `-A/-B/-C`, `-g/--glob`, `-e`); rg-only flags (`--type`, `--json`,
-`--files`) leave the command untouched, and the missing-binary note below
-explains the failure instead.
+`command grep -r -H -n -F ...` before it runs: `command` bypasses a shell
+function or alias named `grep`, `-F` does fixed-string matching so the literal
+pattern means the same thing as in `rg`, and `-H` keeps `path:line:content` so
+enrichment still maps hits. `--exclude-dir` keeps grep from scanning `target/`
+and `node_modules/` the way ripgrep skips them via `.gitignore`.
+
+Only **literal** patterns are rewritten. Anything with regex metacharacters
+(`|`, `(`, `)`, `+`, `?`, `[`, `]`, `{`, `}`, `^`, `$`, `*`, `.`, `\d`, `(?i)`,
+…) is left untouched: ripgrep uses Rust regex, while grep defaults to BRE, and
+even `grep -E` is not equivalent (`\d`, `\p{…}` have no grep equivalent).
+Returning `None` makes the shell report `command not found` clearly instead of
+silently returning zero lines and fooling the agent into thinking there are no
+matches. Common non-regex flags translate (`-i`, `-w`, `-v`, `-l`, `-c`, `-q`,
+`-o`, `-A/-B/-C`, `-e`, `-g/--glob`); rg-only flags (`--type`, `--json`,
+`--files`, unknown ones) leave the command alone.
 
 ## A missing search binary
 

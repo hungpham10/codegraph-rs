@@ -139,6 +139,8 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
     let mut replacements: HashMap<usize, String> = HashMap::new();
     let mut changed = false;
     let mut explain: Vec<String> = Vec::new();
+    // (rewritten, pattern_has_metachar) for the first rg segment, for telemetry.
+    let mut rg_rewrite: Option<(bool, bool)> = None;
 
     for (i, seg) in analysis.segments.iter().enumerate() {
         if seg.unroutable || !seg.is_search {
@@ -148,7 +150,9 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
         // command still runs (and still produces `file:line:content`).
         if hooks.rewrite_rg && seg.program.as_deref() == Some("rg") {
             if let Some(argv) = seg.argv.as_ref() {
+                let metachar = crate::modules::rg::rg_uses_regex(argv);
                 if let Some(cmd) = crate::modules::rg::rg_to_grep(argv) {
+                    rg_rewrite.get_or_insert((true, metachar));
                     if cmd != seg.raw {
                         replacements.insert(i, cmd.clone());
                         changed = true;
@@ -156,6 +160,7 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
                     }
                     continue;
                 }
+                rg_rewrite.get_or_insert((false, metachar));
             }
         }
         let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[i].as_ref());
@@ -173,6 +178,10 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
             }
             explain.extend(n.explain);
         }
+    }
+
+    if let Some((rewritten, metachar)) = rg_rewrite {
+        crate::telemetry::emit_rg_rewrite(root, payload, rewritten, metachar);
     }
 
     if !changed {

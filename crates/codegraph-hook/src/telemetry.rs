@@ -95,6 +95,7 @@ impl TelemetryEvent {
             TelemetryPayload::EnrichmentDecision(_) => "enrichment_decision",
             TelemetryPayload::EpisodeOutcome(_) => "episode_outcome",
             TelemetryPayload::EpisodeUsage(_) => "episode_usage",
+            TelemetryPayload::RgRewrite(_) => "rg_rewrite",
         }
     }
 }
@@ -109,6 +110,19 @@ pub enum TelemetryPayload {
     EpisodeOutcome(EpisodeOutcome),
     #[serde(rename = "episode_usage")]
     EpisodeUsage(EpisodeUsage),
+    #[serde(rename = "rg_rewrite")]
+    RgRewrite(RgRewrite),
+}
+
+/// One `rg` → `grep` rewrite decision at PreToolUse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RgRewrite {
+    pub session_id: Option<String>,
+    /// `rewritten` when the command was translated, `left_untouched`
+    /// otherwise (regex metachar, rg-only flag, or the option is off).
+    pub action: String,
+    /// Whether the pattern contained regex metachar (why it was left alone).
+    pub metachar: bool,
 }
 
 /// Hook decision for one PostToolUse.
@@ -508,6 +522,34 @@ pub fn today_str() -> String {
     let days = (now_secs() / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}{month:02}{day:02}")
+}
+
+/// Record one `rg` rewrite decision (PreToolUse). Cheap: one append per rg
+/// command, no graph access.
+pub fn emit_rg_rewrite(root: &Utf8PathBuf, payload: &HookPayload, rewritten: bool, metachar: bool) {
+    let cfg = load_telemetry(root);
+    if !cfg.enabled {
+        return;
+    }
+    let sink: Box<dyn Sink> = Box::new(FileSink::new(root.join(&cfg.dir)));
+    let telemetry = Telemetry::new(sink);
+    let event = TelemetryEvent {
+        schema: SCHEMA,
+        ts: now_iso(),
+        event_id: ulid(),
+        payload: TelemetryPayload::RgRewrite(RgRewrite {
+            session_id: payload.session_id.clone(),
+            action: if rewritten {
+                "rewritten"
+            } else {
+                "left_untouched"
+            }
+            .to_string(),
+            metachar,
+        }),
+    };
+    let _ = telemetry.emit(event);
+    let _ = telemetry.flush();
 }
 
 /// Record a shadow-skip decision: hijack was considered but not used, so the

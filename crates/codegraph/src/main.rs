@@ -2067,12 +2067,30 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     // `ls`/`sed`/`wc` guessing. Point at the graph (and at `grep`, which the
     // hook normalizes) before any index work.
     if let Some(bin) = missing_search_binary(&output) {
-        let note = format!(
-            "CodeGraph: `{bin}` is not installed in this environment. \
-             Search by name with codegraph_search_symbol({{\"query\":\"<name>\"}}), or by intent with \
-             codegraph_context({{\"query\":\"<question>\"}}). `grep -rn <pattern> <path>` also works and \
-             the hook enriches it."
-        );
+        let note = match bin {
+            "rg" => {
+                "CodeGraph: `rg` is not installed in this environment. \
+             For literal text use codegraph_search_symbol({\"query\":\"<name>\"}), \
+             or `command grep -rFn <pattern> <files>` (the hook normalizes `rg` to that). \
+             For regex use codegraph_context({\"query\":\"<question>\"}) or \
+             `command grep -rEn <pattern> <files>`; rg and grep regex differ, \
+             so do not reuse an rg pattern verbatim."
+            }
+            "fd" => {
+                "CodeGraph: `fd` is not installed in this environment. \
+             Use codegraph_graphcode_files({\"path\":\"<dir>\"}), or \
+             `command find <dir> -name <name>`."
+            }
+            "ag" => {
+                "CodeGraph: `ag` is not installed in this environment. \
+             Use codegraph_search_symbol({\"query\":\"<name>\"}), or \
+             `command grep -rn <pattern> <files>`."
+            }
+            _ => {
+                "CodeGraph: a search tool is not installed in this environment. \
+             Prefer codegraph_search_symbol or codegraph_context."
+            }
+        };
         let out = json!({
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUse",

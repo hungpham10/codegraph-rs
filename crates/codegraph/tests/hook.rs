@@ -1269,8 +1269,14 @@ fn posttooluse_points_at_the_graph_when_a_search_binary_is_missing() {
             .as_str()
             .unwrap_or_else(|| panic!("no note for {output}"));
         assert!(note.contains(bin), "{note}");
-        assert!(note.contains("codegraph_search_symbol"), "{note}");
-        assert!(note.contains("grep -rn"), "{note}");
+        assert!(
+            note.contains("codegraph_") || note.contains("command find"),
+            "{note}"
+        );
+        if bin == "rg" {
+            assert!(note.contains("grep -rFn"), "{note}");
+            assert!(note.contains("grep -rEn"), "{note}");
+        }
     }
 
     // Prose that quotes the wording must not trigger the note either.
@@ -1318,10 +1324,22 @@ fn pretooluse_rewrites_rg_to_grep_when_enabled() {
     let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
         .as_str()
         .expect("updated command");
-    assert!(cmd.starts_with("command grep -r -H -n"), "{cmd}");
+    assert!(cmd.starts_with("command grep -r -H -n -F"), "{cmd}");
+    assert!(cmd.contains("--exclude-dir"), "{cmd}");
     assert!(cmd.contains("-- foo crates/"), "{cmd}");
 
-    // An rg-only flag is left alone for the missing-binary note to explain.
+    // Regex metachar: left untouched so the shell reports `command not found`
+    // clearly instead of silently returning zero lines.
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n 'a|b' crates/" }
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("grep -r"), "{out}");
+
+    // rg-only flag: left alone for the missing-binary note to explain.
     let payload = json!({
         "hook_event_name": "PreToolUse",
         "tool_name": "run_terminal_command",
