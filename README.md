@@ -44,6 +44,41 @@ flow context. Pass `--no-hooks` to skip. See [docs/hooks.md](docs/hooks.md).
 
 The agent binds the workspace with `codegraph_init {"path": ...}` and gets tools like `codegraph_search_symbol`, `codegraph_flow`, `codegraph_callers`, `codegraph_impact`, `codegraph_context` — all querying over MCP.
 
+## 🤖 One prompt to install, set up, and try it
+
+Paste this into your coding agent (Claude Code, Codex CLI, Cursor, opencode, …).
+It installs the CLI, indexes the repo, registers the MCP server, and proves the
+graph answers a real question:
+
+```text
+Install CodeGraph and set it up for this repository, then prove it works.
+
+1. Install the CLI:
+   curl -fsSL https://raw.githubusercontent.com/hungpham10/codegraph-rs/main/scripts/install.sh | sh
+   (Windows: irm https://raw.githubusercontent.com/hungpham10/codegraph-rs/main/scripts/install.ps1 | iex;
+   other installers are in the README). Verify with `codegraph --version`.
+2. From the repo root run `codegraph init`. It indexes the workspace and, for
+   Claude Code / Grok Build, installs the grep/read enrichment hooks. Show me
+   the index summary.
+3. Register the MCP server for me: `codegraph install --target <your-client>`
+   (claude, codex, cursor, opencode, hermes, antigravity, or zcode; use `all`
+   if unsure). Tell me if the client must be restarted.
+4. Run `codegraph doctor`. If the CodeGraph MCP tools are already in your tool
+   list, call `codegraph_status` and, if the session is not bound,
+   `codegraph_init {"path": "<repo root>"}`. If they are not there yet, ask me
+   to restart the client and stop.
+5. Try the graph on a real question about this repo: pick one symbol with
+   `codegraph_context` or `codegraph_search_symbol`, then run
+   `codegraph_callers` on it. Tell me what it returned and what plain grep
+   would have taken instead.
+6. Report: what was installed, which hook files were written, the index stats,
+   and the one query you ran. Do not edit source files.
+```
+
+After the first setup, use the graph through MCP (`codegraph_search_symbol`,
+`codegraph_context`, `codegraph_callers`, `codegraph_impact`, `codegraph_flow`)
+or through the enriched shell output described in [docs/hooks.md](docs/hooks.md).
+
 ## 📊 Comparison — Why Not X?
 
 | Tool | Type | Local-First | Semantic Graph | MCP Native | Multi-Storage | Binary Size |
