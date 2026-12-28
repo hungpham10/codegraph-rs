@@ -116,26 +116,35 @@ No run hit the 25-turn cap.
 | fix_bug | 3 | A | 16 | 264,820 | yes |
 | fix_bug | 3 | C | 13 | 289,289 | yes |
 
-## `edge_case` run (2026-12-28, void for hook cost)
+## Discovery scenarios (2026-12-28, one run per arm — not a hook measurement)
 
-`edge_case` asks the agent to add tests that catch a hidden mutation. Both arms
-passed (tests pass on clean code, fail on the mutant), but every C run received
-**0 blocks**: the harness applied the mutation to the working file without
-updating `index.stamp`, so the hook saw a stale file and emitted nothing.
+Three scenarios that describe a symptom or a question and never name a file or
+function, graded from mutation seeds (`fixtures/seeds.json`, generated with
+`seed.py`). One run per arm, seed `calculate_conv_output_shape`:
 
-| Metric | A | C |
-|---|---:|---:|
-| Correct | yes | yes |
-| Tokens | 451,169 | 300,292 (−33%) |
-| Blocks | 0 | 0 |
-| Turns | 15/15 (cap) | 15/15 (cap) |
-| Seconds | 574 | 689 |
+| Scenario | A | C | Blocks (A / C) | Verdict |
+|---|---|---|---|---|
+| `explain` | 46,878 tok, 4 turns, correct | 33,503 tok, 3 turns, correct | 0 / 0 | void |
+| `triage` | 56,804 tok, 5 turns, correct | 58,285 tok, 5 turns, correct | 0 / 0 | void |
+| `edge_case` | 451,169 tok, 15 turns, correct | 300,292 tok, 15 turns, correct | 0 / 0 | void |
 
-The 33% gap comes from agent behaviour (command choices, recompiles), not from
-the hook, and both arms were censored at the turn cap. The harness now syncs
-the stamp after a mutation, so this scenario has to be re-run before it can say
-anything about hooks. It is kept here as a warning: a run with zero blocks
-measures the hook's absence, not its effect.
+Every C run received **0 blocks**, so none of these numbers measures the hook.
+
+- **`explain`**: the prompt is the function's doc comment; the agent has to find
+  the function, then explain it. Both arms found it and passed; the 29% token
+  gap is agent variance (4 vs 3 turns), not enrichment.
+- **`triage`**: the mutation was applied to the working tree without a commit,
+  so both arms ran `git diff` and read the answer straight from the diff. The
+  prompt also pointed at a file whose index stamp was stale after the edit, so
+  the hook emitted nothing. The harness now commits the fixture paths to a
+  temporary commit and syncs the stamp; this run predates that fix.
+- **`edge_case`**: the agent adds tests that must pass on clean code and fail on
+  the hidden mutation. Both arms passed; the 33% gap is recompiles and command
+  choices, and both arms were censored at the 15-turn cap.
+
+These three are kept as a warning, not as results: a run with zero blocks
+measures the hook's absence. They must be re-run with the current harness
+before they can say anything about hooks.
 
 ## Comparison with `--max-turns 15`
 
