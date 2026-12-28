@@ -254,6 +254,7 @@ fn native_grep_enriches_result() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
     let payload = json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Grep",
@@ -1051,7 +1052,7 @@ fn hijack_config(dir: &Path, action: &str, extra: &str) {
     std::fs::write(
         dir.join(".codegraph").join("config.toml"),
         format!(
-            "[hooks]\nenabled = true\nskip_trivial_shell = false\nhijack_min_bytes = 100\nhijack_max_bytes = 4000\nhijack_excerpt_lines = 3\n{extra}\n[modules.grep]\nkind = \"tool\"\n[modules.grep.settings]\naction = \"{action}\"\n"
+            "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\nhijack_min_bytes = 100\nhijack_max_bytes = 4000\nhijack_excerpt_lines = 3\n{extra}\n[modules.grep]\nkind = \"tool\"\n[modules.grep.settings]\naction = \"{action}\"\n"
         ),
     )
     .unwrap();
@@ -1137,6 +1138,9 @@ fn posttooluse_hijack_is_off_by_default() {
     write_big_fn(dir.path());
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // Default action is enrich; keep the block shape (not the adaptive level)
+    // so the assertion is about hijack, not about the router.
+    pin_full_mode(&root);
 
     let mut output = String::new();
     for i in 4..=63 {
@@ -1202,7 +1206,7 @@ fn posttooluse_block_is_capped() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::write(
         root.join(".codegraph").join("config.toml"),
-        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmax_block_bytes = 300\n",
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\nmax_block_bytes = 300\n",
     )
     .unwrap();
 

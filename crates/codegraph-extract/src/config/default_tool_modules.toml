@@ -156,7 +156,7 @@ mode = "adaptive"
 shadow = true
 # Cap one emitted block (bytes); 0 = unlimited. `hijack` sizes use
 # hijack_max_bytes instead. `budget_bytes` bounds adaptive L2 evidence.
-budget_bytes = 0
+budget_bytes = 800
 # Max blocks emitted per session; 0 = unlimited.
 max_per_session = 0
 # Skip the index load for a shell search with <= 3 hits in a single symbol.

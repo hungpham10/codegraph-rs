@@ -107,7 +107,7 @@ impl HooksConfig {
                 protect_lint_config: true,
                 mode: "adaptive".to_string(),
                 shadow: true,
-                budget_bytes: 0,
+                budget_bytes: 800,
                 max_per_session: 0,
                 skip_trivial_shell: true,
                 hijack_action: "module".to_string(),
@@ -127,7 +127,7 @@ impl HooksConfig {
             protect_lint_config: true,
             mode: "adaptive".to_string(),
             shadow: true,
-            budget_bytes: 0,
+            budget_bytes: 800,
             max_per_session: 0,
             skip_trivial_shell: true,
             hijack_action: "module".to_string(),
@@ -230,7 +230,7 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
         budget_bytes: table
             .get("budget_bytes")
             .and_then(|v| v.as_integer())
-            .unwrap_or(0)
+            .unwrap_or(800)
             .max(0) as usize,
         max_per_session: table
             .get("max_per_session")
