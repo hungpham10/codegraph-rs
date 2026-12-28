@@ -56,6 +56,9 @@ pub struct HooksConfig {
     /// Hard cap on an `enrich` block (bytes). 0 = unlimited. A block that
     /// exceeds it is cut at a line boundary with a pointer to the query tools.
     pub max_block_bytes: usize,
+    /// Rewrite a plain `rg` invocation to `grep -rn` when ripgrep is not
+    /// installed. Unsupported rg flags are left untouched.
+    pub rewrite_rg: bool,
 }
 
 /// Telemetry settings.
@@ -113,6 +116,7 @@ impl HooksConfig {
                 hijack_excerpt_lines: 10,
                 hijack_max_symbols: 12,
                 max_block_bytes: 0,
+                rewrite_rg: false,
             };
         };
         parse_hooks(&value).unwrap_or(Self {
@@ -132,6 +136,7 @@ impl HooksConfig {
             hijack_excerpt_lines: 10,
             hijack_max_symbols: 12,
             max_block_bytes: 0,
+            rewrite_rg: false,
         })
     }
 }
@@ -266,6 +271,10 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
             .and_then(|v| v.as_integer())
             .unwrap_or(0)
             .max(0) as usize,
+        rewrite_rg: table
+            .get("rewrite_rg")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     })
 }
 

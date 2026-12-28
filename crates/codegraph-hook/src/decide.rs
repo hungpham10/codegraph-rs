@@ -144,6 +144,20 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
         if seg.unroutable || !seg.is_search {
             continue;
         }
+        // No ripgrep on this machine: translate the common invocation so the
+        // command still runs (and still produces `file:line:content`).
+        if hooks.rewrite_rg && seg.program.as_deref() == Some("rg") {
+            if let Some(argv) = seg.argv.as_ref() {
+                if let Some(cmd) = crate::modules::rg::rg_to_grep(argv) {
+                    if cmd != seg.raw {
+                        replacements.insert(i, cmd.clone());
+                        changed = true;
+                        explain.push(format!("hook: no rg, rewrote -> {cmd}"));
+                    }
+                    continue;
+                }
+            }
+        }
         let seg_inv = segment_invocation(payload, seg, analysis.segment_cwd[i].as_ref());
         // Route through the host so `programs` and `enabled` are honoured.
         let Some(matched) = host.route(&seg_inv) else {

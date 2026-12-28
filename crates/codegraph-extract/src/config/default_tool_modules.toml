@@ -134,6 +134,8 @@ max_matches = 200
 # `action`; "off" disables hijack everywhere; "hijack" forces it for the
 # grep/rg/native-grep family.
 hijack_action = "module"
+# Rewrite a plain `rg` call to `command grep -r -H -n` when ripgrep is absent.
+rewrite_rg = false
 hijack_min_bytes = 4000
 hijack_max_bytes = 2000
 hijack_excerpt_lines = 10

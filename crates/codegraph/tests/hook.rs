@@ -1284,3 +1284,54 @@ fn posttooluse_points_at_the_graph_when_a_search_binary_is_missing() {
     let out = run_hook(&root, &payload, "grok", false);
     assert!(!out.contains("is not installed"), "{out}");
 }
+
+#[test]
+fn pretooluse_rewrites_rg_to_grep_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nrewrite_rg = true\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n foo crates/" }
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("updated command");
+    assert!(cmd.starts_with("command grep -r -H -n"), "{cmd}");
+    assert!(cmd.contains("-- foo crates/"), "{cmd}");
+
+    // An rg-only flag is left alone for the missing-binary note to explain.
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg --type rust foo" }
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("grep -r"), "{out}");
+}
+
+#[test]
+fn pretooluse_leaves_rg_alone_without_the_option() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n foo crates/" }
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("grep -r"), "{out}");
+}

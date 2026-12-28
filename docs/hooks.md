@@ -201,6 +201,23 @@ budget_bytes = 600       # cap one block; 0 = unlimited
 `shadow` computes the decision and records it, then emits as `full`, so a policy
 can be measured before it changes what the agent sees.
 
+### No ripgrep
+
+Where `rg` is not installed (some CI images and eval sandboxes), set:
+
+```toml
+[hooks]
+rewrite_rg = true
+```
+
+A plain `rg` invocation is then rewritten at `PreToolUse` to
+`command grep -r -H -n ...` before it runs: `command` bypasses a shell function
+or alias named `grep`, and `-H` keeps `path:line:content` so enrichment still
+maps hits. Common flags translate (`-i`, `-w`, `-F`, `-v`, `-l`, `-c`, `-q`,
+`-o`, `-A/-B/-C`, `-g/--glob`, `-e`); rg-only flags (`--type`, `--json`,
+`--files`) leave the command untouched, and the missing-binary note below
+explains the failure instead.
+
 ## A missing search binary
 
 When a shell command fails because `rg`, `fd` or `ag` is not installed, the hook

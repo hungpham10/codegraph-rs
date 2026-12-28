@@ -12,6 +12,126 @@ use crate::modules::{programs_from_raw, Normalized, ToolInvocation, ToolModule};
 use crate::render::render_block;
 use crate::shell::{lex, program_of, LexedCommand, ParsedCommand};
 
+/// Translate a plain `rg` invocation into an equivalent `grep -rn` one.
+///
+/// Used when ripgrep is not installed: the agent types `rg`, the hook rewrites
+/// it to a command that exists, and enrichment still sees `file:line:content`.
+/// Returns `None` for anything rg-specific that grep cannot express (`--type`,
+/// `--json`, `--files`, unknown flags), so the caller leaves the command alone
+/// and the missing-binary note explains the failure instead.
+pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
+    if argv.first().map(String::as_str) != Some("rg") {
+        return None;
+    }
+    let mut keep: Vec<String> = Vec::new();
+    let mut globs: Vec<String> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut explicit = false;
+    let mut end_of_opts = false;
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if end_of_opts || !arg.starts_with('-') || arg == "-" {
+            if !explicit && patterns.is_empty() {
+                patterns.push(arg.clone());
+            } else {
+                paths.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => {
+                end_of_opts = true;
+                i += 1;
+            }
+            "-e" | "--regexp" => {
+                keep.push("-e".into());
+                keep.push(argv.get(i + 1)?.clone());
+                explicit = true;
+                i += 2;
+            }
+            "-g" | "--glob" | "--iglob" => {
+                let value = argv.get(i + 1)?;
+                let (negated, glob) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, value.as_str()),
+                };
+                if glob.contains(['*', '?', '[']) {
+                    globs.push(format!(
+                        "{}{}",
+                        if negated { "--exclude=" } else { "--include=" },
+                        glob
+                    ));
+                } else {
+                    return None;
+                }
+                i += 2;
+            }
+            "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context" => {
+                keep.push(arg.clone());
+                keep.push(argv.get(i + 1)?.clone());
+                i += 2;
+            }
+            "-i"
+            | "--ignore-case"
+            | "-w"
+            | "--word-regexp"
+            | "-F"
+            | "--fixed-strings"
+            | "-v"
+            | "--invert-match"
+            | "-l"
+            | "--files-with-matches"
+            | "-c"
+            | "--count"
+            | "-q"
+            | "--quiet"
+            | "-a"
+            | "--text"
+            | "-o"
+            | "--only-matching"
+            | "-h"
+            | "--no-filename"
+            | "-H"
+            | "--with-filename"
+            | "-n"
+            | "--line-number"
+            | "-s"
+            | "--no-messages" => {
+                keep.push(arg.clone());
+                i += 1;
+            }
+            // Present in rg but meaningless (or invalid) for grep; safe to drop.
+            "--hidden" | "--no-ignore" | "--no-ignore-vcs" => i += 1,
+            _ => return None,
+        }
+    }
+    if !explicit && patterns.is_empty() {
+        return None;
+    }
+    // `command` bypasses a shell function or alias named grep (a ugrep wrapper
+    // turns BRE alternation into a pattern that matches nothing).
+    let mut cmd: Vec<String> = vec!["command".into(), "grep".into(), "-r".into()];
+    if !keep.iter().any(|a| a == "-h" || a == "--no-filename") {
+        // Force the filename so enrichment can map `path:line:content`.
+        cmd.push("-H".into());
+    }
+    if !keep.iter().any(|a| a == "-n" || a == "--line-number") {
+        cmd.push("-n".into());
+    }
+    cmd.extend(keep);
+    cmd.extend(globs);
+    cmd.push("--".into());
+    cmd.extend(patterns);
+    if paths.is_empty() {
+        paths.push(".".into());
+    }
+    cmd.extend(paths);
+    Some(crate::modules::quote_command(&cmd))
+}
+
 /// `rg` (ripgrep).
 pub struct RgModule {
     settings: ToolModuleSettings,
@@ -329,5 +449,44 @@ mod tests {
             }
         }
         false
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rg_to_grep_keeps_common_flags() {
+        assert_eq!(
+            rg_to_grep(&argv(&["rg", "-n", "foo", "src"])).as_deref(),
+            Some("command grep -r -H -n -- foo src")
+        );
+        assert_eq!(
+            rg_to_grep(&argv(&["rg", "-i", "-w", "foo"])).as_deref(),
+            Some("command grep -r -H -n -i -w -- foo .")
+        );
+    }
+
+    #[test]
+    fn rg_to_grep_translates_glob_and_context() {
+        let cmd = rg_to_grep(&argv(&["rg", "-g", "*.rs", "-C", "2", "foo", "src"])).unwrap();
+        assert!(cmd.contains("--include=*.rs"), "{cmd}");
+        assert!(cmd.contains("-C 2"), "{cmd}");
+    }
+
+    #[test]
+    fn rg_to_grep_rejects_rg_only_flags() {
+        assert!(rg_to_grep(&argv(&["rg", "--type", "rust", "foo"])).is_none());
+        assert!(rg_to_grep(&argv(&["rg", "--json", "foo"])).is_none());
+        assert!(rg_to_grep(&argv(&["rg", "--files"])).is_none());
+        assert!(rg_to_grep(&argv(&["rg"])).is_none());
+    }
+
+    #[test]
+    fn rg_to_grep_supports_explicit_patterns() {
+        assert_eq!(
+            rg_to_grep(&argv(&["rg", "-e", "a", "-e", "b", "src"])).as_deref(),
+            Some("command grep -r -H -n -e a -e b -- src")
+        );
     }
 }
