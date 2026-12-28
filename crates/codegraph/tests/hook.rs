@@ -96,6 +96,16 @@ fn pretooluse_passes_through_unrelated_commands() {
     assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
+/// Pin `mode = "full"` for tests that assert block mechanics; the shipped
+/// default is `adaptive`, which may skip or shorten the block.
+fn pin_full_mode(root: &Path) {
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nmode = \"full\"\n",
+    )
+    .unwrap();
+}
+
 #[test]
 fn posttooluse_enriches_real_grep_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -109,7 +119,7 @@ fn posttooluse_enriches_real_grep_output() {
     // A one-line hit is skipped by default; this pins the block itself.
     std::fs::write(
         root.join(".codegraph").join("config.toml"),
-        "[hooks]\nenabled = true\nskip_trivial_shell = false\n",
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
     )
     .unwrap();
 
@@ -175,6 +185,7 @@ fn short_shell_grep_in_a_test_file_still_enriches() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
 
     // Mock/fixture/test hits are where a block changes the answer, so the
     // trivial-shell screen leaves them alone.
@@ -269,6 +280,7 @@ fn find_enriches_source_files() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -311,6 +323,7 @@ fn sed_enriches_read_only_range() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -378,7 +391,7 @@ fn posttooluse_enriches_top_level_const() {
     // trivial-shell skip off explicitly.
     std::fs::write(
         root.join(".codegraph").join("config.toml"),
-        "[hooks]\nenabled = true\nskip_trivial_shell = false\n",
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
     )
     .unwrap();
 
@@ -783,7 +796,7 @@ fn grok_grep_still_uses_updated_output() {
     // This covers the Grok output shape, which needs a block to replace.
     std::fs::write(
         root.join(".codegraph").join("config.toml"),
-        "[hooks]\nenabled = true\nskip_trivial_shell = false\n",
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
     )
     .unwrap();
 
@@ -1155,6 +1168,7 @@ fn read_block_is_a_compact_pointer() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
 
     let payload = json!({
         "hook_event_name": "PostToolUse",

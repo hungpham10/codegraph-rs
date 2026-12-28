@@ -453,7 +453,7 @@ Global CodeGraph hook settings, read by `codegraph hook`.
 | `enabled` | `bool` | `true` | Master switch for tool-enrichment hooks |
 | `freshness` | `string` | `"strict"` | Per-file index check: hits in a file edited after indexing are left unenriched; unchanged files keep their blocks |
 | `max_matches` | `u64` | `200` | Max matches per enriched grep/find |
-| `mode` | `off` / `minimal` / `full` / `adaptive` / `shadow` | `"full"` | Hook enrichment mode. `"full"` emits the evidence block; `"minimal"` emits only the Level 1 pointer; `"adaptive"` picks skip/pointer/evidence per result (`budget_bytes` caps L2); `"shadow"` computes the adaptive decision and emits as `full`; `"off"` disables enrichment |
+| `mode` | `off` / `minimal` / `full` / `adaptive` / `shadow` | `"adaptive"` | Hook enrichment mode. `"adaptive"` (default) picks skip/pointer/evidence per result (`budget_bytes` caps L2); `"full"` always emits the whole block; `"minimal"` emits only the Level 1 pointer; `"shadow"` computes the adaptive decision and emits as `full`; `"off"` disables enrichment |
 | `shadow` | `bool` | `true` | With `adaptive`, log the decision while still emitting `full` |
 | `budget_bytes` | `usize` | `0` | Byte cap for a single emitted enrichment block. `0` = no limit. Applied to the rendered L2 block; over-cap blocks degrade to the L1 pointer |
 | `max_per_session` | `usize` | `0` | Max enriched blocks per session; `0` = no limit |

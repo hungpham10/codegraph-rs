@@ -105,7 +105,7 @@ impl HooksConfig {
                 max_matches: 200,
                 lint_on_stop: false,
                 protect_lint_config: true,
-                mode: "full".to_string(),
+                mode: "adaptive".to_string(),
                 shadow: true,
                 budget_bytes: 0,
                 max_per_session: 0,
@@ -125,7 +125,7 @@ impl HooksConfig {
             max_matches: 200,
             lint_on_stop: false,
             protect_lint_config: true,
-            mode: "full".to_string(),
+            mode: "adaptive".to_string(),
             shadow: true,
             budget_bytes: 0,
             max_per_session: 0,
@@ -221,7 +221,7 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
         mode: table
             .get("mode")
             .and_then(|v| v.as_str())
-            .unwrap_or("full")
+            .unwrap_or("adaptive")
             .to_string(),
         shadow: table
             .get("shadow")
@@ -393,6 +393,11 @@ mod tests {
         assert!(hooks.enabled);
         assert_eq!(hooks.freshness, "strict");
         assert_eq!(hooks.max_matches, 200);
+        assert_eq!(hooks.mode, "adaptive");
+        assert_eq!(hooks.hijack_action, "module");
+        assert_eq!(hooks.hijack_max_symbols, 12);
+        assert_eq!(hooks.max_block_bytes, 0);
+        assert!(!hooks.rewrite_rg);
         assert!(!hooks.lint_on_stop);
         let modules = default_modules();
         assert!(modules.contains_key("grep"));

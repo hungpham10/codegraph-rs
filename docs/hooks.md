@@ -184,8 +184,8 @@ enrich_ranges = true
 
 ## Adaptive mode
 
-`[hooks] mode = "adaptive"` lets the router choose per result instead of always
-emitting. It skips the block (L0) for a short shell `grep`/`rg` — three matches
+`[hooks] mode = "adaptive"` (the default) lets the router choose per result
+instead of always emitting. It skips the block (L0) for a short shell `grep`/`rg` — three matches
 or fewer inside a single symbol, with no ambiguity, mock/fixture hit, failing
 test, or unresolved path. Those results answer themselves: the enclosing line
 is already in the output, so the block goes unused. A `sed` line range keeps its

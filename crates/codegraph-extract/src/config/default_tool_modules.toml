@@ -9,8 +9,9 @@
 #   "full"     — whole block (call-graph context per symbol);
 #   "adaptive" — router picks per result: skip, pointer or evidence (budget-capped);
 #   "shadow"   — compute the adaptive decision and log it, emit as `full`.
-# `adaptive` measured ~0.4–0.9 KB appended per session on a large Rust repo,
-# `full` ~4.3 KB; use `full` to inspect a block, `adaptive` for normal work.
+# `adaptive` is the default and the cheaper choice: it measured ~0.4–0.9 KB
+# appended per session on a large Rust repo, against ~4.3 KB in `full`. Use
+# `full` to inspect exactly what a block contains.
 #
 # Freshness is per file: hits in a file edited after indexing are left
 # unenriched (their line numbers may have moved); unchanged files keep their
@@ -150,7 +151,7 @@ freshness = "strict"
 # Cap on match lines the enricher reads from one result.
 max_matches = 200
 # PostToolUse behaviour: off | minimal | full | adaptive | shadow.
-mode = "full"
+mode = "adaptive"
 # With `adaptive`, record the decision while still emitting `full`.
 shadow = true
 # Cap one emitted block (bytes); 0 = unlimited. `hijack` sizes use
