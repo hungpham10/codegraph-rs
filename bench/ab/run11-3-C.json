@@ -1,0 +1,24 @@
+{
+  "text": "\n\n\n\n\n\n\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b492-8da2-7301-9c1c-635846b986d2",
+  "requestId": "59248235-0370-4c4c-a01b-bf389ef609e5",
+  "usage": {
+    "input_tokens": 42250,
+    "cache_read_input_tokens": 24576,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 792,
+    "reasoning_tokens": 181,
+    "total_tokens": 67618
+  },
+  "num_turns": 6,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 42250,
+      "outputTokens": 792,
+      "cacheReadInputTokens": 24576,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 6
+    }
+  }
+}

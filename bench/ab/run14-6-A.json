@@ -1,0 +1,24 @@
+{
+  "text": "I'll search for `into_data` and `try_into_data` in the specified files.\n\n\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b4ac-49a8-7c90-94f3-9309b7b4c349",
+  "requestId": "a91e1ea7-33c2-4188-a324-a9536812bab3",
+  "usage": {
+    "input_tokens": 21866,
+    "cache_read_input_tokens": 23040,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 911,
+    "reasoning_tokens": 396,
+    "total_tokens": 45817
+  },
+  "num_turns": 4,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 21866,
+      "outputTokens": 911,
+      "cacheReadInputTokens": 23040,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 4
+    }
+  }
+}

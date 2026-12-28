@@ -10,6 +10,17 @@ fn hook_bin() -> &'static str {
 }
 
 fn run_hook(dir: &Path, payload: &Value, agent: &str, explain: bool) -> String {
+    run_hook_env(dir, payload, agent, explain, &[])
+}
+
+/// Like [`run_hook`], with extra environment for the child.
+fn run_hook_env(
+    dir: &Path,
+    payload: &Value,
+    agent: &str,
+    explain: bool,
+    envs: &[(&str, &str)],
+) -> String {
     let mut cmd = Command::new(hook_bin());
     cmd.arg("hook")
         .arg("--agent")
@@ -18,6 +29,9 @@ fn run_hook(dir: &Path, payload: &Value, agent: &str, explain: bool) -> String {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     if explain {
         cmd.arg("--explain");
     }
@@ -82,6 +96,16 @@ fn pretooluse_passes_through_unrelated_commands() {
     assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
 }
 
+/// Pin `mode = "full"` for tests that assert block mechanics; the shipped
+/// default is `adaptive`, which may skip or shorten the block.
+fn pin_full_mode(root: &Path) {
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nmode = \"full\"\n",
+    )
+    .unwrap();
+}
+
 #[test]
 fn posttooluse_enriches_real_grep_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -92,6 +116,12 @@ fn posttooluse_enriches_real_grep_output() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // A one-line hit is skipped by default; this pins the block itself.
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
+    )
+    .unwrap();
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -109,6 +139,69 @@ fn posttooluse_enriches_real_grep_output() {
     assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
     assert!(updated.contains("foo"), "{updated}");
     assert!(updated.contains("bar"), "{updated}");
+}
+
+#[test]
+fn short_shell_grep_is_skipped_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_result": "a.rs:1:fn foo() {"
+    });
+    assert!(
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
+        "a one-line shell hit should not carry a block"
+    );
+
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join(".codegraph/telemetry"))
+        .expect("telemetry dir")
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(text.contains("\"trivial_shell_search\""), "{text}");
+}
+
+#[test]
+fn short_shell_grep_in_a_test_file_still_enriches() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/a.rs"),
+        "fn check_closeness() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
+
+    // Mock/fixture/test hits are where a block changes the answer, so the
+    // trivial-shell screen leaves them alone.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n check_closeness tests/a.rs" },
+        "tool_result": "tests/a.rs:1:fn check_closeness() {"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
 }
 
 #[test]
@@ -161,6 +254,7 @@ fn native_grep_enriches_result() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
     let payload = json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Grep",
@@ -187,6 +281,7 @@ fn find_enriches_source_files() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -229,6 +324,7 @@ fn sed_enriches_read_only_range() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -292,6 +388,13 @@ fn posttooluse_enriches_top_level_const() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // One hit: the file-level block is what this covers, so turn the
+    // trivial-shell skip off explicitly.
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
+    )
+    .unwrap();
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -353,8 +456,8 @@ fn pretooluse_normalizes_compound_cd_grep() {
         .as_str()
         .expect("updated command");
     assert!(
-        cmd.contains("cd src && grep"),
-        "grep segment should be normalized and spacing preserved: {cmd}"
+        cmd.contains("cd src && command grep"),
+        "grep segment should be normalized past shell functions and spacing preserved: {cmd}"
     );
     assert!(cmd.contains("-n"), "{cmd}");
     assert!(cmd.contains("-H"), "{cmd}");
@@ -402,6 +505,149 @@ fn read_file_appends_symbol_summary() {
     assert!(updated.contains("-- codegraph enrichment --"), "{updated}");
     assert!(updated.contains("foo"), "{updated}");
     assert!(updated.contains("bar"), "{updated}");
+}
+
+#[test]
+fn read_window_keeps_only_intersecting_symbols() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {\n    bar();\n}\n\nfn bar() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Lines 1-3 only: `bar` starts at line 5 and is outside what was read.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs", "offset": 1, "limit": 3 },
+        "tool_result": "fn foo() {\n    bar();\n}\n"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("foo"), "{updated}");
+    assert!(
+        !updated.contains("a.rs:5-5"),
+        "symbol outside the read window should not be summarized: {updated}"
+    );
+}
+
+#[test]
+fn adaptive_read_emits_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fn foo() {\n    bar();\n}\n\nfn bar() {}\n";
+    std::fs::write(dir.path().join("a.rs"), content).unwrap();
+    init_project(dir.path());
+    std::fs::write(
+        dir.path().join(".codegraph/config.toml"),
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": content
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(
+        out.contains("-- codegraph enrichment --"),
+        "adaptive read must still emit a block: {out}"
+    );
+    // No empty JSON body: the block must carry symbol text, not `"sym":[]`.
+    assert!(
+        !out.contains("\"sym\":[]"),
+        "empty evidence block leaked: {out}"
+    );
+}
+
+#[test]
+fn adaptive_grep_multi_match_emits_block() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {}\nfn bar() {}\nfn baz() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    std::fs::write(
+        dir.path().join(".codegraph/config.toml"),
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\nskip_trivial_shell = false\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n \"fn \" a.rs" },
+        "tool_result": "a.rs:1:fn foo() {}\na.rs:2:fn bar() {}\na.rs:3:fn baz() {}\n"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(
+        out.contains("-- codegraph enrichment --"),
+        "adaptive grep with symbols must emit a block: {out}"
+    );
+    assert!(
+        !out.contains("\"sym\":[]"),
+        "empty evidence block leaked: {out}"
+    );
+}
+
+#[test]
+fn grep_in_unindexed_file_emits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // No symbols match, so the L2 body would be empty; hook must emit nothing.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n \"zzz_nonexistent_symbol\" a.rs" },
+        "tool_result": ""
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(
+        out.trim().is_empty(),
+        "empty grep result produces no block: {out}"
+    );
+}
+
+#[test]
+fn empty_search_result_is_recorded_as_a_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn foo() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n \"into_data\\|try_into_data\" a.rs" },
+        "tool_result": ""
+    });
+    assert!(run_hook(&root, &payload, "claude", false).trim().is_empty());
+
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join(".codegraph/telemetry"))
+        .expect("telemetry dir")
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(text.contains("\"reasons\":[\"empty_result\"]"), "{text}");
+    assert!(text.contains("\"hits\":0"), "{text}");
 }
 
 #[test]
@@ -548,6 +794,12 @@ fn grok_grep_still_uses_updated_output() {
     .unwrap();
     init_project(dir.path());
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    // This covers the Grok output shape, which needs a block to replace.
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
+    )
+    .unwrap();
 
     let payload = json!({
         "hook_event_name": "PostToolUse",
@@ -643,7 +895,7 @@ fn posttooluse_adaptive_skips_unique_low_fan_in() {
 
     std::fs::write(
         dir.path().join(".codegraph").join("config.toml"),
-        "[hooks]\nenabled = true\nmode = \"adaptive\"\n",
+        "[hooks]\nenabled = true\nmode = \"adaptive\"\n[intel]\nepsilon = 0\n",
     )
     .unwrap();
 
@@ -782,4 +1034,452 @@ fn posttooluse_off_passes_through() {
         run_hook(&root, &payload, "claude", false).trim().is_empty(),
         "mode off should pass through"
     );
+}
+
+/// Write a big function whose body produces many grep hits on distinct lines.
+/// Line 1 is an import (no symbol), so a hit there must block hijack.
+fn write_big_fn(dir: &Path) {
+    let mut src = String::from("use std::fmt;\n\nfn big() {\n");
+    for i in 0..60 {
+        src.push_str(&format!("    let value_{i} = compute({i});\n"));
+    }
+    src.push_str("}\n\nfn compute(n: u32) -> u32 {\n    n + 1\n}\n");
+    std::fs::write(dir.join("big.rs"), src).unwrap();
+}
+
+/// `[hooks]` thresholds plus the per-module action that actually enables hijack.
+fn hijack_config(dir: &Path, action: &str, extra: &str) {
+    std::fs::write(
+        dir.join(".codegraph").join("config.toml"),
+        format!(
+            "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\nhijack_min_bytes = 100\nhijack_max_bytes = 4000\nhijack_excerpt_lines = 3\n{extra}\n[modules.grep]\nkind = \"tool\"\n[modules.grep.settings]\naction = \"{action}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn posttooluse_hijacks_large_grep_output() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    hijack_config(&root, "hijack", "");
+
+    // 60 hits, all inside `big`, so every line resolves to a symbol.
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let orig_len = output.len();
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.starts_with("CodeGraph replaced"), "{updated}");
+    assert!(updated.contains("big"), "{updated}");
+    assert!(updated.contains("Full text"), "{updated}");
+    assert!(
+        updated.len() < orig_len,
+        "replacement {} should be shorter than {orig_len}:\n{updated}",
+        updated.len()
+    );
+}
+
+#[test]
+fn posttooluse_hijack_keeps_an_unmapped_hit_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    hijack_config(&root, "hijack", "");
+
+    // A hit on the `use` line maps to no symbol, so hijack must not drop it.
+    let mut output = String::from("big.rs:1:use std::fmt;\n");
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("CodeGraph replaced"), "{updated}");
+    assert!(updated.contains("Unmapped matches"), "{updated}");
+    assert!(updated.contains("use std::fmt;"), "{updated}");
+}
+
+#[test]
+fn posttooluse_hijack_is_off_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    // Default action is enrich; keep the block shape (not the adaptive level)
+    // so the assertion is about hijack, not about the router.
+    pin_full_mode(&root);
+
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(out.contains("-- codegraph enrichment --"), "{out}");
+    assert!(!out.contains("CodeGraph replaced"), "{out}");
+}
+
+#[test]
+fn read_block_is_a_compact_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    pin_full_mode(&root);
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": "fn foo() {\n    bar();\n}\n\nfn bar() {}\n"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    // Grok read results are objects; the block arrives as context.
+    let block = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(block.contains("-- codegraph enrichment --"), "{block}");
+    // Pointer form: counts inline, no caller/callee name list.
+    assert!(block.contains("callers("), "{block}");
+    assert!(!block.contains("  callers ("), "{block}");
+    assert!(
+        block.len() < 400,
+        "pointer block grew to {} bytes:\n{block}",
+        block.len()
+    );
+}
+
+#[test]
+fn posttooluse_block_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\nmax_block_bytes = 300\n",
+    )
+    .unwrap();
+
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("block truncated"), "{updated}");
+    // The original grep output stays; only the appended block is capped.
+    assert!(
+        updated.len() < 3000,
+        "output + block grew to {} bytes",
+        updated.len()
+    );
+}
+
+#[test]
+fn posttooluse_shadow_records_would_hijack_without_replacing() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    hijack_config(&root, "enrich", "");
+
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(out.contains("-- codegraph enrichment --"), "{out}");
+    assert!(!out.contains("CodeGraph replaced"), "{out}");
+
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join(".codegraph/telemetry"))
+        .expect("telemetry dir")
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(text.contains("shadow_would_hijack"), "{text}");
+    assert!(text.contains("shadow_orig_bytes"), "{text}");
+}
+
+#[test]
+fn posttooluse_points_at_the_graph_when_a_search_binary_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    for (output, bin) in [
+        ("zsh: command not found: rg", "rg"),
+        ("bash: rg: command not found", "rg"),
+        ("/bin/sh: 1: fd: not found", "fd"),
+    ] {
+        let payload = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_terminal_command",
+            "cwd": root,
+            "tool_input": { "command": format!("{bin} foo src") },
+            "tool_result": output
+        });
+        let out = run_hook(&root, &payload, "grok", false);
+        let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+        let note = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no note for {output}"));
+        assert!(note.contains(bin), "{note}");
+        assert!(
+            note.contains("codegraph_") || note.contains("command find"),
+            "{note}"
+        );
+        if bin == "rg" {
+            assert!(note.contains("grep -rFn"), "{note}");
+            assert!(note.contains("grep -rEn"), "{note}");
+        }
+    }
+
+    // Prose that quotes the wording must not trigger the note either.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -n 'not found' docs/hooks.md" },
+        "tool_result": "234:found: rg`, `rg: not found`) and never on a path that merely contains \"not"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("is not installed"), "{out}");
+
+    // A path that merely contains "not found" must not trigger the note.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -rn foo ." },
+        "tool_result": "src/not found.txt:3:foo"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("is not installed"), "{out}");
+}
+
+#[test]
+fn pretooluse_rewrites_rg_to_grep_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nrewrite_rg = true\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n foo crates/" }
+    });
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "1")]);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("updated command");
+    assert!(cmd.starts_with("command grep -r -H -n -F"), "{cmd}");
+    assert!(cmd.contains("--exclude-dir"), "{cmd}");
+    assert!(cmd.contains("-- foo crates/"), "{cmd}");
+
+    // Regex metachar: left untouched so the shell reports `command not found`
+    // clearly instead of silently returning zero lines.
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n 'a|b' crates/" }
+    });
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "1")]);
+    assert!(!out.contains("grep -r"), "{out}");
+
+    // rg-only flag: left alone for the missing-binary note to explain.
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg --type rust foo" }
+    });
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "1")]);
+    assert!(!out.contains("grep -r"), "{out}");
+}
+
+#[test]
+fn pretooluse_leaves_rg_alone_when_rg_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nrewrite_rg = true\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n foo crates/" }
+    });
+    // CODEGRAPH_NO_RG=0 claims rg is installed: the command must keep using rg.
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "0")]);
+    assert!(!out.contains("command grep"), "{out}");
+}
+
+#[test]
+fn pretooluse_leaves_rg_alone_without_the_option() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n foo crates/" }
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    assert!(!out.contains("grep -r"), "{out}");
+}
+
+#[test]
+fn posttooluse_enriches_unchanged_files_after_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn beta() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    // Edit only a.rs: its hits are stale, b.rs is still indexed exactly.
+    std::fs::write(root.join("a.rs"), "fn alpha() { /* edited */ }\n").unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -rn 'fn' ." },
+        "tool_result": "a.rs:1:fn alpha() { /* edited */ }\nb.rs:1:fn beta() {}"
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    let block = updated
+        .split("-- codegraph enrichment --")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no block added: {updated}"));
+    assert!(block.contains("b.rs"), "{block}");
+    assert!(!block.contains("a.rs"), "{block}");
+}
+
+#[test]
+fn read_of_an_unchanged_file_still_enriches_after_another_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn beta() {}\n").unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("a.rs"), "fn alpha() { /* edited */ }\n").unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "b.rs" },
+        "tool_result": "fn beta() {}\n"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let block = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(block.contains("beta"), "{block}");
+
+    // The edited file itself gets no block.
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": "fn alpha() { /* edited */ }\n"
+    });
+    assert!(run_hook(&root, &payload, "grok", false).trim().is_empty());
 }

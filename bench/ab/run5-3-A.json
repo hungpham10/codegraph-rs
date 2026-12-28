@@ -1,0 +1,24 @@
+{
+  "text": "I'll locate the two definitions directly.{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b034-4d67-7111-b739-66d949628b33",
+  "requestId": "4207787a-d568-49d7-b4a6-1cb39be3863a",
+  "usage": {
+    "input_tokens": 2423,
+    "cache_read_input_tokens": 30208,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 345,
+    "reasoning_tokens": 0,
+    "total_tokens": 32976
+  },
+  "num_turns": 3,
+  "modelUsage": {
+    "upstage/solar-mini-4-5-free": {
+      "inputTokens": 2423,
+      "outputTokens": 345,
+      "cacheReadInputTokens": 30208,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 3
+    }
+  }
+}

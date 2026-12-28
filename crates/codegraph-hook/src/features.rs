@@ -9,8 +9,8 @@ use camino::Utf8Path;
 use codegraph_api::GraphApi;
 
 use crate::envelope::HookPayload;
+use crate::hmm::{observation_for, HmmModel, Phase as HmmPhase};
 use crate::state::SessionState;
-
 /// Extracted feature vector, ordered deliberately so downstream models can
 /// rely on column positions without re-reading docs.
 #[derive(Debug, Clone, Default)]
@@ -57,6 +57,13 @@ pub struct Features {
     pub phase_implement: f64,
     pub phase_verify: f64,
     pub phase_debug: f64,
+    /// HMM posterior over hidden phases (P3). Only nonzero when
+    /// [intel] state_model = "hmm".
+    pub phase_posterior_explore: f64,
+    pub phase_posterior_understand: f64,
+    pub phase_posterior_implement: f64,
+    pub phase_posterior_verify: f64,
+    pub phase_posterior_debug: f64,
     pub edits: f64,
     pub edits_unread: f64,
     pub reads_after_edit: f64,
@@ -72,7 +79,7 @@ pub struct Features {
 
 impl Features {
     /// Total number of feature columns.
-    pub const LEN: usize = 39;
+    pub const LEN: usize = 44;
 
     /// Flatten into `f64` vector in the documented order.
     pub fn as_vec(&self) -> Vec<f64> {
@@ -107,6 +114,11 @@ impl Features {
             self.phase_implement,
             self.phase_verify,
             self.phase_debug,
+            self.phase_posterior_explore,
+            self.phase_posterior_understand,
+            self.phase_posterior_implement,
+            self.phase_posterior_verify,
+            self.phase_posterior_debug,
             self.edits,
             self.edits_unread,
             self.reads_after_edit,
@@ -121,16 +133,19 @@ impl Features {
 }
 
 /// Extract all features for one PostToolUse decision.
+///
+/// Returns the feature vector plus the `GraphScan` it used, so callers that
+/// render evidence can reuse the same lookups instead of querying again.
 pub async fn extract(
     api: &GraphApi,
-    root: &Utf8Path,
+    _root: &Utf8Path,
     payload: &HookPayload,
     output: &str,
-    state: &SessionState,
+    state: &mut SessionState,
     started_at: std::time::Instant,
-) -> Features {
+    state_model: &str,
+) -> (Features, GraphScan) {
     let mut f = Features::default();
-    let _ = root;
 
     // Task.
     let (cat, src) = classify_task(payload, output, state);
@@ -141,14 +156,19 @@ pub async fn extract(
     match payload.surface {
         crate::envelope::Surface::Shell => {
             f.tool_shell = 1;
+            // Classify from the analyzed command segments so a `command grep`
+            // wrapper still counts as `grep`. `cmd.split_whitespace().next()`
+            // would instead see `command`.
             if let Some(cmd) = &payload.command {
-                let first = cmd.split_whitespace().next().unwrap_or("");
-                match first {
-                    "grep" => f.tool_grep = 1,
-                    "rg" => f.tool_rg = 1,
-                    "find" => f.tool_find = 1,
-                    "sed" => f.tool_sed = 1,
-                    _ => {}
+                let analysis = crate::shell::analyze_command(cmd, None);
+                for seg in &analysis.segments {
+                    match seg.program.as_deref() {
+                        Some("grep" | "egrep" | "fgrep") => f.tool_grep = 1,
+                        Some("rg") => f.tool_rg = 1,
+                        Some("find") => f.tool_find = 1,
+                        Some("sed") => f.tool_sed = 1,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -165,52 +185,23 @@ pub async fn extract(
     f.hits = hits as f64;
     f.files = files as f64;
 
-    // Graph signals: resolve each unique hit line to a symbol.
+    // Graph signals: one lookup per distinct symbol, not per matched line.
     let matches = parse_grep_lines(output);
-    let mut unique_symbols: Vec<u64> = Vec::new();
-    let mut fan_in: f64 = 0.0;
-    let mut fan_out: f64 = 0.0;
-    let mut ambiguous_count: f64 = 0.0;
-    let mut ambiguous_candidates: f64 = 0.0;
-    let mut branchiness: f64 = 0.0;
-    let mut unresolved_files: f64 = 0.0;
-
-    for (path, line) in &matches {
-        match api.symbol_at(path, *line).await {
-            Some(sym) => {
-                if !unique_symbols.contains(&sym.id) {
-                    unique_symbols.push(sym.id);
-                }
-                // caller / callee counts (bounded so outliers don't dominate).
-                if let Ok(c) = api.callers(sym.id, 1).await {
-                    fan_in += c.len().min(50) as f64;
-                }
-                if let Ok(callees) = api.callees(sym.id).await {
-                    fan_out += callees.len().min(50) as f64;
-                }
-                if let Ok(flow) = api.flow(sym.id).await {
-                    branchiness += count_branch_markers(&flow.chain) as f64;
-                }
-                // Ambiguity: resolve by name to see if several candidates exist.
-                if let Ok(res) = api.resolve(&sym.name, sym.id).await {
-                    if res.ambiguous {
-                        ambiguous_count += 1.0;
-                        ambiguous_candidates += res.matches.len() as f64;
-                    }
-                }
-            }
-            None => {
-                unresolved_files += 1.0;
-            }
-        }
-    }
-    f.unique_symbols = unique_symbols.len() as f64;
-    f.fan_in = fan_in;
-    f.fan_out = fan_out;
-    f.ambiguous = if ambiguous_count > 0.0 { 1.0 } else { 0.0 };
-    f.ambiguous_candidates = ambiguous_candidates;
-    f.branchiness = branchiness;
-    f.unresolved_files = unresolved_files;
+    let scan = gather_symbol_facts(api, &matches).await;
+    state.record_search(
+        &query_of(output),
+        payload.tool_name.as_str(),
+        files,
+        scan.facts.len() as u32,
+        0,
+    );
+    f.unique_symbols = scan.facts.len() as f64;
+    f.fan_in = scan.sum_fan_in();
+    f.fan_out = scan.sum_fan_out();
+    f.ambiguous = if scan.any_ambiguous() { 1.0 } else { 0.0 };
+    f.ambiguous_candidates = scan.sum_candidates();
+    f.branchiness = scan.sum_branches();
+    f.unresolved_files = scan.unresolved as f64;
 
     // Code signals: mock / fixture / implementation by path name.
     let mut mock_count: f64 = 0.0;
@@ -288,26 +279,171 @@ pub async fn extract(
     };
     f.tool_calls_in_episode = state.c.tool_calls as f64;
 
+    // HMM posterior over hidden phases (P3).
+    if state_model == "hmm" {
+        let mut obs: Vec<usize> = Vec::new();
+        for s in &state.search {
+            obs.push(observation_for(&s.prog, state.edits.len()));
+        }
+        obs.push(observation_for(&payload.tool_name, state.edits.len()));
+        let model = HmmModel::default();
+        let post = model.forward(&obs);
+        f.phase_posterior_explore = post[HmmPhase::Explore.index()];
+        f.phase_posterior_understand = post[HmmPhase::Understand.index()];
+        f.phase_posterior_implement = post[HmmPhase::Implement.index()];
+        f.phase_posterior_verify = post[HmmPhase::Verify.index()];
+        f.phase_posterior_debug = post[HmmPhase::Debug.index()];
+    }
+
     // Cost signals.
     f.graph_ms = 0.0; // filled by caller if it times graph calls
     f.freshness_ms = started_at.elapsed().as_millis() as f64;
 
     // Candidate block sizes (bytes) estimated from the enriched symbols.
     // Caller supplies these after rendering; default to a rough estimate here.
-    f.candidate_bytes_l1 = estimate_l1_bytes(&matches, &unique_symbols);
-    f.candidate_bytes_l2 = estimate_l2_bytes(&matches, &unique_symbols, fan_in, fan_out);
+    f.candidate_bytes_l1 = estimate_l1_bytes(&matches);
+    f.candidate_bytes_l2 = estimate_l2_bytes(&matches, scan.sum_fan_in(), scan.sum_fan_out());
 
-    f
+    (f, scan)
+}
+
+/// Facts about one distinct symbol, gathered once per tool result.
+#[derive(Debug, Clone)]
+pub struct SymbolFacts {
+    pub id: u64,
+    pub name: String,
+    pub kind: String,
+    /// `file:line-end` of the definition.
+    pub loc: String,
+    pub def_loc: String,
+    pub fan_in: u32,
+    pub fan_out: u32,
+    pub branches: u32,
+    pub ambiguous: bool,
+    pub candidates: u32,
+}
+
+/// Result of resolving every matched line to symbols, deduplicated by id.
+#[derive(Debug, Clone, Default)]
+pub struct GraphScan {
+    pub facts: Vec<SymbolFacts>,
+    /// Lines that mapped to no symbol (file outside the index, blank line…).
+    pub unresolved: u32,
+    /// The hits behind `unresolved`, as `(path, line)`. A replacement keeps
+    /// these lines verbatim so no match disappears.
+    pub unresolved_hits: Vec<(String, u32)>,
+}
+
+impl GraphScan {
+    pub fn sum_fan_in(&self) -> f64 {
+        self.facts.iter().map(|f| f.fan_in.min(50) as f64).sum()
+    }
+    pub fn sum_fan_out(&self) -> f64 {
+        self.facts.iter().map(|f| f.fan_out.min(50) as f64).sum()
+    }
+    pub fn sum_branches(&self) -> f64 {
+        self.facts.iter().map(|f| f.branches as f64).sum()
+    }
+    pub fn sum_candidates(&self) -> f64 {
+        self.facts.iter().map(|f| f.candidates as f64).sum()
+    }
+    pub fn any_ambiguous(&self) -> bool {
+        self.facts.iter().any(|f| f.ambiguous)
+    }
+}
+
+/// Deduplicate resolved symbol ids, preserving first-seen order.
+///
+/// Separate from the graph calls so the "one lookup per symbol" invariant can be
+/// tested without a graph: grep hits the same function on many lines, and each
+/// distinct id must appear once.
+pub fn distinct_ids(ids: &[Option<u64>]) -> (Vec<u64>, u32) {
+    let mut out: Vec<u64> = Vec::new();
+    let mut unresolved = 0u32;
+    for id in ids {
+        match id {
+            Some(id) => {
+                if !out.contains(id) {
+                    out.push(*id);
+                }
+            }
+            None => unresolved += 1,
+        }
+    }
+    (out, unresolved)
+}
+
+/// Resolve every matched line to a symbol, then query call-graph facts once per
+/// distinct symbol. Four graph queries per distinct symbol, never per line.
+pub async fn gather_symbol_facts(api: &GraphApi, matches: &[(String, u32)]) -> GraphScan {
+    let mut resolved: Vec<(Option<u64>, Option<codegraph_core::Symbol>)> = Vec::new();
+    let mut unresolved_hits: Vec<(String, u32)> = Vec::new();
+    for (path, line) in matches {
+        match api.symbol_at(path, *line).await {
+            Some(sym) => resolved.push((Some(sym.id), Some(sym))),
+            None => {
+                unresolved_hits.push((path.clone(), *line));
+                resolved.push((None, None));
+            }
+        }
+    }
+
+    let ids: Vec<Option<u64>> = resolved.iter().map(|(id, _)| *id).collect();
+    let (unique, unresolved) = distinct_ids(&ids);
+
+    let mut facts: Vec<SymbolFacts> = Vec::with_capacity(unique.len());
+    for id in unique {
+        let Some(sym) = resolved.iter().find_map(|(rid, sym)| match (rid, sym) {
+            (Some(rid), Some(sym)) if *rid == id => Some(sym),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let fan_in = api
+            .callers(id, 1)
+            .await
+            .map(|c| c.len() as u32)
+            .unwrap_or(0);
+        let fan_out = api.callees(id).await.map(|c| c.len() as u32).unwrap_or(0);
+        let branches = api
+            .flow(id)
+            .await
+            .map(|flow| count_branch_markers(&flow.chain))
+            .unwrap_or(0);
+        let (ambiguous, candidates) = api
+            .resolve(&sym.name, id)
+            .await
+            .map(|res| (res.ambiguous, res.matches.len() as u32))
+            .unwrap_or((false, 0));
+        facts.push(SymbolFacts {
+            id,
+            name: sym.name.clone(),
+            kind: sym.kind.as_str().to_string(),
+            loc: format!("{}:{}-{}", sym.file, sym.line, sym.end_line),
+            def_loc: format!("{}:{}", sym.file, sym.line),
+            fan_in,
+            fan_out,
+            branches,
+            ambiguous,
+            candidates,
+        });
+    }
+
+    GraphScan {
+        facts,
+        unresolved,
+        unresolved_hits,
+    }
 }
 
 /// Candidate block size for L1 pointer: one compact line per symbol.
-fn estimate_l1_bytes(matches: &[(String, u32)], _syms: &[u64]) -> f64 {
+fn estimate_l1_bytes(matches: &[(String, u32)]) -> f64 {
     // ~120 bytes per symbol header + caller/callee counts.
     (matches.len().min(10) as f64) * 120.0
 }
 
 /// Candidate block size for L2 evidence: compact JSON per symbol + evidence.
-fn estimate_l2_bytes(matches: &[(String, u32)], _syms: &[u64], fan_in: f64, fan_out: f64) -> f64 {
+fn estimate_l2_bytes(matches: &[(String, u32)], fan_in: f64, fan_out: f64) -> f64 {
     // ~250 bytes per symbol + edges + evidence entries.
     let syms = matches.len().min(10) as f64;
     syms * 250.0 + (fan_in + fan_out) * 8.0
@@ -513,6 +649,34 @@ mod tests {
     fn l1_bytes_scales_with_matches() {
         let empty: Vec<(String, u32)> = Vec::new();
         let many: Vec<(String, u32)> = (0..10).map(|i| (format!("f{i}.rs",), i as u32)).collect();
-        assert!(estimate_l1_bytes(&many, &[]) > estimate_l1_bytes(&empty, &[]));
+        assert!(estimate_l1_bytes(&many) > estimate_l1_bytes(&empty));
+    }
+
+    #[test]
+    fn distinct_ids_collapses_repeated_lines_to_one_lookup() {
+        // A grep that hits the same function on five lines must resolve to a
+        // single symbol id, so the graph is queried once instead of five times.
+        let ids = [Some(7), Some(7), Some(7), Some(9), Some(7)];
+        let (unique, unresolved) = distinct_ids(&ids);
+        assert_eq!(unique, vec![7, 9]);
+        assert_eq!(unresolved, 0);
+    }
+
+    #[test]
+    fn distinct_ids_counts_unresolved_lines() {
+        let ids = [None, Some(3), None, Some(3)];
+        let (unique, unresolved) = distinct_ids(&ids);
+        assert_eq!(unique, vec![3]);
+        assert_eq!(unresolved, 2);
+    }
+
+    #[test]
+    fn empty_scan_sums_are_zero() {
+        let scan = GraphScan::default();
+        assert_eq!(scan.sum_fan_in(), 0.0);
+        assert_eq!(scan.sum_fan_out(), 0.0);
+        assert_eq!(scan.sum_branches(), 0.0);
+        assert_eq!(scan.sum_candidates(), 0.0);
+        assert!(!scan.any_ambiguous());
     }
 }

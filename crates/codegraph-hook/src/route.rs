@@ -117,6 +117,22 @@ fn decide_table(features: &Features, budget_bytes: usize) -> Decision {
         level = Level::L1;
         reasons.push("cheap_graph_pointer".to_string());
     }
+    // A short shell search the agent could have read from the command's own
+    // output: the enclosing symbol is in those lines, and a block repeating it
+    // plus its callers goes unused. Branchiness and a repeat search alone do
+    // not change that — they describe the code and the agent's loop, not a
+    // reason the block answers the question. Ambiguity, mock/fixture hits, a
+    // failing test, and unresolved paths still earn a block.
+    let shell_search = features.tool_shell > 0 && (features.tool_grep > 0 || features.tool_rg > 0);
+    let strong_signal = features.ambiguous > 0.0
+        || features.mock_count > 0.0
+        || features.fixture_count > 0.0
+        || features.test_failure > 0.0
+        || features.unresolved_files > 0.0;
+    if shell_search && features.hits <= 3.0 && features.unique_symbols <= 1.0 && !strong_signal {
+        level = Level::L0;
+        reasons.push("trivial_shell_search".to_string());
+    }
     let est_bytes = match level {
         Level::L0 => 0,
         Level::L1 => features.candidate_bytes_l1 as u64,
@@ -217,5 +233,58 @@ mod tests {
         f.candidate_bytes_l1 = 100.0;
         let d = decide_stub(&f, 600);
         assert_eq!(d.level, Level::L1);
+    }
+
+    #[test]
+    fn short_shell_search_is_skipped() {
+        // `grep -n into_data report.rs` answers itself: the line is in the
+        // output, so a block naming the enclosing function goes unused.
+        let mut f = Features {
+            tool_shell: 1,
+            tool_grep: 1,
+            hits: 2.0,
+            unique_symbols: 1.0,
+            fan_in: 4.0,
+            branchiness: 3.0,
+            repeat_search: 1.0,
+            ..Default::default()
+        };
+        let d = decide_stub(&f, 0);
+        assert_eq!(d.level, Level::L0);
+        assert!(d.reasons.iter().any(|r| r == "trivial_shell_search"));
+
+        // A mock hit is exactly the case where the block earns its bytes.
+        f.mock_count = 1.0;
+        let d = decide_stub(&f, 0);
+        assert_eq!(d.level, Level::L2);
+    }
+
+    #[test]
+    fn wide_shell_search_is_not_trivial() {
+        let f = Features {
+            tool_shell: 1,
+            tool_grep: 1,
+            hits: 40.0,
+            unique_symbols: 9.0,
+            ..Default::default()
+        };
+        let d = decide_stub(&f, 0);
+        assert_ne!(d.level, Level::L0, "{d:?}");
+    }
+
+    #[test]
+    fn sed_range_read_is_not_a_shell_search() {
+        // `sed -n '40,44p'` prints the lines the agent asked for; the module's
+        // block is the file's symbol list, which stays useful.
+        let f = Features {
+            tool_shell: 1,
+            tool_sed: 1,
+            hits: 2.0,
+            unique_symbols: 1.0,
+            fan_in: 2.0,
+            ..Default::default()
+        };
+        let d = decide_stub(&f, 0);
+        assert_ne!(d.level, Level::L0, "{d:?}");
     }
 }

@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use codegraph_hook::intel::Champion;
+
 #[cfg(feature = "fastembed")]
 use codegraph_graph::warm_model_cache;
 
@@ -1538,13 +1540,19 @@ async fn cmd_init(
 
     if !no_hooks {
         let binary = current_exe_path().unwrap_or_else(|_| Utf8PathBuf::from("codegraph"));
-        match codegraph_installer::hooks::install(root, &binary) {
+        match codegraph_installer::hooks::install_with_home(
+            root,
+            &binary,
+            std::env::home_dir().as_deref(),
+            agent,
+        ) {
             Ok(paths) if !paths.is_empty() => {
                 for path in paths {
                     eprintln!("hook config → {path}");
                 }
                 eprintln!(
-                    "• hooks run `codegraph hook`; trust the project in Claude Code / Grok to activate them"
+                    "• hooks run `codegraph hook --agent {}`; trust the project in Claude Code / Grok to activate them",
+                    agent.unwrap_or("claude")
                 );
             }
             Ok(_) if codegraph_installer::hooks::is_installed(root) => {
@@ -2051,11 +2059,64 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         let _ = record_session_edit(&root, session_id, &file);
     }
 
-    let Some(result) = payload.tool_result.clone() else {
+    let Some(mut result) = payload.tool_result.clone() else {
         return Ok(());
     };
     let output = collect_text(&result);
+    // A missing binary costs the agent turns: it retries, then falls back to
+    // `ls`/`sed`/`wc` guessing. Point at the graph (and at `grep`, which the
+    // hook normalizes) before any index work.
+    if let Some(bin) = missing_search_binary(&output) {
+        let note = match bin {
+            "rg" => {
+                "CodeGraph: `rg` is not installed in this environment. \
+             For literal text use codegraph_search_symbol({\"query\":\"<name>\"}), \
+             or `command grep -rFn <pattern> <files>` (the hook normalizes `rg` to that). \
+             For regex use codegraph_context({\"query\":\"<question>\"}) or \
+             `command grep -rEn <pattern> <files>`; rg and grep regex differ, \
+             so do not reuse an rg pattern verbatim."
+            }
+            "fd" => {
+                "CodeGraph: `fd` is not installed in this environment. \
+             Use codegraph_graphcode_files({\"path\":\"<dir>\"}), or \
+             `command find <dir> -name <name>`."
+            }
+            "ag" => {
+                "CodeGraph: `ag` is not installed in this environment. \
+             Use codegraph_search_symbol({\"query\":\"<name>\"}), or \
+             `command grep -rn <pattern> <files>`."
+            }
+            _ => {
+                "CodeGraph: a search tool is not installed in this environment. \
+             Prefer codegraph_search_symbol or codegraph_context."
+            }
+        };
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": note,
+            }
+        });
+        println!("{out}");
+        return Ok(());
+    }
     if output.is_empty() {
+        // A search that found nothing is routine. An empty result from a search
+        // that should have found something is an environment failure, and
+        // recording it keeps those runs out of the hook's cost numbers.
+        if codegraph_hook::decide::is_grep_command(&payload) {
+            codegraph_hook::decide::log_skipped(&root, &payload, "", "empty_result");
+        }
+        return Ok(());
+    }
+
+    // A short shell search answers itself; deciding that here keeps the index
+    // out of the hook process entirely.
+    if let Some(reason) = codegraph_hook::decide::prescreen_skip(&root, &payload, &output) {
+        if explain {
+            eprintln!("codegraph hook: skipping enrichment ({reason})");
+        }
+        codegraph_hook::decide::log_skipped(&root, &payload, &output, reason);
         return Ok(());
     }
     if explain {
@@ -2067,14 +2128,26 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         );
     }
 
-    // Never enrich from a stale index: the hook falls back to the real output.
-    if !codegraph_hook::stamp::is_fresh(&root) {
-        if explain {
-            eprintln!(
-                "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
-            );
+    // Enrich from a usable index only. A stamp that cannot be read at all means
+    // no file can be trusted; individual changed files are passed down so their
+    // hits are skipped while unchanged files keep their blocks.
+    let stale = match codegraph_hook::stamp::stale_files(&root) {
+        Some(set) => set,
+        None => {
+            if explain {
+                eprintln!(
+                    "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
+                );
+            }
+            codegraph_hook::decide::log_skipped(&root, &payload, &output, "stale_index");
+            return Ok(());
         }
-        return Ok(());
+    };
+    if explain && !stale.is_empty() {
+        eprintln!(
+            "codegraph hook: {} file(s) changed since indexing — their hits stay unenriched",
+            stale.len()
+        );
     }
 
     let api = match open_graph_api(&root).await {
@@ -2087,10 +2160,11 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         }
     };
 
-    let enrichment =
-        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output).await {
-            Ok(Some(e)) => e,
-            Ok(None) => return Ok(()),
+    let outcome =
+        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output, &stale)
+            .await
+        {
+            Ok(outcome) => outcome,
             Err(e) => {
                 if explain {
                     eprintln!("codegraph hook: enrichment failed: {e}");
@@ -2099,72 +2173,197 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
             }
         };
 
-    if explain {
-        for line in &enrichment.explain {
-            eprintln!("{line}");
-        }
-    }
-    let Some(block) = enrichment.block.filter(|b| !b.is_empty()).or_else(|| {
-        enrichment
-            .json
-            .as_ref()
-            .and_then(|j| serde_json::to_string(j).ok())
-    }) else {
+    let Some(outcome) = outcome else {
         return Ok(());
     };
 
-    // Oversized results arrive as a plain string and cannot be echoed back;
-    // fall back to additionalContext in that case.
-    let truncated = result
-        .as_object()
-        .map(|m| {
-            m.get("toolResultTruncated")
-                .or_else(|| m.get("tool_response_truncated"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-
-    // On Grok, a `read_file`/`Read` result is an object whose schema Grok
-    // validates against. Appending the enrichment block to any of its fields
-    // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
-    // never reaches the model. Send the block as `additionalContext` instead,
-    // which Grok accepts regardless of tool shape.
-    let grok_read = agent.eq_ignore_ascii_case("grok")
-        && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
-
-    if !truncated && grok_read {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": block,
+    match outcome {
+        codegraph_hook::Outcome::Pass => Ok(()),
+        codegraph_hook::Outcome::Enrich { block } => {
+            if explain {
+                eprintln!("codegraph hook: enrich block ({} bytes)", block.len());
             }
-        });
-        println!("{out}");
-        return Ok(());
+            if block.is_empty() {
+                return Ok(());
+            }
+            // Oversized results arrive as a plain string and cannot be echoed back;
+            // fall back to additionalContext in that case.
+            let truncated = result
+                .as_object()
+                .map(|m| {
+                    m.get("toolResultTruncated")
+                        .or_else(|| m.get("tool_response_truncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            // On Grok, a `read_file`/`Read` result is an object whose schema Grok
+            // validates against. Appending the enrichment block to any of its fields
+            // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
+            // never reaches the model. Send the block as `additionalContext` instead,
+            // which Grok accepts regardless of tool shape.
+            let grok_read = agent.eq_ignore_ascii_case("grok")
+                && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
+
+            if !truncated && grok_read {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                println!("{out}");
+                return Ok(());
+            }
+
+            // Prefer appending to the model-facing text in the result itself; fall
+            // back to additionalContext when the shape is unknown or truncated.
+            let mut updated = result.clone();
+            if !truncated && append_text(&mut updated, &block) {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedToolOutput": updated,
+                    }
+                });
+                println!("{out}");
+            } else {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
+        codegraph_hook::Outcome::Hijack { text, orig_bytes } => {
+            if explain {
+                eprintln!(
+                    "codegraph hook: hijack output ({orig_bytes} bytes -> {} bytes)",
+                    text.len()
+                );
+            }
+            let truncated = result
+                .as_object()
+                .map(|m| {
+                    m.get("toolResultTruncated")
+                        .or_else(|| m.get("tool_response_truncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            // Hijack is only meaningful when we can actually replace the model-facing
+            // text. If we cannot echo back (truncated or unknown shape), fall back to
+            // enrichment so nothing disappears silently — and record that hijack failed.
+            if truncated {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": "CodeGraph hijack failed: result truncated, showing full output.",
+                    }
+                });
+                println!("{out}");
+                return Ok(());
+            }
+
+            if replace_text(&mut result, &text) {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedToolOutput": result,
+                    }
+                });
+                println!("{out}");
+            } else {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": format!("CodeGraph replaced {orig_bytes} bytes of output; shape could not be echoed. Full text: rg -F <pattern> <files>"),
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
     }
+}
 
-    // Prefer appending to the model-facing text in the result itself; fall
-    // back to additionalContext when the shape is unknown or truncated.
-    let mut updated = result.clone();
-    if !truncated && append_text(&mut updated, &block) {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedToolOutput": updated,
+/// Rewrite the model-facing text inside `result` with `text`.
+///
+/// Walks the same text-holding fields as [`append_text`] so the replacement
+/// lands where the model actually reads it. Returns false when no suitable
+/// field exists.
+fn replace_text(value: &mut Value, text: &str) -> bool {
+    match value {
+        Value::String(s) => {
+            *s = text.to_string();
+            true
+        }
+        Value::Array(items) => items.iter_mut().any(|v| replace_text(v, text)),
+        Value::Object(map) => {
+            const KEYS: &[&str] = &[
+                "output_for_prompt",
+                "stdout",
+                "output",
+                "content",
+                "text",
+                "result",
+            ];
+            for key in KEYS {
+                if let Some(v) = map.get_mut(*key) {
+                    if replace_text(v, text) {
+                        return true;
+                    }
+                }
             }
-        });
-        println!("{out}");
-    } else {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": block,
+            for v in map.values_mut() {
+                if replace_text(v, text) {
+                    return true;
+                }
             }
-        });
-        println!("{out}");
+            false
+        }
+        _ => false,
     }
-    Ok(())
+}
+
+/// Search binary a shell could not find, when the error output names one.
+///
+/// Matches the shells' own wording (`zsh: command not found: rg`,
+/// `bash: rg: command not found`, `/bin/sh: 1: rg: not found`) rather than a
+/// bare "not found", which would also match ordinary file paths.
+fn missing_search_binary(output: &str) -> Option<&'static str> {
+    const BINS: [&str; 3] = ["rg", "fd", "ag"];
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let lower = lower.trim_start();
+        // Only shell diagnostics count. Prose that quotes the wording (docs,
+        // tests, a hook's own notes) must not trigger a note about the run.
+        let shell_diag = lower.starts_with("zsh:")
+            || lower.starts_with("bash:")
+            || lower.starts_with("sh:")
+            || lower.starts_with("/bin/sh:")
+            || lower.starts_with("/bin/zsh:")
+            || lower.starts_with("command not found");
+        if !shell_diag {
+            continue;
+        }
+        for bin in BINS {
+            if (lower.contains("command not found")
+                && (lower.ends_with(bin) || lower.contains(&format!(": {bin}: command not found"))))
+                || lower.contains(&format!("{bin}: not found"))
+                || lower.contains(&format!("not found: {bin}"))
+                || (lower.contains(bin) && lower.contains("no such file"))
+            {
+                return Some(bin);
+            }
+        }
+    }
+    None
 }
 
 /// True when `payload` names the given tool (Grok camelCase and Claude
@@ -2173,10 +2372,13 @@ fn tool_name_is(payload: &codegraph_hook::HookPayload, name: &str) -> bool {
     payload.tool_name.eq_ignore_ascii_case(name)
 }
 
-/// Best-effort parse of an ISO-ish ts (ms since epoch prefix) to unix seconds.
-fn parse_yyyymmdd_ts(ts: &str, cutoff: u64) -> bool {
-    let secs: u64 = ts.trim_end_matches('Z').parse().unwrap_or(0);
-    secs >= cutoff / 1000
+/// Best-effort check that an event timestamp is inside the window.
+fn within_since(ts: &str, cutoff_secs: u64) -> bool {
+    match codegraph_hook::telemetry::parse_iso8601(ts) {
+        Some(secs) => secs >= cutoff_secs,
+        // Unparseable timestamp: keep the event rather than silently dropping it.
+        None => true,
+    }
 }
 
 /// Parse a human size like "64MB", "1GB", "500k".
@@ -2238,7 +2440,9 @@ async fn cmd_telemetry_report(root: &Utf8Path, since: u64, _by: &str, format: &s
                 continue;
             }
             let ts = ev.get("ts").and_then(Value::as_str).unwrap_or("");
-            let _ = parse_yyyymmdd_ts(ts, cutoff);
+            if !within_since(ts, cutoff) {
+                continue;
+            }
             let decision = ev.get("decision").and_then(Value::as_object);
             let level = decision
                 .and_then(|d| d.get("level").and_then(Value::as_str))
@@ -2404,18 +2608,157 @@ async fn cmd_telemetry(root: &Utf8Path, command: TelemetryCmd) -> Result<()> {
     }
 }
 
-/// `codegraph intel train`: placeholder (P2).
+/// `codegraph intel train`: read telemetry JSONL, join decisions to outcomes
+/// by run/episode, fit online logistic regression per action, write champion.
 async fn cmd_intel_train(dir: Utf8PathBuf, out: Utf8PathBuf) -> Result<()> {
-    let _ = dir;
+    let telemetry_dir = dir.join("telemetry");
+    if !telemetry_dir.exists() {
+        bail!("no telemetry directory at {telemetry_dir}");
+    }
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    for entry in std::fs::read_dir(&telemetry_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "jsonl" {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path)?.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                events.push(v);
+            }
+        }
+    }
+
+    if events.is_empty() {
+        bail!("no telemetry events found in {telemetry_dir}");
+    }
+
+    // Collect outcomes keyed by (run_id, episode_id).
+    let mut outcomes: HashMap<(String, u64), serde_json::Value> = HashMap::new();
+    for ev in &events {
+        let payload = match ev.get("payload") {
+            Some(p) => p,
+            None => continue,
+        };
+        if payload.get("event").and_then(Value::as_str) != Some("episode_outcome") {
+            continue;
+        }
+        let eo = match payload.get("episode_outcome") {
+            Some(e) => e,
+            None => continue,
+        };
+        let run = match eo.get("run").and_then(Value::as_object) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+        outcomes.insert((run_id, episode_id), eo.clone());
+    }
+
+    let mut samples: Vec<(Vec<f64>, u32, f64)> = Vec::new();
+    let sigmoid = |z: f64| 1.0 / (1.0 + (-z).exp());
+
+    for ev in &events {
+        let payload = match ev.get("payload") {
+            Some(p) => p,
+            None => continue,
+        };
+        if payload.get("event").and_then(Value::as_str) != Some("enrichment_decision") {
+            continue;
+        }
+        let ed = match payload.get("enrichment_decision") {
+            Some(e) => e.clone(),
+            None => continue,
+        };
+        let run = match ed.get("run").and_then(Value::as_object) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let decision = match ed.get("decision").and_then(Value::as_object) {
+            Some(d) => d.clone(),
+            None => continue,
+        };
+        let features = match ed.get("features").and_then(Value::as_array) {
+            Some(f) => f.clone(),
+            None => continue,
+        };
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+        let level = decision
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("L1");
+        let action: u32 = match level {
+            "L0" => 0,
+            "L1" => 1,
+            "L2" => 2,
+            _ => 1,
+        };
+        let feats: Vec<f64> = features.iter().filter_map(|v| v.as_f64()).collect();
+        if feats.len() != 44 {
+            continue;
+        }
+        let reward = outcomes
+            .get(&(run_id.clone(), episode_id))
+            .and_then(|eo| eo.get("verify").and_then(Value::as_object))
+            .and_then(|v| v.get("tests_passed").and_then(Value::as_bool))
+            .map(|ok| if ok { 1.0 } else { 0.0 })
+            .unwrap_or(0.5);
+        samples.push((feats, action, reward));
+    }
+
+    if samples.is_empty() {
+        bail!("no enrichment_decision samples with outcomes found");
+    }
+
+    // Online logistic regression per action, one pass over samples.
+    let mut weights: HashMap<u32, Vec<f64>> = HashMap::new();
+    let lr = 0.05;
+    for action in 0..=2u32 {
+        weights.insert(action, vec![0.0; 44]);
+    }
+    for (feats, action, reward) in &samples {
+        let w = weights.get_mut(action).unwrap();
+        let z: f64 = w.iter().zip(feats.iter()).map(|(wi, fi)| wi * fi).sum();
+        let p = sigmoid(z);
+        let grad = (reward - p) * lr;
+        for (wi, fi) in w.iter_mut().zip(feats.iter()) {
+            *wi += grad * fi;
+        }
+    }
+
+    let holdout_cost = None;
+    let champion = Champion {
+        version: "rules-0".to_string(),
+        trained_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        weights,
+        holdout_cost_per_success: holdout_cost,
+        episodes: samples.len() as u64,
+    };
+
     let out_parent = out.parent().unwrap_or(&out).to_path_buf();
-    let _ = std::fs::create_dir_all(&out_parent);
-    println!("intel train: not yet implemented (P2); writes champion placeholder");
-    std::fs::write(&out, r#"{"version":"rules-0","trained_at":0,"holdout":{}}"#)?;
-    println!("wrote {out}");
+    std::fs::create_dir_all(&out_parent)?;
+    let text = serde_json::to_string_pretty(&champion)?;
+    std::fs::write(&out, text)?;
+    println!("intel train: {} samples, champion → {}", samples.len(), out);
     Ok(())
 }
 
-/// `codegraph intel eval`: placeholder (P2).
+/// `codegraph intel eval`: evaluate champion vs rule table on holdout.
 async fn cmd_intel_eval(champion: Utf8PathBuf, dir: Utf8PathBuf) -> Result<()> {
     let _ = (champion, dir);
     println!("intel eval: not yet implemented (P2)");

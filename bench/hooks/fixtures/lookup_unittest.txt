@@ -1,0 +1,10 @@
+Do not edit files. Do not use codegraph or any MCP tool. Answer only from grep, Read, or a shell grep/rg.
+
+I want to add a unit test for `check_closeness` in `crates/burn-tensor/src/tensor/report.rs`. To write it I need to know how the code under test reads tensor data: in this repository, method into_data in crates/burn-tensor/src/tensor/api/base.rs calls another method whose name contains try_into_data.
+
+Return only this JSON object, no markdown:
+{"callee":"<file>:<line> <function>","caller":"<file>:<line> <function>"}
+
+callee = the method into_data calls (the try_into_data one), with file path relative to the repo root, the definition line, and the function name.
+caller = the direct caller of into_data whose definition is in crates/burn-tensor/src/tensor/report.rs, same format.
+The caller matters because it shows the signature and fixtures I can reuse in the unit test.

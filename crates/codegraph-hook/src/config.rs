@@ -36,6 +36,29 @@ pub struct HooksConfig {
     pub budget_bytes: usize,
     /// Hard cap on enrichment emissions per session (0 = unlimited).
     pub max_per_session: usize,
+    /// Skip a shell `grep`/`rg` whose result is a few lines of one file: the
+    /// block repeats the line the command already printed, and answering it
+    /// costs a full index load. Default `true`.
+    pub skip_trivial_shell: bool,
+    /// Whether modules may replace the tool result instead of only appending
+    /// to it. `"enrich"` (default) appends the call-graph block; `"hijack"`
+    /// replaces the model-facing output with a compact summary when the output
+    /// is large enough; `"off"` keeps the old enrich-only behaviour.
+    pub hijack_action: String,
+    /// Minimum original output bytes before hijack is considered.
+    pub hijack_min_bytes: usize,
+    /// Maximum replacement text bytes.
+    pub hijack_max_bytes: usize,
+    /// Number of excerpt lines to keep in a hijack replacement.
+    pub hijack_excerpt_lines: usize,
+    /// Max symbols listed in a hijack replacement.
+    pub hijack_max_symbols: usize,
+    /// Hard cap on an `enrich` block (bytes). 0 = unlimited. A block that
+    /// exceeds it is cut at a line boundary with a pointer to the query tools.
+    pub max_block_bytes: usize,
+    /// Rewrite a plain `rg` invocation to `grep -rn` when ripgrep is not
+    /// installed. Unsupported rg flags are left untouched.
+    pub rewrite_rg: bool,
 }
 
 /// Telemetry settings.
@@ -69,6 +92,8 @@ pub struct IntelConfig {
     pub epsilon_cap_per_session: u32,
     pub explore_window: String,
     pub p_min: f64,
+    /// State estimation model: "fsm" (heuristic, default) or "hmm".
+    pub state_model: String,
 }
 
 impl HooksConfig {
@@ -80,10 +105,18 @@ impl HooksConfig {
                 max_matches: 200,
                 lint_on_stop: false,
                 protect_lint_config: true,
-                mode: "full".to_string(),
+                mode: "adaptive".to_string(),
                 shadow: true,
-                budget_bytes: 0,
+                budget_bytes: 800,
                 max_per_session: 0,
+                skip_trivial_shell: true,
+                hijack_action: "module".to_string(),
+                hijack_min_bytes: 4000,
+                hijack_max_bytes: 2000,
+                hijack_excerpt_lines: 10,
+                hijack_max_symbols: 12,
+                max_block_bytes: 0,
+                rewrite_rg: false,
             };
         };
         parse_hooks(&value).unwrap_or(Self {
@@ -92,10 +125,18 @@ impl HooksConfig {
             max_matches: 200,
             lint_on_stop: false,
             protect_lint_config: true,
-            mode: "full".to_string(),
+            mode: "adaptive".to_string(),
             shadow: true,
-            budget_bytes: 0,
+            budget_bytes: 800,
             max_per_session: 0,
+            skip_trivial_shell: true,
+            hijack_action: "module".to_string(),
+            hijack_min_bytes: 4000,
+            hijack_max_bytes: 2000,
+            hijack_excerpt_lines: 10,
+            hijack_max_symbols: 12,
+            max_block_bytes: 0,
+            rewrite_rg: false,
         })
     }
 }
@@ -180,7 +221,7 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
         mode: table
             .get("mode")
             .and_then(|v| v.as_str())
-            .unwrap_or("full")
+            .unwrap_or("adaptive")
             .to_string(),
         shadow: table
             .get("shadow")
@@ -189,13 +230,51 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
         budget_bytes: table
             .get("budget_bytes")
             .and_then(|v| v.as_integer())
-            .unwrap_or(0)
+            .unwrap_or(800)
             .max(0) as usize,
         max_per_session: table
             .get("max_per_session")
             .and_then(|v| v.as_integer())
             .unwrap_or(0)
             .max(0) as usize,
+        skip_trivial_shell: table
+            .get("skip_trivial_shell")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        hijack_action: table
+            .get("hijack_action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("module")
+            .to_string(),
+        hijack_min_bytes: table
+            .get("hijack_min_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(4000)
+            .max(0) as usize,
+        hijack_max_bytes: table
+            .get("hijack_max_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(2000)
+            .max(0) as usize,
+        hijack_excerpt_lines: table
+            .get("hijack_excerpt_lines")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(10)
+            .max(0) as usize,
+        hijack_max_symbols: table
+            .get("hijack_max_symbols")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(12)
+            .max(1) as usize,
+        max_block_bytes: table
+            .get("max_block_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0)
+            .max(0) as usize,
+        rewrite_rg: table
+            .get("rewrite_rg")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     })
 }
 
@@ -267,6 +346,11 @@ pub fn load_intel(root: &Utf8PathBuf) -> IntelConfig {
         .unwrap_or("adjacent")
         .to_string();
     cfg.p_min = table.get("p_min").and_then(|v| v.as_float()).unwrap_or(0.9);
+    cfg.state_model = table
+        .get("state_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fsm")
+        .to_string();
     cfg
 }
 
@@ -309,6 +393,11 @@ mod tests {
         assert!(hooks.enabled);
         assert_eq!(hooks.freshness, "strict");
         assert_eq!(hooks.max_matches, 200);
+        assert_eq!(hooks.mode, "adaptive");
+        assert_eq!(hooks.hijack_action, "module");
+        assert_eq!(hooks.hijack_max_symbols, 12);
+        assert_eq!(hooks.max_block_bytes, 0);
+        assert!(!hooks.rewrite_rg);
         assert!(!hooks.lint_on_stop);
         let modules = default_modules();
         assert!(modules.contains_key("grep"));
