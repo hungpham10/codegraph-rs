@@ -147,7 +147,10 @@ fn shlex_split(s: &str) -> Vec<String> {
             continue;
         }
         match ch {
-            '\\' => {
+            // Inside single quotes the shell treats a backslash literally, so
+            // `'\d+'` must keep its backslash; only outside (or in double
+            // quotes, where the next char decides) is it an escape.
+            '\\' if !in_single => {
                 backslash = true;
                 i += 1;
                 continue;
@@ -673,6 +676,25 @@ mod tests {
             LexedCommand::Command(c) => {
                 assert_eq!(c.argv, vec!["grep", "-rn", "foo", "src/"]);
                 assert_eq!(program_of(&c.argv), Some("grep".to_string()));
+            }
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lex_keeps_backslash_inside_single_quotes() {
+        // POSIX: backslash is literal inside single quotes. Dropping it turns
+        // `\d+` into `d+`, a different regex that matches silently wrong.
+        match lex("grep -n '\\d+' file.rs").unwrap() {
+            LexedCommand::Command(c) => {
+                assert_eq!(c.argv, vec!["grep", "-n", "\\d+", "file.rs"]);
+            }
+            other => panic!("expected Command, got {other:?}"),
+        }
+        // Outside quotes the shell does consume the backslash.
+        match lex("grep -n \\d+ file.rs").unwrap() {
+            LexedCommand::Command(c) => {
+                assert_eq!(c.argv, vec!["grep", "-n", "d+", "file.rs"]);
             }
             other => panic!("expected Command, got {other:?}"),
         }

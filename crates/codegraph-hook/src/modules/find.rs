@@ -63,6 +63,10 @@ impl ToolModule for FindModule {
         "find"
     }
 
+    fn action(&self) -> &str {
+        &self.action
+    }
+
     fn matches(&self, inv: &ToolInvocation) -> bool {
         inv.surface == crate::envelope::Surface::Shell
             && program_of(&inv.argv)

@@ -128,3 +128,99 @@ async fn callers_timeout_resume_dispatch() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn file_symbols_returns_a_map_and_errors_on_unindexed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(dir.path()).unwrap();
+    let dsn = format!("sqlite://{}", root.join("index.db"));
+    let a = SYMBOL_BASE;
+    let b = a + 1;
+    let symbol = |id, name: &str, kind: SymbolKind, line: u32, end_line: u32| Symbol {
+        id,
+        name: name.into(),
+        kind,
+        scope: ScopeLevel::Global,
+        scope_id: 0,
+        type_ref: 0,
+        type_name: None,
+        file: "a.rs".into(),
+        line,
+        end_line,
+        signature: None,
+        doc: None,
+        annotations: vec![],
+        language: "rust".into(),
+        impl_trait: None,
+        sig_key: None,
+        module_path: None,
+    };
+    let mut idx = GraphIndex::open(&dsn).await.unwrap();
+    idx.ingest(
+        &[ParseResult {
+            path: "a.rs".into(),
+            language: "rust".into(),
+            bytes: 120,
+            lines: 40,
+            symbols: vec![
+                symbol(a, "Widget", SymbolKind::Class, 1, 40),
+                symbol(b, "render", SymbolKind::Method, 10, 20),
+            ],
+            chains: HashMap::new(),
+            calls: vec![],
+            fn_ptr_assigns: Vec::new(),
+            file_deps: None,
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    drop(idx);
+
+    let api = GraphApi::new_with_index(Arc::new(SharedGraphIndex::open(Some(dsn)).await.unwrap()));
+    let out = dispatch_with_api(
+        &api,
+        root,
+        DetailLevel::Medium,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_file_symbols",
+        json!({"file": "a.rs"}),
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["file"], "a.rs");
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["truncated"], false);
+    assert_eq!(v["symbols"].as_array().unwrap().len(), 2);
+
+    let limited = dispatch_with_api(
+        &api,
+        root,
+        DetailLevel::Medium,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_file_symbols",
+        json!({"file": "a.rs", "limit": 1}),
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&limited).unwrap();
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["truncated"], true);
+
+    let err = dispatch_with_api(
+        &api,
+        root,
+        DetailLevel::Medium,
+        OutputStyle::Minimal,
+        false,
+        "codegraph_file_symbols",
+        json!({"file": "missing.rs"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not indexed"), "{err}");
+}

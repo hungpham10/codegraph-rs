@@ -1,0 +1,24 @@
+{
+  "text": "I'll search for the relevant methods directly.\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b303-45b1-7051-94e2-c8d207688aeb",
+  "requestId": "4cd7afbf-10eb-4add-8af3-7387e2d1e916",
+  "usage": {
+    "input_tokens": 15754,
+    "cache_read_input_tokens": 17408,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 516,
+    "reasoning_tokens": 168,
+    "total_tokens": 33678
+  },
+  "num_turns": 3,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 15754,
+      "outputTokens": 516,
+      "cacheReadInputTokens": 17408,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 3
+    }
+  }
+}

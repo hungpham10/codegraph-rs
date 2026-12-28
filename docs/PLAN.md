@@ -10,10 +10,11 @@ when behavior changes, update the spec with it.
 |---|---|---|
 | [codegraph.md](codegraph.md) | Agents | Usage guide **embedded into the binary** as MCP server instructions: session binding, tool selection by intent, timeout/resume, response formats, sandbox/diff contracts |
 | [configuration.md](configuration.md) | Users / ops | `.codegraph/config.toml` reference: languages, `[[effect_rules]]` + defaults, storage backends & sharding, `[sandbox]`, `[embedding]`, ignore files, CLI flags, watcher |
-| [mcp.md](mcp.md) | Users / ops | Running the MCP server (stdio + Streamable HTTP), client configuration per agent, the 27-tool catalog, common arguments, token conventions |
+| [mcp.md](mcp.md) | Users / ops | Running the MCP server (stdio + Streamable HTTP), client configuration per agent, the 39-tool catalog, common arguments, token conventions |
 | [sandbox.md](sandbox.md) | Users / agents | Behavior sandbox: `[sandbox]` config, the Rhai mock contract with examples, run semantics, `codegraph_sandbox` / `codegraph_diff_simulate` / `codegraph_origin_simulate` |
 | [codegraph-lint.md](codegraph-lint.md) | Users / agents | The `codegraph lint` team-convention linter: `.codegraph/policy.toml` schema, rules, CLI, agent workflow |
 | [benchmarks/storage-perf.md](benchmarks/storage-perf.md) | Devs | Storage benchmark snapshot (in-memory vs sqlite vs lmdb) |
+| [benchmarks/hook-ab.md](benchmarks/hook-ab.md) | Devs | Hook A/B benchmark: scenarios, harness rules (stamp sync, hidden mutation), measured results, limits |
 | [specs/](specs/) | Devs | Per-component design specs, kept in sync with the code |
 
 ## Specs

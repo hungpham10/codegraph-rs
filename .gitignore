@@ -76,3 +76,5 @@ build/
 .github/benches/repos/checkout/
 .github/benches/repos/list.txt
 .zcode/
+# Hook benchmark raw outputs (reproducible; see bench/hooks/README.md)
+/bench/hooks/results/

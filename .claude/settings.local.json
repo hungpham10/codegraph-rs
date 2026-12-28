@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -x '/Users/hungpham/.local/bin//codegraph' ]; then exec '/Users/hungpham/.local/bin//codegraph' hook --agent claude; fi; exec codegraph hook --agent claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -x '/Users/hungpham/.local/bin//codegraph' ]; then exec '/Users/hungpham/.local/bin//codegraph' hook --agent claude; fi; exec codegraph hook --agent claude",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/lint-stop.sh",
+            "timeout": 120
+          }
+        ]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -x '/Users/hungpham/Desktop/Workspace/codegraph-rs/target/debug/codegraph' ]; then exec '/Users/hungpham/Desktop/Workspace/codegraph-rs/target/debug/codegraph' hook --agent claude; fi; exec codegraph hook --agent claude",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

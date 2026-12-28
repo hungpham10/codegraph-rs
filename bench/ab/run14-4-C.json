@@ -1,0 +1,24 @@
+{
+  "text": "I'll search for the relevant definitions.\n\n\n\n\n\n\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b4ab-4886-72d1-944b-185073835bbe",
+  "requestId": "548f6b59-a499-466c-abee-5339bd9ef26e",
+  "usage": {
+    "input_tokens": 20850,
+    "cache_read_input_tokens": 52224,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 806,
+    "reasoning_tokens": 117,
+    "total_tokens": 73880
+  },
+  "num_turns": 6,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 20850,
+      "outputTokens": 806,
+      "cacheReadInputTokens": 52224,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 6
+    }
+  }
+}

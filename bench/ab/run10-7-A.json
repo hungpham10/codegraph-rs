@@ -1,0 +1,24 @@
+{
+  "text": "I'll trace the call chain with grep and file reads.\n\n\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b304-169c-7a33-b447-a9a16a02c2fe",
+  "requestId": "c8c2e01d-4786-413d-b27e-59c260023c95",
+  "usage": {
+    "input_tokens": 21039,
+    "cache_read_input_tokens": 24576,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 615,
+    "reasoning_tokens": 195,
+    "total_tokens": 46230
+  },
+  "num_turns": 4,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 21039,
+      "outputTokens": 615,
+      "cacheReadInputTokens": 24576,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 4
+    }
+  }
+}
