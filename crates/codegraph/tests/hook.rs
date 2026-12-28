@@ -697,8 +697,10 @@ fn posttooluse_adaptive_shadow_emits_full_and_logs() {
     for cand in &candidates {
         // candidate 1: cand/.codegraph/telemetry
         // candidate 2: cand/.codegraph/.codegraph/telemetry (legacy double join)
-        for tr in [cand.join(".codegraph").join("telemetry"),
-                   cand.join(".codegraph").join(".codegraph").join("telemetry")] {
+        for tr in [
+            cand.join(".codegraph").join("telemetry"),
+            cand.join(".codegraph").join(".codegraph").join("telemetry"),
+        ] {
             if let Ok(entries) = std::fs::read_dir(&tr) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
@@ -717,7 +719,10 @@ fn posttooluse_adaptive_shadow_emits_full_and_logs() {
             }
         }
     }
-    assert!(found, "shadow should log enrichment_decision under .codegraph/telemetry");
+    assert!(
+        found,
+        "shadow should log enrichment_decision under .codegraph/telemetry"
+    );
 }
 
 #[test]
@@ -778,4 +783,3 @@ fn posttooluse_off_passes_through() {
         "mode off should pass through"
     );
 }
-

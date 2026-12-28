@@ -227,8 +227,9 @@ pub async fn decide_posttooluse(
 
     // Build telemetry event (always, even when we skip enrich).
     if telemetry_cfg.enabled {
-        let sink: Box<dyn crate::telemetry::Sink> =
-            Box::new(crate::telemetry::FileSink::new(root.join(&telemetry_cfg.dir)));
+        let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
+            root.join(&telemetry_cfg.dir),
+        ));
         let telemetry = Telemetry::new(sink);
         let repo_hash = Some(crate::features::sha256_hex(root.to_string().as_ref()));
         let run = RunRef {
@@ -470,7 +471,10 @@ async fn emit_evidence(
     let evidence_str = serde_json::to_string(&evidence)?;
     let truncated = budget_bytes > 0 && evidence_str.len() > budget_bytes;
     let block = if truncated {
-        format!("\n-- codegraph enrichment --\n{}", &evidence_str[..budget_bytes])
+        format!(
+            "\n-- codegraph enrichment --\n{}",
+            &evidence_str[..budget_bytes]
+        )
     } else {
         format!("\n-- codegraph enrichment --\n{}", evidence_str)
     };
