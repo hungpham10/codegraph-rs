@@ -12,9 +12,13 @@ use codegraph_lint::policy;
 use codegraph_lint::rhai::RhaiRuleLib;
 use codegraph_mcp::CodegraphServer;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use codegraph_hook::intel::Champion;
 
 #[cfg(feature = "fastembed")]
 use codegraph_graph::warm_model_cache;
@@ -120,6 +124,18 @@ enum Cmd {
         /// Print the decision/enrichment trace to stderr.
         #[arg(long, default_value_t = false)]
         explain: bool,
+    },
+    /// Telemetry for the adaptive hook: report on logged events, join harness
+    /// usage to episodes, prune old files, or export to Parquet.
+    Telemetry {
+        #[command(subcommand)]
+        command: TelemetryCmd,
+    },
+    /// Adaptive intelligence engine: train/eval/promote/rollback/status the
+    /// rule-based router. Runs offline on JSONL telemetry.
+    Intel {
+        #[command(subcommand)]
+        command: IntelCmd,
     },
     /// Diagnose the environment: OS, codegraph version, whether the workspace is
     /// initialized, index stats, and external tools (git/tar) on PATH.
@@ -1238,6 +1254,85 @@ impl OutputFormat {
     }
 }
 
+/// `codegraph telemetry <subcommand>`.
+#[derive(Subcommand, Debug)]
+enum TelemetryCmd {
+    /// Summarize logged telemetry events (emit/skip, L0/L1/L2 distribution,
+    /// bytes, skip reasons, hook p50/p95).
+    Report {
+        /// Only look at files newer than this many days.
+        #[arg(long, default_value_t = 7)]
+        since: u64,
+        /// Group by: task | tool | level.
+        #[arg(long, default_value = "level")]
+        by: String,
+        /// Output format: table | json.
+        #[arg(long, default_value = "table")]
+        format: String,
+    },
+    /// Read harness usage (`usage.json` / transcript JSONL) and append
+    /// `episode_usage` events keyed by episode id.
+    Join {
+        /// Session id (Grok sessionId / harness CODEGRAPH_RUN_ID); empty = all.
+        #[arg(long, default_value = "")]
+        session: String,
+        /// All telemetry directories under this root (default: cwd).
+        #[arg(long)]
+        root: Option<Utf8PathBuf>,
+    },
+    /// Prune telemetry files older than `--keep-days` or larger than cap.
+    Prune {
+        /// Keep files from the last N days.
+        #[arg(long, default_value_t = 14)]
+        keep_days: u64,
+        /// Cap total telemetry bytes.
+        #[arg(long, default_value = "64MB")]
+        max_bytes: String,
+    },
+    /// Export telemetry JSONL to Parquet (needs `parquet` feature; otherwise
+    /// writes a JSONL copy).
+    Export {
+        /// Output format: parquet | jsonl.
+        #[arg(long, default_value = "jsonl")]
+        format: String,
+        /// Output path.
+        #[arg(long, default_value = ".codegraph/telemetry/export")]
+        out: Utf8PathBuf,
+    },
+}
+
+/// `codegraph intel <subcommand>`.
+#[derive(Subcommand, Debug)]
+enum IntelCmd {
+    /// Train the offline utility model from telemetry JSONL.
+    Train {
+        /// Input telemetry directory (default: .codegraph/telemetry).
+        #[arg(long, default_value = ".codegraph/telemetry")]
+        dir: Utf8PathBuf,
+        /// Output champion path (default: .codegraph/intel/champion.json).
+        #[arg(long, default_value = ".codegraph/intel/champion.json")]
+        out: Utf8PathBuf,
+    },
+    /// Evaluate a champion against holdout (by repository).
+    Eval {
+        /// Champion path.
+        #[arg(long, default_value = ".codegraph/intel/champion.json")]
+        champion: Utf8PathBuf,
+        /// Holdout telemetry directory.
+        #[arg(long, default_value = ".codegraph/telemetry")]
+        dir: Utf8PathBuf,
+    },
+    /// Promote a candidate to champion (atomic write, local-only).
+    Promote {
+        /// Candidate champion JSON path.
+        candidate: Utf8PathBuf,
+    },
+    /// Roll back champion to the bundled rule policy.
+    Rollback,
+    /// Print champion version, train time, and holdout metric.
+    Status,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1295,6 +1390,8 @@ async fn main() -> Result<()> {
         } => cmd_install(&root, &target, global, no_skills),
         Cmd::Uninstall { target, global } => cmd_uninstall(&root, &target, global),
         Cmd::Hook { agent, explain } => cmd_hook(&root, &agent, explain).await,
+        Cmd::Telemetry { command } => cmd_telemetry(&root, command).await,
+        Cmd::Intel { command } => cmd_intel(&root, command).await,
 
         #[cfg(feature = "fastembed")]
         Cmd::Embed { model, cache_dir } => cmd_embed(&model, cache_dir.as_deref()).await,
@@ -1443,13 +1540,19 @@ async fn cmd_init(
 
     if !no_hooks {
         let binary = current_exe_path().unwrap_or_else(|_| Utf8PathBuf::from("codegraph"));
-        match codegraph_installer::hooks::install(root, &binary) {
+        match codegraph_installer::hooks::install_with_home(
+            root,
+            &binary,
+            std::env::home_dir().as_deref(),
+            agent,
+        ) {
             Ok(paths) if !paths.is_empty() => {
                 for path in paths {
                     eprintln!("hook config → {path}");
                 }
                 eprintln!(
-                    "• hooks run `codegraph hook`; trust the project in Claude Code / Grok to activate them"
+                    "• hooks run `codegraph hook --agent {}`; trust the project in Claude Code / Grok to activate them",
+                    agent.unwrap_or("claude")
                 );
             }
             Ok(_) if codegraph_installer::hooks::is_installed(root) => {
@@ -1956,11 +2059,64 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         let _ = record_session_edit(&root, session_id, &file);
     }
 
-    let Some(result) = payload.tool_result.clone() else {
+    let Some(mut result) = payload.tool_result.clone() else {
         return Ok(());
     };
     let output = collect_text(&result);
+    // A missing binary costs the agent turns: it retries, then falls back to
+    // `ls`/`sed`/`wc` guessing. Point at the graph (and at `grep`, which the
+    // hook normalizes) before any index work.
+    if let Some(bin) = missing_search_binary(&output) {
+        let note = match bin {
+            "rg" => {
+                "CodeGraph: `rg` is not installed in this environment. \
+             For literal text use codegraph_search_symbol({\"query\":\"<name>\"}), \
+             or `command grep -rFn <pattern> <files>` (the hook normalizes `rg` to that). \
+             For regex use codegraph_context({\"query\":\"<question>\"}) or \
+             `command grep -rEn <pattern> <files>`; rg and grep regex differ, \
+             so do not reuse an rg pattern verbatim."
+            }
+            "fd" => {
+                "CodeGraph: `fd` is not installed in this environment. \
+             Use codegraph_graphcode_files({\"path\":\"<dir>\"}), or \
+             `command find <dir> -name <name>`."
+            }
+            "ag" => {
+                "CodeGraph: `ag` is not installed in this environment. \
+             Use codegraph_search_symbol({\"query\":\"<name>\"}), or \
+             `command grep -rn <pattern> <files>`."
+            }
+            _ => {
+                "CodeGraph: a search tool is not installed in this environment. \
+             Prefer codegraph_search_symbol or codegraph_context."
+            }
+        };
+        let out = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": note,
+            }
+        });
+        println!("{out}");
+        return Ok(());
+    }
     if output.is_empty() {
+        // A search that found nothing is routine. An empty result from a search
+        // that should have found something is an environment failure, and
+        // recording it keeps those runs out of the hook's cost numbers.
+        if codegraph_hook::decide::is_grep_command(&payload) {
+            codegraph_hook::decide::log_skipped(&root, &payload, "", "empty_result");
+        }
+        return Ok(());
+    }
+
+    // A short shell search answers itself; deciding that here keeps the index
+    // out of the hook process entirely.
+    if let Some(reason) = codegraph_hook::decide::prescreen_skip(&root, &payload, &output) {
+        if explain {
+            eprintln!("codegraph hook: skipping enrichment ({reason})");
+        }
+        codegraph_hook::decide::log_skipped(&root, &payload, &output, reason);
         return Ok(());
     }
     if explain {
@@ -1972,14 +2128,26 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         );
     }
 
-    // Never enrich from a stale index: the hook falls back to the real output.
-    if !codegraph_hook::stamp::is_fresh(&root) {
-        if explain {
-            eprintln!(
-                "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
-            );
+    // Enrich from a usable index only. A stamp that cannot be read at all means
+    // no file can be trusted; individual changed files are passed down so their
+    // hits are skipped while unchanged files keep their blocks.
+    let stale = match codegraph_hook::stamp::stale_files(&root) {
+        Some(set) => set,
+        None => {
+            if explain {
+                eprintln!(
+                    "codegraph hook: index is stale or missing index.stamp — skipping enrichment"
+                );
+            }
+            codegraph_hook::decide::log_skipped(&root, &payload, &output, "stale_index");
+            return Ok(());
         }
-        return Ok(());
+    };
+    if explain && !stale.is_empty() {
+        eprintln!(
+            "codegraph hook: {} file(s) changed since indexing — their hits stay unenriched",
+            stale.len()
+        );
     }
 
     let api = match open_graph_api(&root).await {
@@ -1992,10 +2160,11 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         }
     };
 
-    let enrichment =
-        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output).await {
-            Ok(Some(e)) => e,
-            Ok(None) => return Ok(()),
+    let outcome =
+        match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output, &stale)
+            .await
+        {
+            Ok(outcome) => outcome,
             Err(e) => {
                 if explain {
                     eprintln!("codegraph hook: enrichment failed: {e}");
@@ -2004,78 +2173,644 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
             }
         };
 
-    if explain {
-        for line in &enrichment.explain {
-            eprintln!("{line}");
-        }
-    }
-    let Some(block) = enrichment.block.filter(|b| !b.is_empty()).or_else(|| {
-        enrichment
-            .json
-            .as_ref()
-            .and_then(|j| serde_json::to_string(j).ok())
-    }) else {
+    let Some(outcome) = outcome else {
         return Ok(());
     };
 
-    // Oversized results arrive as a plain string and cannot be echoed back;
-    // fall back to additionalContext in that case.
-    let truncated = result
-        .as_object()
-        .map(|m| {
-            m.get("toolResultTruncated")
-                .or_else(|| m.get("tool_response_truncated"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-
-    // On Grok, a `read_file`/`Read` result is an object whose schema Grok
-    // validates against. Appending the enrichment block to any of its fields
-    // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
-    // never reaches the model. Send the block as `additionalContext` instead,
-    // which Grok accepts regardless of tool shape.
-    let grok_read = agent.eq_ignore_ascii_case("grok")
-        && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
-
-    if !truncated && grok_read {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": block,
+    match outcome {
+        codegraph_hook::Outcome::Pass => Ok(()),
+        codegraph_hook::Outcome::Enrich { block } => {
+            if explain {
+                eprintln!("codegraph hook: enrich block ({} bytes)", block.len());
             }
-        });
-        println!("{out}");
-        return Ok(());
+            if block.is_empty() {
+                return Ok(());
+            }
+            // Oversized results arrive as a plain string and cannot be echoed back;
+            // fall back to additionalContext in that case.
+            let truncated = result
+                .as_object()
+                .map(|m| {
+                    m.get("toolResultTruncated")
+                        .or_else(|| m.get("tool_response_truncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            // On Grok, a `read_file`/`Read` result is an object whose schema Grok
+            // validates against. Appending the enrichment block to any of its fields
+            // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
+            // never reaches the model. Send the block as `additionalContext` instead,
+            // which Grok accepts regardless of tool shape.
+            let grok_read = agent.eq_ignore_ascii_case("grok")
+                && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
+
+            if !truncated && grok_read {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                println!("{out}");
+                return Ok(());
+            }
+
+            // Prefer appending to the model-facing text in the result itself; fall
+            // back to additionalContext when the shape is unknown or truncated.
+            let mut updated = result.clone();
+            if !truncated && append_text(&mut updated, &block) {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedToolOutput": updated,
+                    }
+                });
+                println!("{out}");
+            } else {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
+        codegraph_hook::Outcome::Hijack { text, orig_bytes } => {
+            if explain {
+                eprintln!(
+                    "codegraph hook: hijack output ({orig_bytes} bytes -> {} bytes)",
+                    text.len()
+                );
+            }
+            let truncated = result
+                .as_object()
+                .map(|m| {
+                    m.get("toolResultTruncated")
+                        .or_else(|| m.get("tool_response_truncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            // Hijack is only meaningful when we can actually replace the model-facing
+            // text. If we cannot echo back (truncated or unknown shape), fall back to
+            // enrichment so nothing disappears silently — and record that hijack failed.
+            if truncated {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": "CodeGraph hijack failed: result truncated, showing full output.",
+                    }
+                });
+                println!("{out}");
+                return Ok(());
+            }
+
+            if replace_text(&mut result, &text) {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedToolOutput": result,
+                    }
+                });
+                println!("{out}");
+            } else {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": format!("CodeGraph replaced {orig_bytes} bytes of output; shape could not be echoed. Full text: rg -F <pattern> <files>"),
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
     }
+}
 
-    // Prefer appending to the model-facing text in the result itself; fall
-    // back to additionalContext when the shape is unknown or truncated.
-    let mut updated = result.clone();
-    if !truncated && append_text(&mut updated, &block) {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedToolOutput": updated,
+/// Rewrite the model-facing text inside `result` with `text`.
+///
+/// Walks the same text-holding fields as [`append_text`] so the replacement
+/// lands where the model actually reads it. Returns false when no suitable
+/// field exists.
+fn replace_text(value: &mut Value, text: &str) -> bool {
+    match value {
+        Value::String(s) => {
+            *s = text.to_string();
+            true
+        }
+        Value::Array(items) => items.iter_mut().any(|v| replace_text(v, text)),
+        Value::Object(map) => {
+            const KEYS: &[&str] = &[
+                "output_for_prompt",
+                "stdout",
+                "output",
+                "content",
+                "text",
+                "result",
+            ];
+            for key in KEYS {
+                if let Some(v) = map.get_mut(*key) {
+                    if replace_text(v, text) {
+                        return true;
+                    }
+                }
             }
-        });
-        println!("{out}");
-    } else {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": block,
+            for v in map.values_mut() {
+                if replace_text(v, text) {
+                    return true;
+                }
             }
-        });
-        println!("{out}");
+            false
+        }
+        _ => false,
     }
-    Ok(())
+}
+
+/// Search binary a shell could not find, when the error output names one.
+///
+/// Matches the shells' own wording (`zsh: command not found: rg`,
+/// `bash: rg: command not found`, `/bin/sh: 1: rg: not found`) rather than a
+/// bare "not found", which would also match ordinary file paths.
+fn missing_search_binary(output: &str) -> Option<&'static str> {
+    const BINS: [&str; 3] = ["rg", "fd", "ag"];
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let lower = lower.trim_start();
+        // Only shell diagnostics count. Prose that quotes the wording (docs,
+        // tests, a hook's own notes) must not trigger a note about the run.
+        let shell_diag = lower.starts_with("zsh:")
+            || lower.starts_with("bash:")
+            || lower.starts_with("sh:")
+            || lower.starts_with("/bin/sh:")
+            || lower.starts_with("/bin/zsh:")
+            || lower.starts_with("command not found");
+        if !shell_diag {
+            continue;
+        }
+        for bin in BINS {
+            if (lower.contains("command not found")
+                && (lower.ends_with(bin) || lower.contains(&format!(": {bin}: command not found"))))
+                || lower.contains(&format!("{bin}: not found"))
+                || lower.contains(&format!("not found: {bin}"))
+                || (lower.contains(bin) && lower.contains("no such file"))
+            {
+                return Some(bin);
+            }
+        }
+    }
+    None
 }
 
 /// True when `payload` names the given tool (Grok camelCase and Claude
 /// snake_case spellings both accepted).
 fn tool_name_is(payload: &codegraph_hook::HookPayload, name: &str) -> bool {
     payload.tool_name.eq_ignore_ascii_case(name)
+}
+
+/// Best-effort check that an event timestamp is inside the window.
+fn within_since(ts: &str, cutoff_secs: u64) -> bool {
+    match codegraph_hook::telemetry::parse_iso8601(ts) {
+        Some(secs) => secs >= cutoff_secs,
+        // Unparseable timestamp: keep the event rather than silently dropping it.
+        None => true,
+    }
+}
+
+/// Parse a human size like "64MB", "1GB", "500k".
+fn parse_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let (num, unit) = if let Some(rest) = s.strip_suffix("KB") {
+        (rest.parse::<f64>()?, 1_000)
+    } else if let Some(rest) = s.strip_suffix("MB") {
+        (rest.parse::<f64>()?, 1_000_000)
+    } else if let Some(rest) = s.strip_suffix("GB") {
+        (rest.parse::<f64>()?, 1_000_000_000)
+    } else {
+        (s.parse::<f64>()?, 1)
+    };
+    Ok((num * unit as f64) as u64)
+}
+
+/// `codegraph telemetry report`: summarize logged telemetry events.
+async fn cmd_telemetry_report(root: &Utf8Path, since: u64, _by: &str, format: &str) -> Result<()> {
+    let telemetry_dir = root.join(".codegraph").join("telemetry");
+    if !telemetry_dir.exists() {
+        println!("no telemetry directory at {telemetry_dir}");
+        return Ok(());
+    }
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() - since * 86400)
+        .unwrap_or(0);
+
+    let mut total = 0u64;
+    let mut emit = 0u64;
+    let mut skip = 0u64;
+    let mut bytes: u64 = 0;
+    let mut levels: HashMap<String, u64> = HashMap::new();
+    let mut reasons: HashMap<String, u64> = HashMap::new();
+    let mut hook_ms: Vec<u64> = Vec::new();
+
+    for entry in std::fs::read_dir(telemetry_dir.as_std_path())? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("events-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let event = ev.get("event").and_then(Value::as_str).unwrap_or("");
+            if event != "enrichment_decision" {
+                continue;
+            }
+            let ts = ev.get("ts").and_then(Value::as_str).unwrap_or("");
+            if !within_since(ts, cutoff) {
+                continue;
+            }
+            let decision = ev.get("decision").and_then(Value::as_object);
+            let level = decision
+                .and_then(|d| d.get("level").and_then(Value::as_str))
+                .unwrap_or("?");
+            let reasons_arr = decision
+                .and_then(|d| d.get("reasons").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+            let cost = ev.get("cost").and_then(Value::as_object);
+            let block_bytes = cost
+                .and_then(|c| c.get("block_bytes").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let hook_m = cost
+                .and_then(|c| c.get("hook_ms").and_then(Value::as_u64))
+                .unwrap_or(0);
+
+            total += 1;
+            if level == "L0" {
+                skip += 1;
+            } else {
+                emit += 1;
+            }
+            bytes = bytes.saturating_add(block_bytes);
+            *levels.entry(level.to_string()).or_insert(0) += 1;
+            hook_ms.push(hook_m);
+            for r in reasons_arr.iter() {
+                if let Some(s) = r.as_str() {
+                    *reasons.entry(s.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    hook_ms.sort_unstable();
+    let p50 = hook_ms.get(hook_ms.len() / 2).copied().unwrap_or(0);
+    let p95 = hook_ms
+        .get(((hook_ms.len() as f64) * 0.95) as usize)
+        .copied()
+        .unwrap_or(0);
+
+    match format {
+        "json" => {
+            let out = json!({
+                "total": total,
+                "emit": emit,
+                "skip": skip,
+                "bytes": bytes,
+                "levels": levels,
+                "reasons": reasons,
+                "hook_ms_p50": p50,
+                "hook_ms_p95": p95,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        _ => {
+            println!("telemetry report (last {since} days)");
+            println!("  total decisions: {total}");
+            println!("  emit: {emit}   skip: {skip}   bytes: {bytes}");
+            println!("  hook p50/p95 ms: {p50} / {p95}");
+            println!("  levels:");
+            for (l, c) in &levels {
+                println!("    {l}: {c}");
+            }
+            println!("  skip reasons:");
+            for (r, c) in &reasons {
+                println!("    {r}: {c}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `codegraph telemetry join`: append `episode_usage` from harness usage.
+async fn cmd_telemetry_join(root: &Utf8Path, session: &str) -> Result<()> {
+    let usage_path = root.join(".codegraph").join("sessions");
+    let _ = (session, usage_path);
+    println!("telemetry join: not yet wired to Grok usage.json (P0 stores events only)");
+    Ok(())
+}
+
+/// `codegraph telemetry prune`: remove old telemetry files.
+fn cmd_telemetry_prune(root: &Utf8Path, keep_days: u64, max_bytes: &str) -> Result<()> {
+    let telemetry_dir = root.join(".codegraph").join("telemetry");
+    if !telemetry_dir.exists() {
+        println!("no telemetry directory at {telemetry_dir}");
+        return Ok(());
+    }
+    let max = parse_size(max_bytes)?;
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() - keep_days * 86400)
+        .unwrap_or(0);
+
+    let mut removed = 0u64;
+    let mut freed = 0u64;
+    for entry in std::fs::read_dir(telemetry_dir.as_std_path())? {
+        let entry = entry?;
+        let path = entry.path();
+        let md = entry.metadata()?;
+        let age = md.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
+        let len = md.len();
+        let stale = age < cutoff || (removed == 0 && freed + len > max);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+            removed += 1;
+            freed = freed.saturating_add(len);
+        }
+    }
+    println!("pruned {removed} file(s), freed {freed} bytes");
+    Ok(())
+}
+
+/// `codegraph telemetry export`: write JSONL copy.
+async fn cmd_telemetry_export(root: &Utf8Path, format: &str, out: &Utf8Path) -> Result<()> {
+    let telemetry_dir = root.join(".codegraph").join("telemetry");
+    if !telemetry_dir.exists() {
+        println!("no telemetry directory at {telemetry_dir}");
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all(out.parent().unwrap_or(out));
+    let mut out_file = std::fs::File::create(out.as_std_path())?;
+    let mut written = 0u64;
+    for entry in std::fs::read_dir(telemetry_dir.as_std_path())? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("events-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            writeln!(out_file, "{line}")?;
+            written += 1;
+        }
+    }
+    println!("exported {written} event(s) to {out} (format {format})");
+    Ok(())
+}
+
+/// `codegraph telemetry <subcommand>` dispatcher.
+async fn cmd_telemetry(root: &Utf8Path, command: TelemetryCmd) -> Result<()> {
+    match command {
+        TelemetryCmd::Report { since, by, format } => {
+            let _ = by;
+            cmd_telemetry_report(root, since, &by, &format).await
+        }
+        TelemetryCmd::Join { session, root: r } => {
+            let target = r.unwrap_or_else(|| root.to_path_buf());
+            cmd_telemetry_join(&target, &session).await
+        }
+        TelemetryCmd::Prune {
+            keep_days,
+            max_bytes,
+        } => cmd_telemetry_prune(root, keep_days, &max_bytes),
+        TelemetryCmd::Export { format, out } => cmd_telemetry_export(root, &format, &out).await,
+    }
+}
+
+/// `codegraph intel train`: read telemetry JSONL, join decisions to outcomes
+/// by run/episode, fit online logistic regression per action, write champion.
+async fn cmd_intel_train(dir: Utf8PathBuf, out: Utf8PathBuf) -> Result<()> {
+    let telemetry_dir = dir.join("telemetry");
+    if !telemetry_dir.exists() {
+        bail!("no telemetry directory at {telemetry_dir}");
+    }
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    for entry in std::fs::read_dir(&telemetry_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "jsonl" {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path)?.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                events.push(v);
+            }
+        }
+    }
+
+    if events.is_empty() {
+        bail!("no telemetry events found in {telemetry_dir}");
+    }
+
+    // Collect outcomes keyed by (run_id, episode_id).
+    let mut outcomes: HashMap<(String, u64), serde_json::Value> = HashMap::new();
+    for ev in &events {
+        let payload = match ev.get("payload") {
+            Some(p) => p,
+            None => continue,
+        };
+        if payload.get("event").and_then(Value::as_str) != Some("episode_outcome") {
+            continue;
+        }
+        let eo = match payload.get("episode_outcome") {
+            Some(e) => e,
+            None => continue,
+        };
+        let run = match eo.get("run").and_then(Value::as_object) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+        outcomes.insert((run_id, episode_id), eo.clone());
+    }
+
+    let mut samples: Vec<(Vec<f64>, u32, f64)> = Vec::new();
+    let sigmoid = |z: f64| 1.0 / (1.0 + (-z).exp());
+
+    for ev in &events {
+        let payload = match ev.get("payload") {
+            Some(p) => p,
+            None => continue,
+        };
+        if payload.get("event").and_then(Value::as_str) != Some("enrichment_decision") {
+            continue;
+        }
+        let ed = match payload.get("enrichment_decision") {
+            Some(e) => e.clone(),
+            None => continue,
+        };
+        let run = match ed.get("run").and_then(Value::as_object) {
+            Some(r) => r.clone(),
+            None => continue,
+        };
+        let decision = match ed.get("decision").and_then(Value::as_object) {
+            Some(d) => d.clone(),
+            None => continue,
+        };
+        let features = match ed.get("features").and_then(Value::as_array) {
+            Some(f) => f.clone(),
+            None => continue,
+        };
+        let run_id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let episode_id = run.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+        let level = decision
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("L1");
+        let action: u32 = match level {
+            "L0" => 0,
+            "L1" => 1,
+            "L2" => 2,
+            _ => 1,
+        };
+        let feats: Vec<f64> = features.iter().filter_map(|v| v.as_f64()).collect();
+        if feats.len() != 44 {
+            continue;
+        }
+        let reward = outcomes
+            .get(&(run_id.clone(), episode_id))
+            .and_then(|eo| eo.get("verify").and_then(Value::as_object))
+            .and_then(|v| v.get("tests_passed").and_then(Value::as_bool))
+            .map(|ok| if ok { 1.0 } else { 0.0 })
+            .unwrap_or(0.5);
+        samples.push((feats, action, reward));
+    }
+
+    if samples.is_empty() {
+        bail!("no enrichment_decision samples with outcomes found");
+    }
+
+    // Online logistic regression per action, one pass over samples.
+    let mut weights: HashMap<u32, Vec<f64>> = HashMap::new();
+    let lr = 0.05;
+    for action in 0..=2u32 {
+        weights.insert(action, vec![0.0; 44]);
+    }
+    for (feats, action, reward) in &samples {
+        let w = weights.get_mut(action).unwrap();
+        let z: f64 = w.iter().zip(feats.iter()).map(|(wi, fi)| wi * fi).sum();
+        let p = sigmoid(z);
+        let grad = (reward - p) * lr;
+        for (wi, fi) in w.iter_mut().zip(feats.iter()) {
+            *wi += grad * fi;
+        }
+    }
+
+    let holdout_cost = None;
+    let champion = Champion {
+        version: "rules-0".to_string(),
+        trained_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        weights,
+        holdout_cost_per_success: holdout_cost,
+        episodes: samples.len() as u64,
+    };
+
+    let out_parent = out.parent().unwrap_or(&out).to_path_buf();
+    std::fs::create_dir_all(&out_parent)?;
+    let text = serde_json::to_string_pretty(&champion)?;
+    std::fs::write(&out, text)?;
+    println!("intel train: {} samples, champion → {}", samples.len(), out);
+    Ok(())
+}
+
+/// `codegraph intel eval`: evaluate champion vs rule table on holdout.
+async fn cmd_intel_eval(champion: Utf8PathBuf, dir: Utf8PathBuf) -> Result<()> {
+    let _ = (champion, dir);
+    println!("intel eval: not yet implemented (P2)");
+    Ok(())
+}
+
+/// `codegraph intel promote`: promote candidate to champion (atomic).
+fn cmd_intel_promote(candidate: Utf8PathBuf) -> Result<()> {
+    let content = std::fs::read_to_string(&candidate)?;
+    let dir = candidate.parent().unwrap_or(&candidate);
+    let champion = dir.join("champion.json");
+    let tmp = champion.with_extension("tmp");
+    std::fs::write(tmp.as_std_path(), &content)?;
+    std::fs::rename(tmp.as_std_path(), champion.as_std_path())?;
+    println!("promoted {candidate} -> {champion}");
+    Ok(())
+}
+
+/// `codegraph intel rollback`: remove champion so router falls back to rules.
+fn cmd_intel_rollback(dir: &Utf8Path) -> Result<()> {
+    let champion = dir.join("champion.json");
+    let _ = std::fs::remove_file(&champion);
+    println!("rolled back champion; router uses rule policy");
+    Ok(())
+}
+
+/// `codegraph intel status`: print champion info.
+fn cmd_intel_status(dir: &Utf8Path) -> Result<()> {
+    let champion = dir.join("champion.json");
+    match std::fs::read_to_string(&champion) {
+        Ok(c) => {
+            let v: Value = serde_json::from_str(&c)?;
+            println!("champion: {}", serde_json::to_string_pretty(&v)?);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("no champion; router uses rule policy");
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// `codegraph intel <subcommand>` dispatcher.
+async fn cmd_intel(root: &Utf8Path, command: IntelCmd) -> Result<()> {
+    let intel_dir = root.join(".codegraph").join("intel");
+    match command {
+        IntelCmd::Train { dir, out } => cmd_intel_train(dir, out).await,
+        IntelCmd::Eval { champion, dir } => cmd_intel_eval(champion, dir).await,
+        IntelCmd::Promote { candidate } => cmd_intel_promote(candidate),
+        IntelCmd::Rollback => cmd_intel_rollback(&intel_dir),
+        IntelCmd::Status => cmd_intel_status(&intel_dir),
+    }
 }
 
 /// Build a `GraphApi` for the workspace's configured storage route.

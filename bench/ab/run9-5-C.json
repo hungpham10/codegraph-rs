@@ -1,0 +1,24 @@
+{
+  "text": "I'll trace the call chain from `report.rs` through `into_data` to the `try_into_data` method.\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b2c0-0b9d-7252-a857-90dc48cadd50",
+  "requestId": "e8bd617a-e200-49c4-93e2-91ccc2b364ee",
+  "usage": {
+    "input_tokens": 9139,
+    "cache_read_input_tokens": 24064,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 610,
+    "reasoning_tokens": 163,
+    "total_tokens": 33813
+  },
+  "num_turns": 3,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 9139,
+      "outputTokens": 610,
+      "cacheReadInputTokens": 24064,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 3
+    }
+  }
+}

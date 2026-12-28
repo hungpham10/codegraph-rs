@@ -1,0 +1,9 @@
+A test in `crates/burn-tensor/tests/pad_tuple_mapping.rs` fails:
+
+    cargo test -p burn-tensor --test pad_tuple_mapping
+
+Find the bug in the `IntoPadding` implementation in
+`crates/burn-tensor/src/tensor/api/pad.rs` and fix it so the test passes.
+The tuple form `(left, right, top, bottom)` must map to the last two dimensions
+as `(top, bottom), (left, right)`.
+Do not change the test file.

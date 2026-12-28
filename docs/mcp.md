@@ -79,7 +79,7 @@ Claude Code (`.claude/settings.local.json`) and Grok Build
 enclosing-function, callers, callees, and flow context to the real result. MCP
 registration is independent; see [hooks.md](hooks.md).
 
-## Tool catalog (27 tools)
+## Tool catalog (39 tools)
 
 ### Session / admin
 
@@ -102,6 +102,7 @@ registration is independent; see [hooks.md](hooks.md).
 | `codegraph_references` | Functions calling a library call whose name contains `query` |
 | `codegraph_search_flow` | Functions whose call chain contains a pattern (comma tokens: marker names, symbol names, or numeric ids) |
 | `codegraph_files` | Indexed files under a path prefix |
+| `codegraph_file_symbols` | Symbol map for one indexed file (functions/methods/types with line ranges), so an agent can read one symbol instead of the whole file |
 | `codegraph_dependencies` | Internal vs external module-prefix dependencies, sorted by call-site count |
 
 ### Graph queries

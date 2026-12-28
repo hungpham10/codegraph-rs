@@ -1,0 +1,25 @@
+{
+  "text": "{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b030-9c20-7273-ba78-edd25099e0fa",
+  "requestId": "831c70e3-763b-4771-aa7b-7eef513b05b7",
+  "thought": "Now find the definition line of the function containing report.rs:83. Let me read report.rs around.",
+  "usage": {
+    "input_tokens": 4100,
+    "cache_read_input_tokens": 31232,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 314,
+    "reasoning_tokens": 24,
+    "total_tokens": 35646
+  },
+  "num_turns": 3,
+  "modelUsage": {
+    "deepseek-ai/deepseek-v4.1-flash-1017": {
+      "inputTokens": 4100,
+      "outputTokens": 314,
+      "cacheReadInputTokens": 31232,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 3
+    }
+  }
+}

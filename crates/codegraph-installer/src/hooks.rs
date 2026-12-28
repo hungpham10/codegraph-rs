@@ -19,6 +19,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{json, Value};
 use std::path::Path;
 
+use dirs;
+
 /// Wrapper filename written by older versions of `codegraph init`. Kept so
 /// uninstall can still remove references and the file itself.
 const LEGACY_WRAPPER: &str = "codegraph-route.sh";
@@ -29,14 +31,20 @@ const HOOK_TIMEOUT_STOP: u64 = 120;
 /// Install hooks for detected agents (Claude Code; Grok Build reads the same
 /// file through its Claude compatibility layer).
 pub fn install(root: &Utf8Path, binary: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
-    install_with_home(root, binary, dirs::home_dir().as_deref())
+    install_with_home(root, binary, dirs::home_dir().as_deref(), None)
 }
 
 /// Testable variant with an explicit home directory.
+///
+/// `dialect` is the agent dialect passed to `--agent`; `None` defaults to
+/// `"claude"`. Hook entries for a different dialect are replaced in place so
+/// `codegraph init --agent grok` keeps grok and rewrites any existing
+/// `--agent claude` entry instead of accumulating duplicates.
 pub fn install_with_home(
     root: &Utf8Path,
     binary: &Utf8Path,
     _home: Option<&Path>,
+    dialect: Option<&str>,
 ) -> Result<Vec<Utf8PathBuf>> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -46,7 +54,7 @@ pub fn install_with_home(
             project_claude.is_dir() || _home.map(|h| h.join(".claude").is_dir()).unwrap_or(false);
         if has_claude {
             let settings = root.join(".claude").join("settings.local.json");
-            if install_claude(&settings, binary)? {
+            if install_claude(&settings, binary, dialect)? {
                 written.push(settings);
             }
         }
@@ -56,7 +64,9 @@ pub fn install_with_home(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (root, binary, _home);
+        // Hook files are Unix-only; the Unix branch is the one that reads the
+        // dialect.
+        let _ = (root, binary, _home, dialect);
         Ok(Vec::new())
     }
 }
@@ -98,7 +108,7 @@ fn claude_command(binary: &Utf8Path) -> String {
     agent_command(binary, "claude")
 }
 
-fn install_claude(settings: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
+fn install_claude(settings: &Utf8Path, binary: &Utf8Path, dialect: Option<&str>) -> Result<bool> {
     let mut value = if settings.exists() {
         jsonutil::read_or_default(settings)?
     } else {
@@ -112,6 +122,7 @@ fn install_claude(settings: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
     let obj = hooks
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("{settings}: hooks is not an object"))?;
+    let agent = dialect.unwrap_or("claude");
     let mut changed = false;
     for (event, timeout) in [
         ("PreToolUse", HOOK_TIMEOUT_PRE),
@@ -123,12 +134,64 @@ fn install_claude(settings: &Utf8Path, binary: &Utf8Path) -> Result<bool> {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| anyhow::anyhow!("{settings}: {event} is not an array"))?;
-        if !has_codegraph_hook(arr) {
-            arr.push(json!({
-                "matcher": ".*",
-                "hooks": [{ "type": "command", "command": claude_command(binary), "timeout": timeout }]
-            }));
-            changed = true;
+        let mut existing_idx: Option<usize> = None;
+        let mut other_agent_idxs: Vec<usize> = Vec::new();
+        for (i, entry) in arr.iter().enumerate() {
+            let hooks = entry.get("hooks").and_then(Value::as_array);
+            let is_codegraph = hooks.map(|hs| {
+                hs.iter().any(|h| {
+                    h.get("command")
+                        .and_then(Value::as_str)
+                        .map(is_codegraph_hook_command)
+                        .unwrap_or(false)
+                })
+            });
+            match (is_codegraph, existing_idx) {
+                (Some(true), None) => existing_idx = Some(i),
+                (Some(true), Some(_)) => other_agent_idxs.push(i),
+                _ => {}
+            }
+        }
+        // Remove duplicate/other-agent CodeGraph entries first (highest index first).
+        for i in other_agent_idxs.into_iter().rev() {
+            arr.remove(i);
+        }
+        let command = agent_command(binary, agent);
+        match existing_idx {
+            Some(i) => {
+                // Rewrite the existing entry's command to the chosen dialect.
+                if let Some(entry) = arr.get_mut(i) {
+                    if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                        if let Some(h) = hooks.iter_mut().find(|h| {
+                            h.get("command")
+                                .and_then(Value::as_str)
+                                .map(is_codegraph_hook_command)
+                                .unwrap_or(false)
+                        }) {
+                            if h.get("command").and_then(Value::as_str) != Some(&command) {
+                                h["command"] = json!(command);
+                                changed = true;
+                            }
+                        } else {
+                            hooks.push(json!({
+                                "type": "command",
+                                "command": command,
+                                "timeout": timeout
+                            }));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            None => {
+                if !has_codegraph_hook(arr) {
+                    arr.push(json!({
+                        "matcher": ".*",
+                        "hooks": [{ "type": "command", "command": command, "timeout": timeout }]
+                    }));
+                    changed = true;
+                }
+            }
         }
     }
     if changed {
@@ -257,7 +320,7 @@ mod tests {
         )
         .unwrap();
         let binary = Utf8Path::new("/usr/local/bin/codegraph");
-        assert!(install_with_home(root, binary, None)
+        assert!(install_with_home(root, binary, None, None)
             .unwrap()
             .contains(&settings));
         let first = std::fs::read_to_string(&settings).unwrap();
@@ -272,7 +335,7 @@ mod tests {
             "init must not create .codegraph/hooks/"
         );
         // Second run is byte-identical.
-        install_with_home(root, binary, None).unwrap();
+        install_with_home(root, binary, None, None).unwrap();
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), first);
         // Uninstall removes only our entries.
         uninstall(root).unwrap();
@@ -288,7 +351,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".grok")).unwrap();
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         let binary = Utf8Path::new("/usr/local/bin/codegraph");
-        install_with_home(root, binary, None).unwrap();
+        install_with_home(root, binary, None, None).unwrap();
         assert!(
             !root.join(".grok/hooks/codegraph.json").exists(),
             "hooks live in Claude's settings; Grok reads them through its compat layer"
@@ -312,7 +375,7 @@ mod tests {
         .unwrap();
 
         let binary = Utf8Path::new("/usr/local/bin/codegraph");
-        let written = install_with_home(root, binary, None).unwrap();
+        let written = install_with_home(root, binary, None, None).unwrap();
         assert!(
             !grok.exists(),
             "init must clear the legacy Grok hook file so hooks run once"
@@ -374,5 +437,49 @@ mod tests {
         assert!(!after.contains(LEGACY_WRAPPER));
         assert!(!wrapper.exists());
         assert!(!root.join(".codegraph/hooks").exists());
+    }
+
+    #[test]
+    fn init_agent_grok_keeps_grok_dialect() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let settings = root.join(".claude").join("settings.local.json");
+        let binary = Utf8Path::new("/usr/local/bin/codegraph");
+        install_with_home(root, binary, None, Some("grok")).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("hook --agent grok"));
+        assert!(!text.contains("hook --agent claude"));
+    }
+
+    #[test]
+    fn init_agent_grok_replaces_existing_claude_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let settings = root.join(".claude").join("settings.local.json");
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"codegraph hook --agent claude","timeout":5}]}]}}"#,
+        )
+        .unwrap();
+        let binary = Utf8Path::new("/usr/local/bin/codegraph");
+        install_with_home(root, binary, None, Some("grok")).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("hook --agent grok"));
+        assert!(!text.contains("hook --agent claude"));
+    }
+
+    #[test]
+    fn init_default_agent_is_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let settings = root.join(".claude").join("settings.local.json");
+        let binary = Utf8Path::new("/usr/local/bin/codegraph");
+        install_with_home(root, binary, None, None).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("hook --agent claude"));
+        assert!(!text.contains("hook --agent grok"));
     }
 }

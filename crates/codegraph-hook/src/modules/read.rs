@@ -24,6 +24,11 @@ pub struct ReadModule {
 struct ReadSettings {
     tools: Vec<String>,
     action: String,
+    /// Emit a one-line-per-symbol pointer (location, kind, caller/callee
+    /// counts) instead of listing every caller/callee name. A read block is
+    /// appended to file content the agent asked for, so names rarely match the
+    /// requested window and the full list is pure cost.
+    pointer_only: bool,
     include_symbol: bool,
     include_callers: bool,
     callers_depth: usize,
@@ -43,6 +48,7 @@ impl ReadModule {
             settings: ReadSettings {
                 tools: default_tools(),
                 action: "enrich".to_string(),
+                pointer_only: true,
                 include_symbol: true,
                 include_callers: true,
                 callers_depth: 1,
@@ -68,6 +74,10 @@ impl ReadModule {
                     .and_then(|v| v.as_str())
                     .unwrap_or("enrich")
                     .to_string(),
+                pointer_only: s
+                    .get("pointer_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
                 include_symbol: s
                     .get("include_symbol")
                     .and_then(|v| v.as_bool())
@@ -122,6 +132,10 @@ impl ToolModule for ReadModule {
         "read"
     }
 
+    fn action(&self) -> &str {
+        &self.settings.action
+    }
+
     fn matches(&self, inv: &ToolInvocation) -> bool {
         inv.surface == crate::envelope::Surface::Tool
             && self.settings.tools.iter().any(|t| t == &inv.program)
@@ -137,7 +151,9 @@ impl ToolModule for ReadModule {
         inv: &ToolInvocation,
         _output: &str,
     ) -> anyhow::Result<Option<Enrichment>> {
-        if self.settings.action != "enrich" || self.settings.format == "off" {
+        if !matches!(self.settings.action.as_str(), "enrich" | "hijack")
+            || self.settings.format == "off"
+        {
             return Ok(None);
         }
         let Some(path) = read_path(inv) else {
@@ -158,6 +174,21 @@ impl ToolModule for ReadModule {
             return Ok(None);
         }
 
+        // A windowed read (`offset`/`limit`) sees only those lines, so
+        // summarizing the whole file hands the agent the head of the file it
+        // just chose not to read. Keep the symbols that intersect the window.
+        let window = read_window(inv);
+        let symbols: Vec<_> = match window {
+            Some((start, end)) => symbols
+                .into_iter()
+                .filter(|sym| sym.line <= end && sym.end_line >= start)
+                .collect(),
+            None => symbols,
+        };
+        if symbols.is_empty() {
+            return Ok(None);
+        }
+
         let mut by_symbol: BTreeMap<String, Vec<EnrichedSymbol>> = BTreeMap::new();
         for sym in symbols.iter().take(self.settings.max_symbols) {
             let mut enriched = EnrichedSymbol {
@@ -169,6 +200,8 @@ impl ToolModule for ReadModule {
                 file_only: false,
                 callers: Vec::new(),
                 callees: Vec::new(),
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: Vec::new(),
@@ -179,25 +212,29 @@ impl ToolModule for ReadModule {
                     .callers(sym.id, self.settings.callers_depth as u32)
                     .await
                     .unwrap_or_default();
+                let truncated = callers.len() > self.settings.max_callers;
                 enriched.callers = callers
                     .into_iter()
-                    .take(self.settings.max_callers)
+                    .take(self.settings.max_callers + 1)
                     .map(|mut c| {
                         c.file = relativize_path(&c.file, inv.root());
                         c
                     })
                     .collect();
+                enriched.callers_truncated = truncated;
             }
             if self.settings.include_callees {
                 let callees = api.callees(sym.id).await.unwrap_or_default();
+                let truncated = callees.len() > self.settings.max_callees;
                 enriched.callees = callees
                     .into_iter()
-                    .take(self.settings.max_callees)
+                    .take(self.settings.max_callees + 1)
                     .map(|mut c| {
                         c.file = relativize_path(&c.file, inv.root());
                         c
                     })
                     .collect();
+                enriched.callees_truncated = truncated;
             }
             if self.settings.include_flow {
                 enriched.flow = api.flow(sym.id).await.ok().and_then(|f| {
@@ -213,15 +250,15 @@ impl ToolModule for ReadModule {
         if by_symbol.is_empty() {
             return Ok(None);
         }
-        let block = render_block(&by_symbol, &self.settings.format);
+        let block = if self.settings.pointer_only && self.settings.format == "block" {
+            render_pointer(&by_symbol)
+        } else {
+            render_block(&by_symbol, &self.settings.format)
+        };
         if block.is_empty() {
             return Ok(None);
         }
-        let json = if self.settings.format == "json" {
-            Some(serde_json::to_value(&by_symbol)?)
-        } else {
-            None
-        };
+        let json = Some(serde_json::to_value(&by_symbol)?);
         Ok(Some(Enrichment {
             block: Some(block),
             json,
@@ -233,8 +270,71 @@ impl ToolModule for ReadModule {
     }
 }
 
+/// One line per symbol: location, kind, and caller/callee counts.
+///
+/// A read block is appended to content the agent already asked for, so listing
+/// caller names adds cost without answering the read. Counts still tell the
+/// agent whether a symbol is worth a `codegraph_callers` call.
+fn render_pointer(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>) -> String {
+    let mut out = String::new();
+    out.push_str("\n-- codegraph enrichment --\n");
+    for entries in by_symbol.values() {
+        let Some(e) = entries.first() else {
+            continue;
+        };
+        match &e.symbol {
+            Some(sym) => {
+                out.push_str(&format!(
+                    "{}:{}-{}  {} [{}]",
+                    e.file,
+                    sym.line,
+                    e.end_line,
+                    sym.name,
+                    sym.kind.as_str()
+                ));
+            }
+            None => out.push_str(&format!("{}:{}", e.file, e.line)),
+        }
+        if !e.callers.is_empty() || e.callers_truncated {
+            let total = e.callers.len() + usize::from(e.callers_truncated);
+            out.push_str(&format!("  callers({total})"));
+        }
+        if !e.callees.is_empty() || e.callees_truncated {
+            let total = e.callees.len() + usize::from(e.callees_truncated);
+            out.push_str(&format!("  callees({total})"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Line window a `read_file` / `Read` call asked for, as an inclusive range.
+///
+/// `None` when the call has neither `offset` nor `limit`: a whole-file read has
+/// no window to intersect, so every symbol in the file is relevant.
+fn read_window(inv: &ToolInvocation) -> Option<(u32, u32)> {
+    let obj = inv.tool_input.as_object()?;
+    let offset = obj
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0);
+    let limit = obj.get("limit").and_then(|v| v.as_u64()).filter(|v| *v > 0);
+    if offset.is_none() && limit.is_none() {
+        return None;
+    }
+    let start = offset.unwrap_or(1) as u32;
+    let end = limit
+        .map(|l| {
+            start
+                .saturating_add(u32::try_from(l).unwrap_or(u32::MAX))
+                .saturating_sub(1)
+        })
+        .unwrap_or(u32::MAX);
+    Some((start, end))
+}
+
 /// Target file path from a `read_file` / `Read` tool input.
-fn read_path(inv: &ToolInvocation) -> Option<String> {
+pub(crate) fn read_path(inv: &ToolInvocation) -> Option<String> {
     let obj = inv.tool_input.as_object()?;
     for key in PATH_KEYS {
         if let Some(v) = obj.get(*key).and_then(|v| v.as_str()) {
@@ -305,5 +405,34 @@ mod tests {
         assert!(!m.settings.include_flow);
         assert_eq!(m.settings.max_symbols, 12);
         assert_eq!(m.settings.max_callers, 5);
+    }
+
+    #[test]
+    fn window_comes_from_offset_and_limit() {
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "offset": 40, "limit": 20 }))),
+            Some((40, 59))
+        );
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "offset": 40 }))),
+            Some((40, u32::MAX))
+        );
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "limit": 20 }))),
+            Some((1, 20))
+        );
+    }
+
+    #[test]
+    fn whole_file_read_has_no_window() {
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "target_file": "a.rs" }))),
+            None
+        );
+        // Zero is not a window: Grok's schema default means "unset".
+        assert_eq!(
+            read_window(&tool_inv(serde_json::json!({ "offset": 0, "limit": 0 }))),
+            None
+        );
     }
 }

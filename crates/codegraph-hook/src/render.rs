@@ -15,14 +15,23 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
         if e.show_symbol {
             match &e.symbol {
                 Some(sym) => {
+                    // The header labels the symbol's definition range (`def:`) and
+                    // the line the search actually matched (`hit:`). Reporting only
+                    // the matched line trains the model to answer with the call-site
+                    // line instead of where the symbol is defined.
                     out.push_str(&format!(
-                        "{}:{}-{}  {}  [{}]\n",
+                        "{} def:{}-{} hit:{}  {}  [{}]",
                         e.file,
-                        e.line,
+                        sym.line,
                         e.end_line,
+                        e.line,
                         sym.name,
                         sym.kind.as_str()
                     ));
+                    if e.line == sym.line {
+                        out.push_str("  same");
+                    }
+                    out.push('\n');
                 }
                 None => {
                     out.push_str(&format!(
@@ -40,8 +49,13 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
         if e.symbol.is_some() {
             // callers / callees
             if !e.callers.is_empty() {
+                let total = e.callers.len() + if e.callers_truncated { 1 } else { 0 };
                 out.push_str("  callers (");
                 out.push_str(&e.callers.len().to_string());
+                if e.callers_truncated {
+                    out.push('/');
+                    out.push_str(&total.to_string());
+                }
                 out.push_str("): ");
                 for (i, c) in e.callers.iter().enumerate() {
                     if i > 0 {
@@ -49,17 +63,33 @@ pub fn render_block(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>, format: &
                     }
                     out.push_str(&format!("{}:{} {}", c.file, c.line, c.name));
                 }
+                if e.callers_truncated {
+                    let more = e.callers.len().saturating_sub(1);
+                    out.push_str(&format!("; +{} more", more));
+                }
                 out.push('\n');
             }
             if !e.callees.is_empty() {
+                let total = e.callees.len() + if e.callees_truncated { 1 } else { 0 };
                 out.push_str("  callees (");
                 out.push_str(&e.callees.len().to_string());
+                if e.callees_truncated {
+                    out.push('/');
+                    out.push_str(&total.to_string());
+                }
                 out.push_str("): ");
                 for (i, c) in e.callees.iter().enumerate() {
                     if i > 0 {
                         out.push_str("; ");
                     }
                     out.push_str(&format!("{}:{} {}", c.file, c.line, c.name));
+                    if let Some(sig) = &c.signature {
+                        out.push_str(&format!("({})", sig));
+                    }
+                }
+                if e.callees_truncated {
+                    let more = e.callees.len().saturating_sub(1);
+                    out.push_str(&format!("; +{} more", more));
                 }
                 out.push('\n');
             }
@@ -145,6 +175,8 @@ mod tests {
                 file_only: false,
                 callers: vec![],
                 callees: vec![],
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: vec![],
@@ -152,13 +184,45 @@ mod tests {
         );
         let out = render_block(&by_symbol, "block");
         assert!(out.contains("-- codegraph enrichment --"));
-        assert!(out.contains("src/a.rs:1-11  foo  [function]"));
+        assert!(out.contains("src/a.rs def:1-11 hit:1  foo  [function]  same"));
     }
 
     #[test]
     fn render_block_empty() {
         let out = render_block(&BTreeMap::new(), "block");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn header_starts_at_the_definition_not_the_matched_line() {
+        // A grep hit deep inside a function: the block must name where the
+        // symbol starts, or the agent reads the reported line as the start and
+        // goes looking for the definition itself.
+        let mut by_symbol = BTreeMap::new();
+        by_symbol.insert(
+            "check@report.rs:83".to_string(),
+            vec![EnrichedSymbol {
+                symbol: Some(sym("check_closeness", "report.rs", 73)),
+                file: "report.rs".to_string(),
+                line: 83,
+                end_line: 105,
+                show_symbol: true,
+                file_only: false,
+                callers: vec![],
+                callees: vec![],
+                callers_truncated: false,
+                callees_truncated: false,
+                flow: None,
+                referenced: None,
+                explain: vec![],
+            }],
+        );
+        let out = render_block(&by_symbol, "block");
+        assert!(
+            out.contains("report.rs def:73-105 hit:83  check_closeness  [function]"),
+            "{out}"
+        );
+        assert!(!out.contains("same"), "{out}");
     }
 
     #[test]
@@ -175,6 +239,8 @@ mod tests {
                 file_only: false,
                 callers: vec![],
                 callees: vec![],
+                callers_truncated: false,
+                callees_truncated: false,
                 flow: None,
                 referenced: None,
                 explain: vec![],
@@ -196,6 +262,8 @@ mod tests {
             file_only: false,
             callers: vec![],
             callees: vec![],
+            callers_truncated: false,
+            callees_truncated: false,
             flow: None,
             referenced: None,
             explain: vec![],

@@ -1,0 +1,24 @@
+{
+  "text": "I'll search the source files directly with grep.\n\n\n\n{\"callee\":\"crates/burn-tensor/src/tensor/api/base.rs:2201 try_into_data\",\"caller\":\"crates/burn-tensor/src/tensor/report.rs:73 check_closeness\"}",
+  "stopReason": "end_turn",
+  "sessionId": "01a2b4ac-b213-7a33-a3cc-877a189eb954",
+  "requestId": "ac6d2df8-5015-4811-8625-c92de0013b3a",
+  "usage": {
+    "input_tokens": 11032,
+    "cache_read_input_tokens": 24576,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 765,
+    "reasoning_tokens": 383,
+    "total_tokens": 36373
+  },
+  "num_turns": 3,
+  "modelUsage": {
+    "sensenova-6.9-flash": {
+      "inputTokens": 11032,
+      "outputTokens": 765,
+      "cacheReadInputTokens": 24576,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 3
+    }
+  }
+}
