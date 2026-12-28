@@ -49,6 +49,10 @@ impl ToolModule for NativeGrepModule {
         "native-grep"
     }
 
+    fn action(&self) -> &str {
+        self.inner.action()
+    }
+
     fn matches(&self, inv: &ToolInvocation) -> bool {
         inv.surface == crate::envelope::Surface::Tool
             && self.tools.iter().any(|t| t == &inv.program)

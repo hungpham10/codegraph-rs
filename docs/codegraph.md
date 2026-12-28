@@ -50,6 +50,7 @@ file-reading subtask — codegraph IS the index.
 | symbols annotated `@X` | `codegraph_graphcode_search_by_annotation` |
 | project dependencies | `codegraph_graphcode_dependencies` |
 | files under a path | `codegraph_graphcode_files` |
+| symbol map of one file (instead of reading it whole) | `codegraph_file_symbols` |
 | stats across code + doc + binary | `codegraph_status` |
 | behavior sandbox (Rhai mocks) | `codegraph_graphcode_sandbox` |
 | MR impact (draft) | `codegraph_graphcode_diff` |

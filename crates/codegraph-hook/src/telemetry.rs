@@ -11,6 +11,10 @@ use serde_json::Value;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::load_telemetry;
+use crate::envelope::HookPayload;
+use crate::state::{session_key, SessionSource};
+
 const SCHEMA: u64 = 1;
 /// Max size of a single event file before rotation / prune is advised.
 #[allow(dead_code)]
@@ -504,6 +508,82 @@ pub fn today_str() -> String {
     let days = (now_secs() / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}{month:02}{day:02}")
+}
+
+/// Record a shadow-skip decision: hijack was considered but not used, so the
+/// hook falls back to `enrich`. Kept separate from `decision_event` so the
+/// shadow decision doesn't pollute the learned P2 policy.
+pub fn emit_shadow_skip(
+    root: &Utf8PathBuf,
+    payload: &HookPayload,
+    features: &crate::features::Features,
+    reason: &str,
+    orig_bytes: usize,
+    emitted_bytes: usize,
+) {
+    let telemetry_cfg = load_telemetry(root);
+    if !telemetry_cfg.enabled {
+        return;
+    }
+    let sink: Box<dyn Sink> = Box::new(FileSink::new(root.join(&telemetry_cfg.dir)));
+    let telemetry = Telemetry::new(sink);
+
+    let (session_key_str, session_source) = session_key(
+        root,
+        payload.root().unwrap_or(root.as_ref()),
+        payload.session_id.as_deref(),
+        std::env::var("CODEGRAPH_RUN_ID").ok().as_deref(),
+    );
+    let session_source_str = match session_source {
+        SessionSource::Harness => "harness".to_string(),
+        SessionSource::Env => "env".to_string(),
+        SessionSource::Fallback => "fallback".to_string(),
+    };
+    let repo_hash = Some(crate::features::sha256_hex(root.to_string().as_ref()));
+    let run = RunRef {
+        run_id: session_key_str,
+        session_id: payload.session_id.clone(),
+        session_source: Some(session_source_str),
+        episode_id: None,
+        tool_call_id: payload.tool_call_id.clone(),
+        repo: repo_hash,
+        hook_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    let policy = PolicyRef {
+        version: "rules-0".to_string(),
+        mode: "shadow".to_string(),
+        arm: reason.to_string(),
+        propensity: Some(1.0),
+        experiment: None,
+    };
+    let decision_body = DecisionBody {
+        // A shadow decision emits nothing; the candidate size lives in the
+        // feature map so `block_bytes` stays an honest emitted-byte count.
+        level: "shadow".to_string(),
+        reasons: vec![reason.to_string()],
+        budget: None,
+        p_success: None,
+    };
+    let cost = CostBody {
+        block_bytes: 0,
+        est_tokens: None,
+        tokenizer: None,
+        hook_ms: 0,
+        graph_ms: 0,
+        freshness_ms: 0,
+    };
+    let evidence: Vec<EvidenceItem> = Vec::new();
+    let mut features = feature_map(features);
+    if let Some(obj) = features.as_object_mut() {
+        obj.insert("shadow_orig_bytes".into(), Value::Number(orig_bytes.into()));
+        obj.insert(
+            "shadow_emitted_bytes".into(),
+            Value::Number(emitted_bytes.into()),
+        );
+    }
+    let ev = decision_event(run, policy, features, decision_body, cost, evidence);
+    let _ = telemetry.emit(ev);
+    let _ = telemetry.flush();
 }
 
 #[cfg(test)]

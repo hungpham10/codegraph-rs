@@ -40,6 +40,22 @@ pub struct HooksConfig {
     /// block repeats the line the command already printed, and answering it
     /// costs a full index load. Default `true`.
     pub skip_trivial_shell: bool,
+    /// Whether modules may replace the tool result instead of only appending
+    /// to it. `"enrich"` (default) appends the call-graph block; `"hijack"`
+    /// replaces the model-facing output with a compact summary when the output
+    /// is large enough; `"off"` keeps the old enrich-only behaviour.
+    pub hijack_action: String,
+    /// Minimum original output bytes before hijack is considered.
+    pub hijack_min_bytes: usize,
+    /// Maximum replacement text bytes.
+    pub hijack_max_bytes: usize,
+    /// Number of excerpt lines to keep in a hijack replacement.
+    pub hijack_excerpt_lines: usize,
+    /// Max symbols listed in a hijack replacement.
+    pub hijack_max_symbols: usize,
+    /// Hard cap on an `enrich` block (bytes). 0 = unlimited. A block that
+    /// exceeds it is cut at a line boundary with a pointer to the query tools.
+    pub max_block_bytes: usize,
 }
 
 /// Telemetry settings.
@@ -91,6 +107,12 @@ impl HooksConfig {
                 budget_bytes: 0,
                 max_per_session: 0,
                 skip_trivial_shell: true,
+                hijack_action: "module".to_string(),
+                hijack_min_bytes: 4000,
+                hijack_max_bytes: 2000,
+                hijack_excerpt_lines: 10,
+                hijack_max_symbols: 12,
+                max_block_bytes: 0,
             };
         };
         parse_hooks(&value).unwrap_or(Self {
@@ -104,6 +126,12 @@ impl HooksConfig {
             budget_bytes: 0,
             max_per_session: 0,
             skip_trivial_shell: true,
+            hijack_action: "module".to_string(),
+            hijack_min_bytes: 4000,
+            hijack_max_bytes: 2000,
+            hijack_excerpt_lines: 10,
+            hijack_max_symbols: 12,
+            max_block_bytes: 0,
         })
     }
 }
@@ -208,6 +236,36 @@ fn parse_hooks(value: &toml::Value) -> Option<HooksConfig> {
             .get("skip_trivial_shell")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        hijack_action: table
+            .get("hijack_action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("module")
+            .to_string(),
+        hijack_min_bytes: table
+            .get("hijack_min_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(4000)
+            .max(0) as usize,
+        hijack_max_bytes: table
+            .get("hijack_max_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(2000)
+            .max(0) as usize,
+        hijack_excerpt_lines: table
+            .get("hijack_excerpt_lines")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(10)
+            .max(0) as usize,
+        hijack_max_symbols: table
+            .get("hijack_max_symbols")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(12)
+            .max(1) as usize,
+        max_block_bytes: table
+            .get("max_block_bytes")
+            .and_then(|v| v.as_integer())
+            .unwrap_or(0)
+            .max(0) as usize,
     })
 }
 

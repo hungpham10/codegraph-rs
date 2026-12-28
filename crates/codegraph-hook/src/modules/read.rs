@@ -24,6 +24,11 @@ pub struct ReadModule {
 struct ReadSettings {
     tools: Vec<String>,
     action: String,
+    /// Emit a one-line-per-symbol pointer (location, kind, caller/callee
+    /// counts) instead of listing every caller/callee name. A read block is
+    /// appended to file content the agent asked for, so names rarely match the
+    /// requested window and the full list is pure cost.
+    pointer_only: bool,
     include_symbol: bool,
     include_callers: bool,
     callers_depth: usize,
@@ -43,6 +48,7 @@ impl ReadModule {
             settings: ReadSettings {
                 tools: default_tools(),
                 action: "enrich".to_string(),
+                pointer_only: true,
                 include_symbol: true,
                 include_callers: true,
                 callers_depth: 1,
@@ -68,6 +74,10 @@ impl ReadModule {
                     .and_then(|v| v.as_str())
                     .unwrap_or("enrich")
                     .to_string(),
+                pointer_only: s
+                    .get("pointer_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
                 include_symbol: s
                     .get("include_symbol")
                     .and_then(|v| v.as_bool())
@@ -122,6 +132,10 @@ impl ToolModule for ReadModule {
         "read"
     }
 
+    fn action(&self) -> &str {
+        &self.settings.action
+    }
+
     fn matches(&self, inv: &ToolInvocation) -> bool {
         inv.surface == crate::envelope::Surface::Tool
             && self.settings.tools.iter().any(|t| t == &inv.program)
@@ -137,7 +151,9 @@ impl ToolModule for ReadModule {
         inv: &ToolInvocation,
         _output: &str,
     ) -> anyhow::Result<Option<Enrichment>> {
-        if self.settings.action != "enrich" || self.settings.format == "off" {
+        if !matches!(self.settings.action.as_str(), "enrich" | "hijack")
+            || self.settings.format == "off"
+        {
             return Ok(None);
         }
         let Some(path) = read_path(inv) else {
@@ -234,7 +250,11 @@ impl ToolModule for ReadModule {
         if by_symbol.is_empty() {
             return Ok(None);
         }
-        let block = render_block(&by_symbol, &self.settings.format);
+        let block = if self.settings.pointer_only && self.settings.format == "block" {
+            render_pointer(&by_symbol)
+        } else {
+            render_block(&by_symbol, &self.settings.format)
+        };
         if block.is_empty() {
             return Ok(None);
         }
@@ -248,6 +268,44 @@ impl ToolModule for ReadModule {
             )],
         }))
     }
+}
+
+/// One line per symbol: location, kind, and caller/callee counts.
+///
+/// A read block is appended to content the agent already asked for, so listing
+/// caller names adds cost without answering the read. Counts still tell the
+/// agent whether a symbol is worth a `codegraph_callers` call.
+fn render_pointer(by_symbol: &BTreeMap<String, Vec<EnrichedSymbol>>) -> String {
+    let mut out = String::new();
+    out.push_str("\n-- codegraph enrichment --\n");
+    for entries in by_symbol.values() {
+        let Some(e) = entries.first() else {
+            continue;
+        };
+        match &e.symbol {
+            Some(sym) => {
+                out.push_str(&format!(
+                    "{}:{}-{}  {} [{}]",
+                    e.file,
+                    sym.line,
+                    e.end_line,
+                    sym.name,
+                    sym.kind.as_str()
+                ));
+            }
+            None => out.push_str(&format!("{}:{}", e.file, e.line)),
+        }
+        if !e.callers.is_empty() || e.callers_truncated {
+            let total = e.callers.len() + usize::from(e.callers_truncated);
+            out.push_str(&format!("  callers({total})"));
+        }
+        if !e.callees.is_empty() || e.callees_truncated {
+            let total = e.callees.len() + usize::from(e.callees_truncated);
+            out.push_str(&format!("  callees({total})"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Line window a `read_file` / `Read` call asked for, as an inclusive range.

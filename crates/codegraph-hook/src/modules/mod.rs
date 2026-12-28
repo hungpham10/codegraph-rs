@@ -203,6 +203,11 @@ pub struct Enrichment {
 /// Trait implemented by each tool module (grep, rg, find, sed, …).
 pub trait ToolModule: Send + Sync {
     fn id(&self) -> &str;
+    /// `action` setting: `"enrich"` (append), `"hijack"` (replace the
+    /// model-facing output), or `"off"`.
+    fn action(&self) -> &str {
+        "enrich"
+    }
     /// Does this module match this invocation?
     fn matches(&self, inv: &ToolInvocation) -> bool;
     /// Normalize output flags so the real command emits `file:line:content`.
@@ -263,6 +268,18 @@ impl ModuleHost {
             .into_iter()
             .find(|(module, matched)| *matched && !self.disabled[module.index()])
             .map(|(module, _)| module)
+    }
+
+    /// `action` of the matched module (`enrich` | `hijack` | `off`).
+    pub fn action_of(&self, module: MatchedModule) -> &str {
+        match module {
+            MatchedModule::Grep => self.grep.action(),
+            MatchedModule::Rg => self.rg.action(),
+            MatchedModule::Find => self.find.action(),
+            MatchedModule::Sed => self.sed.action(),
+            MatchedModule::Read => self.read.action(),
+            MatchedModule::NativeGrep => self.native_grep.action(),
+        }
     }
 
     /// Normalize through the named module.

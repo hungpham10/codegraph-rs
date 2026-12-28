@@ -374,6 +374,136 @@ pub fn aggregate(
     by_symbol
 }
 
+/// Result of a PostToolUse decision.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    /// Pass through: nothing changed (output empty, module routed nowhere, …).
+    Pass,
+    /// Append the block after the real output (current behaviour).
+    Enrich { block: String },
+    /// Replace the model-facing output with `text`. `orig_bytes` is the size of
+    /// the output that was replaced, for telemetry.
+    Hijack { text: String, orig_bytes: usize },
+}
+
+/// Build the compact replacement text for a hijack.
+///
+/// Every hit must map to a symbol (caller guarantees this); paths and symbol
+/// names are written once, then every hit lists its enclosing symbol plus
+/// direct callers/callees so the agent can still trace without re-grepping.
+/// A short excerpt of the original match lines keeps literal anchors visible.
+pub fn hijack_block(
+    enrichment: &Enrichment,
+    output: &str,
+    orig_bytes: usize,
+    excerpt_lines: usize,
+    max_symbols: usize,
+    unmapped: &[(String, u32, String)],
+) -> String {
+    let mut out = String::new();
+
+    let mut hits_total = 0usize;
+    let mut symbol_count = 0usize;
+    if let Some(obj) = enrichment.json.as_ref().and_then(|v| v.as_object()) {
+        for entries in obj.values() {
+            if let serde_json::Value::Array(arr) = entries {
+                symbol_count += 1;
+                hits_total += arr.len();
+            }
+        }
+    }
+
+    out.push_str(&format!(
+        "CodeGraph replaced {orig_bytes} bytes of grep output: {hits_total} hit(s) in {symbol_count} symbol(s).\n"
+    ));
+    out.push_str("Full text: rg -F <pattern> <files>\n\n");
+
+    let mut printed = 0usize;
+    let mut omitted = 0usize;
+    if let Some(obj) = enrichment.json.as_ref().and_then(|v| v.as_object()) {
+        for (_key, entries) in obj {
+            let serde_json::Value::Array(arr) = entries else {
+                continue;
+            };
+            for item in arr {
+                if printed >= max_symbols {
+                    omitted += 1;
+                    continue;
+                }
+                printed += 1;
+                let sym = item.get("symbol").filter(|v| !v.is_null());
+                let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                let line = item.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                let end_line = item
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(line);
+                match sym {
+                    Some(s) => {
+                        let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                        let kind = s.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        out.push_str(&format!("{file}:{line}-{end_line}  {name} [{kind}]\n"));
+                    }
+                    None => out.push_str(&format!(
+                        "{file}:{line}  (file-level match, no enclosing symbol)\n"
+                    )),
+                }
+
+                for (label, field) in [("callers", "callers"), ("callees", "callees")] {
+                    let Some(list) = item.get(field).and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    if list.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("  {label}: "));
+                    for c in list.iter().take(3) {
+                        let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                        let cfile = c.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                        let cline = c.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                        out.push_str(&format!("{cfile}:{cline} {cname}; "));
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    if omitted > 0 {
+        out.push_str(&format!("… {omitted} more symbol(s) not shown\n"));
+    }
+
+    if !unmapped.is_empty() {
+        // Hits the graph cannot place stay verbatim: a summary must never drop
+        // a match the command actually found.
+        out.push_str("\nUnmapped matches (kept verbatim):\n");
+        for (path, line, content) in unmapped {
+            out.push_str(&format!("  {path}:{line}: {content}\n"));
+        }
+    }
+
+    if excerpt_lines > 0 {
+        let mut shown = 0usize;
+        let mut lines = output.lines().peekable();
+        out.push_str("\nExcerpt of the original output:\n");
+        while let Some(line) = lines.next() {
+            if shown >= excerpt_lines {
+                let rest = lines.count() + 1;
+                out.push_str(&format!(
+                    "  … {rest} more line(s), run the command again if needed\n"
+                ));
+                break;
+            }
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+            shown += 1;
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

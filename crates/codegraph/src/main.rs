@@ -2059,7 +2059,7 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         let _ = record_session_edit(&root, session_id, &file);
     }
 
-    let Some(result) = payload.tool_result.clone() else {
+    let Some(mut result) = payload.tool_result.clone() else {
         return Ok(());
     };
     let output = collect_text(&result);
@@ -2114,10 +2114,9 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         }
     };
 
-    let enrichment =
+    let outcome =
         match codegraph_hook::decide_posttooluse(Arc::new(api), &root, &payload, &output).await {
-            Ok(Some(e)) => e,
-            Ok(None) => return Ok(()),
+            Ok(outcome) => outcome,
             Err(e) => {
                 if explain {
                     eprintln!("codegraph hook: enrichment failed: {e}");
@@ -2126,72 +2125,162 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
             }
         };
 
-    if explain {
-        for line in &enrichment.explain {
-            eprintln!("{line}");
-        }
-    }
-    let Some(block) = enrichment.block.filter(|b| !b.is_empty()).or_else(|| {
-        enrichment
-            .json
-            .as_ref()
-            .and_then(|j| serde_json::to_string(j).ok())
-    }) else {
+    let Some(outcome) = outcome else {
         return Ok(());
     };
 
-    // Oversized results arrive as a plain string and cannot be echoed back;
-    // fall back to additionalContext in that case.
-    let truncated = result
-        .as_object()
-        .map(|m| {
-            m.get("toolResultTruncated")
-                .or_else(|| m.get("tool_response_truncated"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-
-    // On Grok, a `read_file`/`Read` result is an object whose schema Grok
-    // validates against. Appending the enrichment block to any of its fields
-    // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
-    // never reaches the model. Send the block as `additionalContext` instead,
-    // which Grok accepts regardless of tool shape.
-    let grok_read = agent.eq_ignore_ascii_case("grok")
-        && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
-
-    if !truncated && grok_read {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": block,
+    match outcome {
+        codegraph_hook::Outcome::Pass => Ok(()),
+        codegraph_hook::Outcome::Enrich { block } => {
+            if explain {
+                eprintln!("codegraph hook: enrich block ({} bytes)", block.len());
             }
-        });
-        println!("{out}");
-        return Ok(());
+            if block.is_empty() {
+                return Ok(());
+            }
+            // Oversized results arrive as a plain string and cannot be echoed back;
+            // fall back to additionalContext in that case.
+            let truncated = result
+                .as_object()
+                .map(|m| {
+                    m.get("toolResultTruncated")
+                        .or_else(|| m.get("tool_response_truncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            // On Grok, a `read_file`/`Read` result is an object whose schema Grok
+            // validates against. Appending the enrichment block to any of its fields
+            // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
+            // never reaches the model. Send the block as `additionalContext` instead,
+            // which Grok accepts regardless of tool shape.
+            let grok_read = agent.eq_ignore_ascii_case("grok")
+                && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
+
+            if !truncated && grok_read {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                println!("{out}");
+                return Ok(());
+            }
+
+            // Prefer appending to the model-facing text in the result itself; fall
+            // back to additionalContext when the shape is unknown or truncated.
+            let mut updated = result.clone();
+            if !truncated && append_text(&mut updated, &block) {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedToolOutput": updated,
+                    }
+                });
+                println!("{out}");
+            } else {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": block,
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
+        codegraph_hook::Outcome::Hijack { text, orig_bytes } => {
+            if explain {
+                eprintln!(
+                    "codegraph hook: hijack output ({orig_bytes} bytes -> {} bytes)",
+                    text.len()
+                );
+            }
+            let truncated = result
+                .as_object()
+                .map(|m| {
+                    m.get("toolResultTruncated")
+                        .or_else(|| m.get("tool_response_truncated"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+
+            // Hijack is only meaningful when we can actually replace the model-facing
+            // text. If we cannot echo back (truncated or unknown shape), fall back to
+            // enrichment so nothing disappears silently — and record that hijack failed.
+            if truncated {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": "CodeGraph hijack failed: result truncated, showing full output.",
+                    }
+                });
+                println!("{out}");
+                return Ok(());
+            }
+
+            if replace_text(&mut result, &text) {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "updatedToolOutput": result,
+                    }
+                });
+                println!("{out}");
+            } else {
+                let out = json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": format!("CodeGraph replaced {orig_bytes} bytes of output; shape could not be echoed. Full text: rg -F <pattern> <files>"),
+                    }
+                });
+                println!("{out}");
+            }
+            Ok(())
+        }
     }
+}
 
-    // Prefer appending to the model-facing text in the result itself; fall
-    // back to additionalContext when the shape is unknown or truncated.
-    let mut updated = result.clone();
-    if !truncated && append_text(&mut updated, &block) {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedToolOutput": updated,
+/// Rewrite the model-facing text inside `result` with `text`.
+///
+/// Walks the same text-holding fields as [`append_text`] so the replacement
+/// lands where the model actually reads it. Returns false when no suitable
+/// field exists.
+fn replace_text(value: &mut Value, text: &str) -> bool {
+    match value {
+        Value::String(s) => {
+            *s = text.to_string();
+            true
+        }
+        Value::Array(items) => items.iter_mut().any(|v| replace_text(v, text)),
+        Value::Object(map) => {
+            const KEYS: &[&str] = &[
+                "output_for_prompt",
+                "stdout",
+                "output",
+                "content",
+                "text",
+                "result",
+            ];
+            for key in KEYS {
+                if let Some(v) = map.get_mut(*key) {
+                    if replace_text(v, text) {
+                        return true;
+                    }
+                }
             }
-        });
-        println!("{out}");
-    } else {
-        let out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": block,
+            for v in map.values_mut() {
+                if replace_text(v, text) {
+                    return true;
+                }
             }
-        });
-        println!("{out}");
+            false
+        }
+        _ => false,
     }
-    Ok(())
 }
 
 /// True when `payload` names the given tool (Grok camelCase and Claude

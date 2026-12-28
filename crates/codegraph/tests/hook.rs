@@ -1007,3 +1007,240 @@ fn posttooluse_off_passes_through() {
         "mode off should pass through"
     );
 }
+
+/// Write a big function whose body produces many grep hits on distinct lines.
+/// Line 1 is an import (no symbol), so a hit there must block hijack.
+fn write_big_fn(dir: &Path) {
+    let mut src = String::from("use std::fmt;\n\nfn big() {\n");
+    for i in 0..60 {
+        src.push_str(&format!("    let value_{i} = compute({i});\n"));
+    }
+    src.push_str("}\n\nfn compute(n: u32) -> u32 {\n    n + 1\n}\n");
+    std::fs::write(dir.join("big.rs"), src).unwrap();
+}
+
+/// `[hooks]` thresholds plus the per-module action that actually enables hijack.
+fn hijack_config(dir: &Path, action: &str, extra: &str) {
+    std::fs::write(
+        dir.join(".codegraph").join("config.toml"),
+        format!(
+            "[hooks]\nenabled = true\nskip_trivial_shell = false\nhijack_min_bytes = 100\nhijack_max_bytes = 4000\nhijack_excerpt_lines = 3\n{extra}\n[modules.grep]\nkind = \"tool\"\n[modules.grep.settings]\naction = \"{action}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn posttooluse_hijacks_large_grep_output() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    hijack_config(&root, "hijack", "");
+
+    // 60 hits, all inside `big`, so every line resolves to a symbol.
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let orig_len = output.len();
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.starts_with("CodeGraph replaced"), "{updated}");
+    assert!(updated.contains("big"), "{updated}");
+    assert!(updated.contains("Full text"), "{updated}");
+    assert!(
+        updated.len() < orig_len,
+        "replacement {} should be shorter than {orig_len}:\n{updated}",
+        updated.len()
+    );
+}
+
+#[test]
+fn posttooluse_hijack_keeps_an_unmapped_hit_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    hijack_config(&root, "hijack", "");
+
+    // A hit on the `use` line maps to no symbol, so hijack must not drop it.
+    let mut output = String::from("big.rs:1:use std::fmt;\n");
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("CodeGraph replaced"), "{updated}");
+    assert!(updated.contains("Unmapped matches"), "{updated}");
+    assert!(updated.contains("use std::fmt;"), "{updated}");
+}
+
+#[test]
+fn posttooluse_hijack_is_off_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(out.contains("-- codegraph enrichment --"), "{out}");
+    assert!(!out.contains("CodeGraph replaced"), "{out}");
+}
+
+#[test]
+fn read_block_is_a_compact_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "read_file",
+        "cwd": root,
+        "tool_input": { "target_file": "a.rs" },
+        "tool_result": "fn foo() {\n    bar();\n}\n\nfn bar() {}\n"
+    });
+    let out = run_hook(&root, &payload, "grok", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    // Grok read results are objects; the block arrives as context.
+    let block = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(block.contains("-- codegraph enrichment --"), "{block}");
+    // Pointer form: counts inline, no caller/callee name list.
+    assert!(block.contains("callers("), "{block}");
+    assert!(!block.contains("  callers ("), "{block}");
+    assert!(
+        block.len() < 400,
+        "pointer block grew to {} bytes:\n{block}",
+        block.len()
+    );
+}
+
+#[test]
+fn posttooluse_block_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmax_block_bytes = 300\n",
+    )
+    .unwrap();
+
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let updated = v["hookSpecificOutput"]["updatedToolOutput"]
+        .as_str()
+        .expect("updated output");
+    assert!(updated.contains("block truncated"), "{updated}");
+    // The original grep output stays; only the appended block is capped.
+    assert!(
+        updated.len() < 3000,
+        "output + block grew to {} bytes",
+        updated.len()
+    );
+}
+
+#[test]
+fn posttooluse_shadow_records_would_hijack_without_replacing() {
+    let dir = tempfile::tempdir().unwrap();
+    write_big_fn(dir.path());
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    hijack_config(&root, "enrich", "");
+
+    let mut output = String::new();
+    for i in 4..=63 {
+        output.push_str(&format!(
+            "big.rs:{i}:    let value_{} = compute({});\n",
+            i - 4,
+            i - 4
+        ));
+    }
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "grep -nH value big.rs" },
+        "tool_result": output
+    });
+    let out = run_hook(&root, &payload, "claude", false);
+    assert!(out.contains("-- codegraph enrichment --"), "{out}");
+    assert!(!out.contains("CodeGraph replaced"), "{out}");
+
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join(".codegraph/telemetry"))
+        .expect("telemetry dir")
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert!(text.contains("shadow_would_hijack"), "{text}");
+    assert!(text.contains("shadow_orig_bytes"), "{text}");
+}

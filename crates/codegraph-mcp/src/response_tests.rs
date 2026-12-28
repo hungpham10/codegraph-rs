@@ -138,9 +138,9 @@ fn minimal_format_name_round_trips() {
 #[test]
 fn every_registered_tool_advertises_output_controls() {
     let tools = tools::rmcp_tools();
-    // 38 visible tools after Phase 3: one merged flow tool, no hidden aliases,
-    // and `codegraph_proof` added.
-    assert_eq!(tools.len(), 38);
+    // 39 visible tools: one merged flow tool, no hidden aliases,
+    // `codegraph_proof`, and `codegraph_file_symbols`.
+    assert_eq!(tools.len(), 39);
     for tool in tools {
         let props = &tool.input_schema["properties"];
         assert!(props.get("detail").is_some(), "{}", tool.name);

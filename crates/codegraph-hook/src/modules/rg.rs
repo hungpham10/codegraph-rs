@@ -128,6 +128,10 @@ impl ToolModule for RgModule {
         "rg"
     }
 
+    fn action(&self) -> &str {
+        &self.settings.action
+    }
+
     fn matches(&self, inv: &ToolInvocation) -> bool {
         if inv.surface != crate::envelope::Surface::Shell {
             return false;
@@ -198,7 +202,7 @@ impl ToolModule for RgModule {
         inv: &ToolInvocation,
         output: &str,
     ) -> anyhow::Result<Option<Enrichment>> {
-        if self.settings.action != "enrich" {
+        if !matches!(self.settings.action.as_str(), "enrich" | "hijack") {
             return Ok(None);
         }
         let matches = parse_rg_output(output, inv.workspace_root.clone());

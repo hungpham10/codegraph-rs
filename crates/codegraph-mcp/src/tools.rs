@@ -255,6 +255,14 @@ pub fn tool_defs() -> Vec<ToolDef> {
             json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         ),
         tool(
+            "codegraph_file_symbols",
+            "Symbol map for one indexed file: every function/method/class with its line range, kind and signature. Use it instead of reading a whole file, then read only the symbol you need.",
+            json!({ "type": "object", "properties": {
+                "file": { "type": "string", "description": "Project-relative path, or an unambiguous suffix such as `search.rs`." },
+                "limit": { "type": "integer", "default": 200, "description": "Max symbols to return (1-2000)." }
+            }, "required": ["file"] }),
+        ),
+        tool(
             "codegraph_status",
             "Health overview: statistics for code, document and binary graphs, and which datasets exist (is the workspace indexed?). Includes code: {symbols, chains, edges, files, next_id}, doc: {documents, nodes}, binary: full BinStats.",
             json!({ "type": "object", "properties": {} }),
@@ -939,6 +947,41 @@ pub async fn dispatch_with_api(
                 )));
             }
             emit(root.as_str(), &out.page)
+        }
+        "codegraph_file_symbols" => {
+            let file = arg_str(&args, "file")?;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(200)
+                .clamp(1, 2000) as usize;
+            let info = api.file_at(file).await;
+            let mut syms = api.symbols_in_file(file, limit + 1).await;
+            let truncated = syms.len() > limit;
+            syms.truncate(limit);
+            if info.is_none() && syms.is_empty() {
+                return Err(Error::Other(format!(
+                    "file not indexed: {file}. Use codegraph_graphcode_files to list indexed paths."
+                )));
+            }
+            let detail = detail_from_args(&args, session_detail);
+            let format = format_from_args(&args, session_format);
+            let symbols: Vec<Value> = syms
+                .iter()
+                .map(|s| symbol_json(root.as_str(), s, detail, format))
+                .collect();
+            emit_value(
+                root.as_str(),
+                json!({
+                    "file": info.as_ref().map(|f| f.path.clone()).unwrap_or_else(|| file.to_string()),
+                    "language": info.as_ref().map(|f| f.language.clone()),
+                    "lines": info.as_ref().map(|f| f.lines),
+                    "bytes": info.as_ref().map(|f| f.bytes),
+                    "count": symbols.len(),
+                    "truncated": truncated,
+                    "symbols": symbols,
+                }),
+            )
         }
         "codegraph_graphcode_files" => {
             let prefix = args.get("path").and_then(|v| v.as_str()).unwrap_or("");

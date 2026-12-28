@@ -27,6 +27,7 @@ pub mod telemetry;
 
 pub use config::{load, HooksConfig, ToolModuleRaw};
 pub use decide::{decide_posttooluse, decide_pretooluse, Action};
+pub use enrich::{hijack_block, Outcome};
 pub use envelope::HookPayload;
 pub use features::Features;
 pub use modules::ToolInvocation;

@@ -100,6 +100,58 @@ without the function name. `enabled = false` on a module disables it;
 `grep` / `rg` sets which shell programs route to the module (defaults:
 `grep`, `egrep`, `fgrep` and `rg`).
 
+### Per-module `action`: append or replace
+
+Each module's `action` decides what happens to the model-facing output:
+
+| `action` | Behavior |
+|---|---|
+| `enrich` (default) | Append the call-graph block after the real output. |
+| `hijack` | Replace the output with a compact CodeGraph summary. The real command still runs; the scrollback and transcript keep its output. |
+| `off` | Nothing. |
+
+`hijack` is enabled per module, e.g.:
+
+```toml
+[modules.rg.settings]
+action = "hijack"
+```
+
+It only replaces when **all** of these hold: the module is grep / rg /
+native-grep, the output is at least `[hooks] hijack_min_bytes`, every matched
+line resolves to a symbol (no unresolved or ambiguous hit), the replacement fits
+`hijack_max_bytes`, and it is less than half the original. Otherwise the hook
+falls back to `enrich`, so no match disappears silently.
+
+```toml
+[hooks]
+hijack_action = "module"    # module (default) | off | hijack
+hijack_min_bytes = 4000
+hijack_max_bytes = 2000
+hijack_max_symbols = 12     # symbols listed in the replacement
+hijack_excerpt_lines = 10
+max_block_bytes = 0         # 0 = unlimited; caps an enrich block, not the output
+```
+
+Hits the graph cannot place (an import, a comment, a line outside any symbol)
+are **kept verbatim** under `Unmapped matches` in the replacement, so a summary
+never drops a match the command found. If more than 50 such lines exist the
+replacement is refused (`shadow_no_coverage`) because inlining them would cost
+as much as the original.
+
+`hijack_action` overrides the per-module switch: `"off"` disables hijack
+everywhere, `"hijack"` forces it for the grep family, `"module"` defers.
+
+With the default (`enrich`), the hook still measures every candidate and writes
+a shadow event (`policy.arm` = `shadow_would_hijack`, `shadow_no_symbol`,
+`shadow_no_saving`, `shadow_block_too_big`) with `shadow_orig_bytes` /
+`shadow_emitted_bytes`. Use that to pick thresholds before turning hijack on.
+
+`read_file` / `Read` blocks are pointer-only by default (`pointer_only = true`):
+one line per symbol with caller/callee **counts** instead of names. A read block
+rides on content the agent asked for, so names rarely match the requested window
+and cost input tokens without answering the read.
+
 `read_file` / `Read` reads are enriched too: a whole-file read has no line
 anchors, so the block lists the symbols defined in the file with their callers
 and callees. Flow stays off by default to keep a read cheap.
@@ -111,6 +163,7 @@ include_flow = false           # expensive on a whole-file read
 max_symbols = 12
 max_callers = 5
 max_callees = 5
+pointer_only = true            # counts only; false restores caller/callee names
 ```
 
 A windowed read (`offset` / `limit`) only summarizes the symbols that intersect

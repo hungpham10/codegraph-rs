@@ -5,6 +5,16 @@
 #
 # Settings are merged key-by-key over the shipped defaults, so a project can
 # override e.g. `include_flow` without restating the rest.
+#
+# `action` picks what the module does with the model-facing output:
+#   "enrich" (default) — append the call-graph block after the real output;
+#   "hijack"           — replace the output with a compact CodeGraph summary
+#                        when it is large, every hit maps to a symbol, and the
+#                        replacement is less than half the original (± the
+#                        [hooks] hijack_min_bytes / hijack_max_bytes bounds).
+#   "off"              — do nothing.
+# Hijack is enabled per module; `[hooks] hijack_action` is an override
+# ("off" disables it everywhere, "hijack" forces it, "module" defers).
 
 [modules.grep]
 kind = "tool"
@@ -100,6 +110,10 @@ enabled = true
 tools = ["read_file", "Read"]
 normalize = false
 action = "enrich"
+# One line per symbol with caller/callee counts only. A read block rides on
+# content the agent already asked for, so caller names rarely match the
+# requested window and cost input tokens without answering it.
+pointer_only = true
 include_symbol = true
 include_callers = true
 callers_depth = 1
@@ -116,3 +130,10 @@ code_files_only = true
 enabled = true
 freshness = "strict"
 max_matches = 200
+# Per-module hijack override: "module" (default) defers to each module's
+# `action`; "off" disables hijack everywhere; "hijack" forces it for the
+# grep/rg/native-grep family.
+hijack_action = "module"
+hijack_min_bytes = 4000
+hijack_max_bytes = 2000
+hijack_excerpt_lines = 10

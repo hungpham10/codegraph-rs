@@ -329,6 +329,9 @@ pub struct GraphScan {
     pub facts: Vec<SymbolFacts>,
     /// Lines that mapped to no symbol (file outside the index, blank line…).
     pub unresolved: u32,
+    /// The hits behind `unresolved`, as `(path, line)`. A replacement keeps
+    /// these lines verbatim so no match disappears.
+    pub unresolved_hits: Vec<(String, u32)>,
 }
 
 impl GraphScan {
@@ -374,10 +377,14 @@ pub fn distinct_ids(ids: &[Option<u64>]) -> (Vec<u64>, u32) {
 /// distinct symbol. Four graph queries per distinct symbol, never per line.
 pub async fn gather_symbol_facts(api: &GraphApi, matches: &[(String, u32)]) -> GraphScan {
     let mut resolved: Vec<(Option<u64>, Option<codegraph_core::Symbol>)> = Vec::new();
+    let mut unresolved_hits: Vec<(String, u32)> = Vec::new();
     for (path, line) in matches {
         match api.symbol_at(path, *line).await {
             Some(sym) => resolved.push((Some(sym.id), Some(sym))),
-            None => resolved.push((None, None)),
+            None => {
+                unresolved_hits.push((path.clone(), *line));
+                resolved.push((None, None));
+            }
         }
     }
 
@@ -422,7 +429,11 @@ pub async fn gather_symbol_facts(api: &GraphApi, matches: &[(String, u32)]) -> G
         });
     }
 
-    GraphScan { facts, unresolved }
+    GraphScan {
+        facts,
+        unresolved,
+        unresolved_hits,
+    }
 }
 
 /// Candidate block size for L1 pointer: one compact line per symbol.

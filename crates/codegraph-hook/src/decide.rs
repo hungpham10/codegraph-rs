@@ -17,16 +17,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{load, load_intel, load_telemetry};
+use crate::enrich::hijack_block;
 use crate::envelope::HookPayload;
 use crate::features::extract;
-use crate::intel::IntelEngine;
 use crate::modules::{MatchedModule, ModuleHost, Normalized, ToolInvocation};
 use crate::route::{decide as route_decide, Level};
 use crate::shell::{analyze_command, is_pipe_filter, reassemble_command};
 use crate::state::session_key;
 use crate::telemetry::{
-    decision_event, feature_map, BudgetBody, CostBody, DecisionBody, EvidenceItem, PolicyRef,
-    RunRef, Telemetry,
+    decision_event, feature_map, CostBody, DecisionBody, EvidenceItem, PolicyRef, RunRef, Telemetry,
 };
 
 /// Action decided by the hook.
@@ -341,12 +340,17 @@ pub fn log_skipped(root: &Utf8PathBuf, payload: &HookPayload, output: &str, reas
 /// P0 behavior: telemetry + shadow decision are computed, but output is only
 /// changed when `mode == "full"` (current behavior). `mode == "adaptive"`
 /// does not yet alter output; it logs what it would have done.
+///
+/// Returns `None` when nothing is emitted (pass-through). When `hooks.hijack_action`
+/// is `"hijack"` and the output is large enough with every hit mapped to a
+/// symbol, the model-facing output is replaced by a compact summary instead of
+/// only appending a block.
 pub async fn decide_posttooluse(
     api: Arc<GraphApi>,
     root: &Utf8PathBuf,
     payload: &HookPayload,
     output: &str,
-) -> anyhow::Result<Option<crate::enrich::Enrichment>> {
+) -> anyhow::Result<Option<crate::enrich::Outcome>> {
     let (hooks, modules) = load(root);
     if !hooks.enabled || output.is_empty() {
         return Ok(None);
@@ -370,9 +374,6 @@ pub async fn decide_posttooluse(
     };
 
     // Feature extraction (async: calls graph for fan_in/fan_out/etc).
-    // Persisted session state so `repeat_search`, `tool_calls_in_episode`,
-    // `edits_unread` and the episode boundary reflect real history instead of
-    // being zero on every invocation. Saved again after each decision below.
     let mut state = crate::state::load(root, &session_key_str, session_source);
     state.inc_tool_calls();
     let (features, scan) = extract(
@@ -386,7 +387,7 @@ pub async fn decide_posttooluse(
     )
     .await;
 
-    // Rule-based decision (P1 table). Used as fallback and as champion input at P2.
+    // Rule-based decision (P1 table): the enrichment level for this call.
     let rule_decision = route_decide(
         api.as_ref(),
         root,
@@ -397,68 +398,29 @@ pub async fn decide_posttooluse(
         hooks.shadow,
     );
 
-    // P2 intelligence engine: champion + epsilon-greedy explorer.
-    let mut engine = IntelEngine::new(
-        root.join(".codegraph")
-            .join("intel")
-            .as_std_path()
-            .to_path_buf(),
-        intel_cfg.epsilon,
-        intel_cfg.epsilon_cap_per_session,
-        intel_cfg.p_min,
-    );
-
-    // Feature vector for decision model (scores derived from rule decision + costs).
-    let scores = [
-        rule_level_score(&rule_decision, &features, 0),
-        rule_level_score(&rule_decision, &features, 1),
-        rule_level_score(&rule_decision, &features, 2),
-    ];
-
-    // Explore/exploit pick, masked by P(success) ≥ P_min.
-    let pick = engine.pick(&scores);
-
-    // Emptiness is decided by the emitting module, not by the feature scan:
-    // `scan.facts` only describes grep output, so a Read payload (no
-    // `file:line` lines) would look empty even though the read module can
-    // summarize its symbols. `emit_evidence` returns `None` when the module
-    // yields no symbols, and telemetry below reports the level that was
-    // actually emitted.
-
-    // Mode dispatch:
-    //   off        -> pass through (no enrichment)
-    //   full       -> current behaviour (block + caller/callee/flow)
-    //   minimal    -> Level 1 pointer only (id, loc, counts)
-    //   adaptive   -> P2 pick (rule-based fallback if no engine)
-    //   shadow     -> emit like full, decision already logged
-    let mut level_for_emission = match hooks.mode.as_str() {
+    // Mode dispatch for the append path. Hijack is decided separately below.
+    let level_for_emission = match hooks.mode.as_str() {
         "off" => return Ok(None),
-        "full" => None,
         "minimal" => Some(Level::L1),
-        "shadow" => None,
-        "adaptive" => pick.map(|p| match p.action {
-            0 => Level::L0,
-            1 => Level::L1,
-            _ => Level::L2,
-        }),
-        _ => None,
-    };
-    if hooks.mode == "adaptive" && pick.is_none() {
-        // All actions masked by P_min — fall back to the rule table's verdict so
-        // telemetry still fires and the agent gets a consistent response.
-        level_for_emission = Some(match rule_decision.level {
+        "adaptive" => Some(match rule_decision.level {
             crate::route::Level::L0 => Level::L0,
             crate::route::Level::L1 => Level::L1,
             crate::route::Level::L2 => Level::L2,
-        });
-    }
+        }),
+        _ => None,
+    };
 
     let mut host = ModuleHost::new();
     for (id, raw) in &modules {
         host.apply_settings(id, raw);
     }
 
-    // Emit enrichment (native tool path or shell path), capturing real bytes.
+    // Only grep/rg/native-grep are candidates for hijack in Phase 1; Read is
+    // deliberately excluded until the read-before-edit case is understood.
+    // The module decides eligibility, not the tool name: a shell `rg` arrives
+    // as `run_terminal_command`.
+    let hijack_module: MatchedModule;
+
     let emitted_enrichment = if payload.surface == crate::envelope::Surface::Tool {
         let Some(inv) = ToolInvocation::from_payload(payload) else {
             return Ok(None);
@@ -466,6 +428,7 @@ pub async fn decide_posttooluse(
         let Some(matched) = route_tool(&host, &inv) else {
             return Ok(None);
         };
+        hijack_module = matched;
         emit_enriched(
             api.as_ref(),
             &host,
@@ -478,7 +441,6 @@ pub async fn decide_posttooluse(
         )
         .await?
     } else {
-        // Shell path.
         let Some(inv) = shell_invocation_from_payload(payload) else {
             return Ok(None);
         };
@@ -496,6 +458,7 @@ pub async fn decide_posttooluse(
         let Some(matched) = host.route(&seg_inv) else {
             return Ok(None);
         };
+        hijack_module = matched;
         emit_enriched(
             api.as_ref(),
             &host,
@@ -508,63 +471,96 @@ pub async fn decide_posttooluse(
         )
         .await?
     };
-    let emitted_bytes = emitted_enrichment
-        .as_ref()
-        .and_then(|e| e.block.as_ref())
-        .map(|b| b.len())
-        .unwrap_or(0);
 
-    // Record a decision sample for reward labeling (P2): action taken,
-    // level emitted, real bytes. `emitted_level` is the level that actually
-    // produced output: when the module yielded no symbols the hook emits
-    // nothing, so the transcript and telemetry both see L0.
-    let planned_level = pick
-        .map(|p| level_to_str(p.action).to_string())
-        .unwrap_or_else(|| format!("{:?}", rule_decision.level));
-    let emitted_level = if emitted_bytes == 0 {
-        "L0".to_string()
-    } else if planned_level == "L2"
-        && !emitted_enrichment
-            .as_ref()
-            .and_then(|e| e.block.as_ref())
-            .map(|b| b.contains("\"v\":1"))
-            .unwrap_or(false)
-    {
-        // L2 evidence exceeded the budget and degraded to the pointer block.
-        "L1".to_string()
+    // Hijack is per module (`[modules.<id>.settings] action = "hijack"`).
+    // `[hooks] hijack_action` is an override: "off" disables it everywhere,
+    // "hijack" forces it, anything else defers to the module.
+    let family_eligible = matches!(
+        hijack_module,
+        MatchedModule::Grep | MatchedModule::Rg | MatchedModule::NativeGrep
+    );
+    let hijack_enabled = match hooks.hijack_action.as_str() {
+        "off" => false,
+        "hijack" => family_eligible,
+        _ => family_eligible && host.action_of(hijack_module) == "hijack",
+    };
+
+    // Any grep-family module measures the candidate (shadow) so the threshold
+    // comes from data, even when the module only enriches.
+    let orig_bytes = output.len();
+    let size_candidate = family_eligible && orig_bytes >= hooks.hijack_min_bytes;
+    // Hits the graph cannot place are kept verbatim in the replacement, so they
+    // do not veto hijack. Past a small bound they would dominate the text, and
+    // the replacement would be refused by the size check anyway.
+    let unmapped: Vec<(String, u32, String)> = if size_candidate {
+        let keys: std::collections::HashSet<(String, u32)> = scan
+            .unresolved_hits
+            .iter()
+            .map(|(p, l)| (crate::enrich::normalize_path(p, None), *l))
+            .collect();
+        crate::enrich::parse_match_lines(output, None)
+            .into_iter()
+            .filter(|(p, l, _)| keys.contains(&(p.clone(), *l)))
+            .collect()
     } else {
-        planned_level.clone()
+        Vec::new()
     };
-    let emitted_action = match emitted_level.as_str() {
-        "L0" => 0,
-        "L1" => 1,
-        _ => 2,
-    };
-    let mut emitted_reasons = rule_decision.reasons.clone();
-    if emitted_bytes == 0 && planned_level != "L0" {
-        emitted_reasons.push("no_symbol".to_string());
+    let too_many_unmapped = unmapped.len() > 50;
+
+    let mut shadow_verdict: Option<(&'static str, usize)> = None;
+    let mut hijack_text: Option<String> = None;
+    if size_candidate && too_many_unmapped {
+        shadow_verdict = Some(("shadow_no_coverage", 0));
+    } else if size_candidate {
+        if let Some(enrichment) = &emitted_enrichment {
+            let symbols: Vec<serde_json::Value> = match &enrichment.json {
+                Some(value) => evidence_symbols(value),
+                None => Vec::new(),
+            };
+            let text = hijack_block(
+                enrichment,
+                output,
+                orig_bytes,
+                hooks.hijack_excerpt_lines,
+                hooks.hijack_max_symbols,
+                &unmapped,
+            );
+            // A useful replacement needs a symbol, fits the cap, and really
+            // saves space (less than half the original output).
+            let verdict = if symbols.is_empty() {
+                "shadow_no_symbol"
+            } else if text.len() > hooks.hijack_max_bytes {
+                "shadow_block_too_big"
+            } else if text.len() * 2 >= orig_bytes {
+                "shadow_no_saving"
+            } else {
+                "shadow_would_hijack"
+            };
+            shadow_verdict = Some((verdict, text.len()));
+            if hijack_enabled && verdict == "shadow_would_hijack" {
+                hijack_text = Some(text);
+            }
+        }
+    }
+    if let Some((verdict, emitted)) = shadow_verdict {
+        crate::telemetry::emit_shadow_skip(root, payload, &features, verdict, orig_bytes, emitted);
     }
 
-    state.record_decision(emitted_action, &emitted_level, emitted_bytes as u64);
+    let outcome = match (hijack_text, emitted_enrichment) {
+        (Some(text), _) => crate::enrich::Outcome::Hijack { text, orig_bytes },
+        (None, Some(enrichment)) => crate::enrich::Outcome::Enrich {
+            block: cap_block(enrich_text(&enrichment), hooks.max_block_bytes),
+        },
+        (None, None) => crate::enrich::Outcome::Pass,
+    };
 
-    // Update session counters with real emitted bytes so cost telemetry and
-    // per-episode counters reflect actual hook output.
-    state.inc_emit();
-    state.inc_bytes(emitted_bytes as u64);
+    let emitted_bytes = match &outcome {
+        crate::enrich::Outcome::Hijack { text, .. } => text.len(),
+        crate::enrich::Outcome::Enrich { block } => block.len(),
+        crate::enrich::Outcome::Pass => 0,
+    };
 
-    // P2 reward label: reward = 1.0 when a block was emitted (agent got
-    // context), 0.0 when nothing was emitted. This is a heuristic prior — the
-    // real reward (block actually used vs agent refetched) is learned from
-    // repeat reads / searches in Phase 4.
-    let reward = if emitted_bytes > 0 { 1.0 } else { 0.0 };
-    let lr = 0.1;
-    let feats = features.as_vec();
-    engine.update(&feats, emitted_action, reward, lr);
-    let _ = engine.save();
-    let _ = crate::state::save(root, &state);
-
-    // Build telemetry event (always, even when we skip enrich), now with real
-    // block bytes. Safe because mode==off returned above.
+    // Build telemetry event (always, even when we skip enrich).
     if telemetry_cfg.enabled {
         let sink: Box<dyn crate::telemetry::Sink> = Box::new(crate::telemetry::FileSink::new(
             root.join(&telemetry_cfg.dir),
@@ -580,45 +576,23 @@ pub async fn decide_posttooluse(
             repo: repo_hash,
             hook_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         };
-        // Without a trained champion the pick is the rule table's verdict; label
-        // it as such instead of claiming a learned policy acted.
-        let has_champion = engine.champion.is_some();
-        let (arm, propensity) = match (&pick, has_champion) {
-            (Some(p), true) => (
-                match p.arm {
-                    crate::intel::Arm::Champion => "champion".to_string(),
-                    crate::intel::Arm::Explore => "explore".to_string(),
-                },
-                p.propensity,
-            ),
-            _ => ("rules".to_string(), 1.0),
-        };
         let policy = PolicyRef {
-            version: if has_champion { "champion" } else { "rules-0" }.to_string(),
+            version: "rules-0".to_string(),
             mode: hooks.mode.clone(),
-            arm,
-            propensity: Some(propensity),
+            arm: "rules".to_string(),
+            propensity: Some(1.0),
             experiment: None,
         };
+        let level = match &outcome {
+            crate::enrich::Outcome::Hijack { .. } => "hijack",
+            crate::enrich::Outcome::Enrich { .. } => "enrich",
+            crate::enrich::Outcome::Pass => "pass",
+        };
         let decision_body = DecisionBody {
-            level: emitted_level.clone(),
-            reasons: emitted_reasons.clone(),
-            budget: if hooks.budget_bytes > 0 {
-                Some(BudgetBody {
-                    cap: hooks.budget_bytes as u64,
-                    used: emitted_bytes as u64,
-                    truncated: emitted_bytes > hooks.budget_bytes,
-                })
-            } else {
-                None
-            },
-            // Only meaningful once a champion exists: the rule table's score is a
-            // heuristic prior, not a calibrated success probability.
-            p_success: if has_champion {
-                pick.map(|p| sigmoid(p.scores[p.action as usize]))
-            } else {
-                None
-            },
+            level: level.to_string(),
+            reasons: vec![level.to_string()],
+            budget: None,
+            p_success: None,
         };
         let cost = CostBody {
             block_bytes: emitted_bytes as u64,
@@ -641,7 +615,7 @@ pub async fn decide_posttooluse(
         let _ = telemetry.flush();
     }
 
-    Ok(emitted_enrichment)
+    Ok(Some(outcome))
 }
 
 /// Emit enrichment through the matched module, honouring `level`:
@@ -730,6 +704,44 @@ fn render_pointer_block(enrichment: &crate::enrich::Enrichment) -> Option<String
         out.push('\n');
     }
     Some(out)
+}
+
+/// Cut an enrichment block at a line boundary when it exceeds `cap` bytes.
+///
+/// A 20 KB block next to a grep result costs more input than the result itself,
+/// so the cap keeps the head (the symbols already ranked) and points at the
+/// query tools for the rest. `cap == 0` keeps the block whole.
+fn cap_block(text: String, cap: usize) -> String {
+    if cap == 0 || text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(nl) = text[..end].rfind('\n') {
+        end = nl;
+    }
+    let mut out = text;
+    out.truncate(end);
+    out.push_str("\n… block truncated (codegraph_symbol / codegraph_callers have the detail)\n");
+    out
+}
+
+/// Text to append for an enrichment: the rendered block, else its JSON payload
+/// (`format = "json"` renders no block but still has data to emit).
+fn enrich_text(enrichment: &crate::enrich::Enrichment) -> String {
+    enrichment
+        .block
+        .clone()
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            enrichment
+                .json
+                .as_ref()
+                .and_then(|j| serde_json::to_string(j).ok())
+        })
+        .unwrap_or_default()
 }
 
 /// Flatten a module's enrichment JSON into a symbol list.
@@ -833,52 +845,6 @@ async fn emit_evidence(
         json: Some(evidence),
         explain: full.explain,
     }))
-}
-
-/// Score for each level given the rule decision + features. Higher = more likely useful.
-fn rule_level_score(
-    decision: &crate::route::Decision,
-    features: &crate::features::Features,
-    action: u32,
-) -> f64 {
-    // Action 0=L0 (skip), 1=L1 (pointer), 2=L2 (evidence).
-    // Use rule decision level as prior, adjusted by cost/ambiguity signals.
-    let rule_level = match decision.level {
-        crate::route::Level::L0 => 0u32,
-        crate::route::Level::L1 => 1u32,
-        crate::route::Level::L2 => 2u32,
-    };
-    let mut score = if action == rule_level { 1.0 } else { -1.0 };
-    // Penalize expensive actions.
-    let cost_penalty = (decision.est_bytes as f64) / 1000.0;
-    score -= cost_penalty
-        * match action {
-            0 => 0.0,
-            1 => 0.5,
-            _ => 1.0,
-        };
-    // Boost L2 when ambiguity/mock present.
-    if action == 2 && (features.ambiguous > 0.0 || features.mock_count > 0.0) {
-        score += 2.0;
-    }
-    // Boost L0 when unique low fan-in.
-    if action == 0 && features.unique_symbols <= 1.0 && features.fan_in <= 1.0 {
-        score += 1.0;
-    }
-    score
-}
-
-/// Map action id to Level string.
-fn level_to_str(action: u32) -> &'static str {
-    match action {
-        0 => "L0",
-        1 => "L1",
-        _ => "L2",
-    }
-}
-
-fn sigmoid(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
 }
 
 #[cfg(test)]
