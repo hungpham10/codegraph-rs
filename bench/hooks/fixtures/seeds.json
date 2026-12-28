@@ -1,0 +1,44 @@
+[
+ {
+  "package": "burn-autodiff",
+  "module": "distributed",
+  "file": "crates/burn-autodiff/src/distributed.rs",
+  "line": 64,
+  "function": "on_register",
+  "function_line": 59,
+  "old": " == ",
+  "new": " != ",
+  "description": "negate ==",
+  "failure": "distributed::tests::final_registration_moves_gradient_until_collective_finishes --- FAILED",
+  "mutation": "if *n_required == 0 {",
+  "doc": ""
+ },
+ {
+  "package": "burn-backend",
+  "module": "backend::ops::collective",
+  "file": "crates/burn-backend/src/backend/ops/collective.rs",
+  "line": 464,
+  "function": "range",
+  "function_line": 460,
+  "old": " < ",
+  "new": " <= ",
+  "description": "tighten <",
+  "failure": "backend::ops::collective::tests::a_replicated_split_cuts_every_member_of_a_group_to_its_chunk --- FAILED",
+  "mutation": "start..start + base + usize::from(member < longer)",
+  "doc": "The indices along `dim` that `member` holds."
+ },
+ {
+  "package": "burn-backend",
+  "module": "backend::ops::modules::conv",
+  "file": "crates/burn-backend/src/backend/ops/modules/conv.rs",
+  "line": 87,
+  "function": "calculate_conv_output_shape",
+  "function_line": 80,
+  "old": " != ",
+  "new": " == ",
+  "description": "negate !=",
+  "failure": "backend::ops::modules::conv::tests::test_expect_conv2d_output_shape --- FAILED",
+  "mutation": "if weight_shape.rank() != N + 2 {",
+  "doc": "Calculate the expected output shape `[batch_size, channels_out, spatial_dims, ..]` for a convolution."
+ }
+]

@@ -1,0 +1,12 @@
+Add unit tests for the `IntoPadding::into_padding` implementations in
+`crates/burn-tensor/src/tensor/api/pad.rs`. Cover all four `impl`s:
+fixed-size array `[(usize, usize); N]`, slice `&[(usize, usize)]`, `Vec<(usize, usize)>`,
+and the backward-compatible `(left, right, top, bottom)` tuple. Include the
+fewer-pairs-than-dimensions alignment rule, the panic when too many pairs are given,
+and that the tuple maps to the last two dimensions as (top, bottom), (left, right).
+
+Put the tests in a `#[cfg(test)] mod tests` inside `pad.rs`, using `assert_eq!` and
+`#[should_panic]` where appropriate. Keep the tests fast and dependency-free.
+
+Run `cargo test -p burn-tensor --lib pad` and make sure the new tests pass.
+Do not change any non-test code.
