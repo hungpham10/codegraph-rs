@@ -92,3 +92,6 @@ No model judges the output:
 - Freshness is per file: after an agent edits a file its hits are not enriched.
   A scenario that only touches the edited file can legitimately show zero
   blocks; check the block count before attributing a difference to enrichment.
+- Stamp syncing assumes a mutation changes a line in place (the seed's `old`
+  → `new`), so line numbers and symbol ranges stay valid. A mutation that adds
+  or removes lines must be followed by a real re-index, not just a stamp update.
