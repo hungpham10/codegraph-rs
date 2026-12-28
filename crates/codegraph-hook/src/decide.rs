@@ -148,7 +148,10 @@ pub fn decide_pretooluse(root: &Utf8PathBuf, payload: &HookPayload) -> anyhow::R
         }
         // No ripgrep on this machine: translate the common invocation so the
         // command still runs (and still produces `file:line:content`).
-        if hooks.rewrite_rg && seg.program.as_deref() == Some("rg") {
+        if hooks.rewrite_rg
+            && seg.program.as_deref() == Some("rg")
+            && !crate::modules::rg::rg_available()
+        {
             if let Some(argv) = seg.argv.as_ref() {
                 let metachar = crate::modules::rg::rg_uses_regex(argv);
                 if let Some(cmd) = crate::modules::rg::rg_to_grep(argv) {

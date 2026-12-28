@@ -10,6 +10,17 @@ fn hook_bin() -> &'static str {
 }
 
 fn run_hook(dir: &Path, payload: &Value, agent: &str, explain: bool) -> String {
+    run_hook_env(dir, payload, agent, explain, &[])
+}
+
+/// Like [`run_hook`], with extra environment for the child.
+fn run_hook_env(
+    dir: &Path,
+    payload: &Value,
+    agent: &str,
+    explain: bool,
+    envs: &[(&str, &str)],
+) -> String {
     let mut cmd = Command::new(hook_bin());
     cmd.arg("hook")
         .arg("--agent")
@@ -18,6 +29,9 @@ fn run_hook(dir: &Path, payload: &Value, agent: &str, explain: bool) -> String {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     if explain {
         cmd.arg("--explain");
     }
@@ -1319,7 +1333,7 @@ fn pretooluse_rewrites_rg_to_grep_when_enabled() {
         "cwd": root,
         "tool_input": { "command": "rg -n foo crates/" }
     });
-    let out = run_hook(&root, &payload, "grok", false);
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "1")]);
     let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
     let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
         .as_str()
@@ -1336,7 +1350,7 @@ fn pretooluse_rewrites_rg_to_grep_when_enabled() {
         "cwd": root,
         "tool_input": { "command": "rg -n 'a|b' crates/" }
     });
-    let out = run_hook(&root, &payload, "grok", false);
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "1")]);
     assert!(!out.contains("grep -r"), "{out}");
 
     // rg-only flag: left alone for the missing-binary note to explain.
@@ -1346,8 +1360,30 @@ fn pretooluse_rewrites_rg_to_grep_when_enabled() {
         "cwd": root,
         "tool_input": { "command": "rg --type rust foo" }
     });
-    let out = run_hook(&root, &payload, "grok", false);
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "1")]);
     assert!(!out.contains("grep -r"), "{out}");
+}
+
+#[test]
+fn pretooluse_leaves_rg_alone_when_rg_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nrewrite_rg = true\n",
+    )
+    .unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "cwd": root,
+        "tool_input": { "command": "rg -n foo crates/" }
+    });
+    // CODEGRAPH_NO_RG=0 claims rg is installed: the command must keep using rg.
+    let out = run_hook_env(&root, &payload, "grok", false, &[("CODEGRAPH_NO_RG", "0")]);
+    assert!(!out.contains("command grep"), "{out}");
 }
 
 #[test]

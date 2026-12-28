@@ -165,6 +165,38 @@ pub(crate) fn rg_to_grep(argv: &[String]) -> Option<String> {
     Some(crate::modules::quote_command(&cmd))
 }
 
+/// True when a `rg` executable is on PATH.
+///
+/// The rewrite exists only for environments without ripgrep; when rg is present
+/// the hook must leave the command alone, because grep cannot reproduce
+/// `.gitignore` handling, smart case, or rg's regex flavour.
+pub(crate) fn rg_available() -> bool {
+    if let Ok(v) = std::env::var("CODEGRAPH_NO_RG") {
+        return !matches!(v.as_str(), "1" | "true" | "yes");
+    }
+    rg_available_in(&std::env::var("PATH").unwrap_or_default())
+}
+
+fn rg_available_in(path: &str) -> bool {
+    std::env::split_paths(path).any(|dir| {
+        let candidate = dir.join("rg");
+        std::fs::metadata(&candidate)
+            .map(|md| md.is_file() && executable(&md))
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(unix)]
+fn executable(md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    md.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_md: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// True when an rg invocation's pattern(s) use regex metachar.
 pub(crate) fn rg_uses_regex(argv: &[String]) -> bool {
     let mut explicit = false;
@@ -545,6 +577,22 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rg_available_scans_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!rg_available_in(dir.path().to_str().unwrap()));
+        let exe = dir.path().join("rg");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exe, perms).unwrap();
+        }
+        assert!(rg_available_in(dir.path().to_str().unwrap()));
     }
 
     #[test]
