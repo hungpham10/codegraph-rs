@@ -109,6 +109,7 @@ max_lines = 120
 | `style.function.max_parameters` | Style | Parameter count from the signature (`self` excluded) | `warning` |
 | `style.function.max_nesting` | Style | Nesting depth heuristic from flow markers | `warning` |
 | `style.naming` | Style | Name matches the configured glob per kind | `warning` |
+| `style.no_underscore_prefix` | Style | Variables and parameters whose name starts with `_` (Rust `_unused`, `let _guard`) | `warning` |
 | `architecture.boundary` | Architecture | Resolved call graph edges across denied layer boundaries | `blocking` |
 | `testing.missing_test` | Testing | Business logic with no reference from test paths | `required` |
 | `proof.missing_spec` | Proof | Function or method with no `fn` contract in `[codegraph.flow.settings] theory_files` | `warning` |
@@ -126,8 +127,7 @@ reporting every function. Symbols in test files are skipped
 (`skip_tests = false` disables that), and `kinds` narrows it below the default
 `["function", "method"]`.
 
-`proof.vacuous_spec` rejects contracts that prove nothing: empty contracts,
-literal-`true`-only contracts, syntactic tautologies, contradictory
+`proof.vacuous_spec` rejects contracts that prove nothing: empty contracts,literal-`true`-only contracts, syntactic tautologies, contradictory
 preconditions, and loop functions without an invariant. `skip_no_params = true`
 exempts zero-arg/self-only functions (the engine has no `result`/state model to
 express a meaningful clause for them). A contract may also declare
@@ -135,6 +135,13 @@ express a meaningful clause for them). A contract may also declare
 skipped by `proof.vacuous_spec`, and is reported as `coverage-only` by
 `codegraph lint check --spec` / `codegraph lint contracts`. See
 [`spec-language-design.md`](spec-language-design.md).
+
+`style.no_underscore_prefix` is opt-in: add
+`[[rhai.rule]] use = "style.no_underscore_prefix"` to the policy. It rejects
+variables and parameters whose name starts with `_` (Rust `_unused`,
+`let _guard = ...`) and accepts an `allow = ["<glob>"]` list for intentional
+exceptions. The bare `_` wildcard is ignored. On an existing codebase, enable it
+for changed code with `codegraph lint check --diff -` first.
 
 Severity model (least → most serious): `info`, `warning`, `required`,
 `blocking`. Layers are mapped from file-path globs; boundary edges are
@@ -145,13 +152,14 @@ entry (a layer, or a minimum function size).
 ### Writing rules (Rhai API)
 
 A rule is a Rhai script. The engine injects the facts CodeGraph already knows and
-reads back "pass" or a violation; four hooks are available:
+reads back "pass" or a violation; five hooks are available:
 
 | Hook | Facts |
 |---|---|
 | `check(sym)` | symbol map: name, kind, scope, file, line/end_line, signature, doc, language, exported, type_name, annotations, plus `type_file` (methods) and `has_spec` (when theory files are configured) |
 | `check_calls(sym, callees, callers)` | symbol plus direct call edges, each `{ name, file }` |
 | `check_flow(sym, markers)` | symbol plus the ordered lowercase flow markers (`loop`, `if_true`, …) |
+| `check_ident(sym)` | variable and parameter symbols only; used by `style.no_underscore_prefix` |
 | `check_dir(dir, files)` | directory and its files, each with `path`, `language`, `symbols` |
 
 A hook returns `false`/`()` to pass, a string for a default violation, or a map

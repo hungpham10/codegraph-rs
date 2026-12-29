@@ -89,6 +89,12 @@ params = { max = 10 }
 use = "style.naming"
 params = { rules = [{ kind = "method", pattern = "*Async", signature_contains = "async" }, { kind = "class", pattern = "*Service" }] }
 
+# Reject `_unused` / `let _guard` style declarations: use the value or drop it.
+# `allow` takes globs for intentional exceptions.
+[[rhai.rule]]
+use = "style.no_underscore_prefix"
+params = { allow = [] }
+
 # --- architecture ---
 [[rhai.rule]]
 use = "architecture.boundary"

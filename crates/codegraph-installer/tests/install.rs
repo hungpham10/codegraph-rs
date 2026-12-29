@@ -8,6 +8,7 @@ fn opts(root: &Utf8PathBuf) -> InstallOpts {
         ".claude",
         ".codex",
         ".cursor",
+        ".grok",
         ".hermes",
         ".gemini/antigravity-cli",
         ".config/opencode",

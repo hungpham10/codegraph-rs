@@ -1483,3 +1483,177 @@ fn read_of_an_unchanged_file_still_enriches_after_another_edit() {
     });
     assert!(run_hook(&root, &payload, "grok", false).trim().is_empty());
 }
+
+fn indexed_grep_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {\n    bar();\n}\n\nfn bar() {}\n",
+    )
+    .unwrap();
+    init_project(dir.path());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(
+        root.join(".codegraph").join("config.toml"),
+        "[hooks]\nenabled = true\nskip_trivial_shell = false\nmode = \"full\"\n",
+    )
+    .unwrap();
+    (dir, root)
+}
+
+#[test]
+fn antigravity_pretooluse_overwrites_commandline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "toolu_1",
+            "name": "run_command",
+            "args": { "CommandLine": "grep foo a.rs" }
+        },
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "antigravity", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    assert_eq!(v["decision"], "allow");
+    let cmd = v["overwrite"]["CommandLine"].as_str().expect("CommandLine");
+    assert!(cmd.contains("-n") && cmd.contains("-H"), "{cmd}");
+}
+
+#[test]
+fn codex_pretooluse_allows_with_updated_input() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "grep foo a.rs" },
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "codex", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("updated command");
+    assert!(cmd.contains("-n"), "{cmd}");
+}
+
+#[test]
+fn cursor_pretooluse_returns_permission_and_updated_input() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "preToolUse",
+        "tool_name": "Shell",
+        "tool_input": { "command": "grep foo a.rs" },
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "cursor", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    assert_eq!(v["hookSpecificOutput"]["permission"], "allow");
+    assert!(v["hookSpecificOutput"]["updated_input"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("-n"));
+}
+
+#[test]
+fn codex_posttooluse_uses_additional_context() {
+    let (_dir, root) = indexed_grep_fixture();
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "grep -nH foo a.rs" },
+        "tool_response": { "output": "a.rs:1:fn foo() {" },
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "codex", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let block = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext");
+    assert!(block.contains("-- codegraph enrichment --"), "{block}");
+    assert!(v["hookSpecificOutput"].get("updatedToolOutput").is_none());
+}
+
+#[test]
+fn antigravity_posttooluse_replaces_result() {
+    let (_dir, root) = indexed_grep_fixture();
+    let payload = json!({
+        "hookEventName": "PostToolUse",
+        "toolCall": {
+            "id": "toolu_2",
+            "name": "run_command",
+            "args": { "CommandLine": "grep -nH foo a.rs" }
+        },
+        "result": "a.rs:1:fn foo() {",
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "antigravity", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    let replaced = v["overwriteResult"].as_str().expect("overwriteResult");
+    assert!(replaced.starts_with("a.rs:1:fn foo() {"), "{replaced}");
+    assert!(
+        replaced.contains("-- codegraph enrichment --"),
+        "{replaced}"
+    );
+}
+
+#[test]
+fn auto_agent_uses_grok_shape_for_pascal_events() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "grep foo a.rs" },
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "auto", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    assert!(v["hookSpecificOutput"]["updatedInput"]["command"].is_string());
+    assert!(v.get("overwrite").is_none());
+}
+
+#[test]
+fn auto_agent_uses_cursor_shape_for_camel_events() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "preToolUse",
+        "tool_name": "Shell",
+        "tool_input": { "command": "grep foo a.rs" },
+        "cwd": root
+    });
+    let out = run_hook(&root, &payload, "auto", false);
+    let v: Value = serde_json::from_str(out.trim()).expect("hook JSON");
+    assert_eq!(v["hookSpecificOutput"]["permission"], "allow");
+    assert!(v["hookSpecificOutput"]["updated_input"]["command"].is_string());
+}
+
+#[test]
+fn duplicate_tool_call_is_claimed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".codegraph")).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_terminal_command",
+        "tool_input": { "command": "grep foo a.rs" },
+        "tool_call_id": "tu-dup",
+        "session_id": "s-dup",
+        "cwd": root
+    });
+    assert!(!run_hook(&root, &payload, "claude", false).trim().is_empty());
+    assert!(
+        run_hook(&root, &payload, "claude", false).trim().is_empty(),
+        "second delivery of the same tool call must be suppressed"
+    );
+}

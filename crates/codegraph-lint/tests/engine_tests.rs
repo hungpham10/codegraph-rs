@@ -131,6 +131,40 @@ async fn secshop_flags_declarative_and_custom_rules() {
     );
 }
 
+#[tokio::test]
+async fn no_underscore_prefix_flags_parameters_and_variables() {
+    let (root, idx) = index_for("undershop").await;
+    let mut p = policy::Policy::default();
+    p.rhai.rules.push(policy::RuleEntry {
+        use_script: "style.no_underscore_prefix".to_string(),
+        severity: Some(policy::Severity::Required),
+        ..Default::default()
+    });
+
+    let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
+    let flagged: Vec<&str> = report
+        .violations
+        .iter()
+        .filter(|v| v.rule == "style.no_underscore_prefix")
+        .map(|v| v.symbol.as_str())
+        .collect();
+
+    assert!(flagged.contains(&"_unused"), "flagged: {flagged:?}");
+    assert!(flagged.contains(&"_guard"), "flagged: {flagged:?}");
+    assert!(!flagged.contains(&"value"), "flagged: {flagged:?}");
+}
+
+#[tokio::test]
+async fn no_underscore_prefix_is_opt_in() {
+    let (root, idx) = index_for("undershop").await;
+    let p = policy::Policy::default();
+    let report = evaluate(&idx, &CheckScope::All, &p, &root).await.unwrap();
+    assert!(report
+        .violations
+        .iter()
+        .all(|v| v.rule != "style.no_underscore_prefix"));
+}
+
 #[test]
 fn pack_install_copies_files_and_is_idempotent_and_merges() {
     let dir = tempfile::tempdir().unwrap();

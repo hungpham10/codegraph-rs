@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use codegraph_hook::intel::Champion;
+use codegraph_hook::Dialect;
 
 #[cfg(feature = "fastembed")]
 use codegraph_graph::warm_model_cache;
@@ -60,8 +61,8 @@ enum Cmd {
         )]
         progress: bool,
         /// Also generate an AGENTS.md-style coding-workflow file for the given
-        /// agent (claude, codex, opencode, zcode, cursor, hermes, antigravity).
-        /// Skipped if the file already exists with other content.
+        /// agent (claude, grok, codex, opencode, zcode, cursor, hermes,
+        /// antigravity). Skipped if the file already exists with other content.
         #[arg(long)]
         agent: Option<String>,
         /// Skip installing Claude Code / Grok Build tool-enrichment hooks.
@@ -1540,25 +1541,72 @@ async fn cmd_init(
 
     if !no_hooks {
         let binary = current_exe_path().unwrap_or_else(|_| Utf8PathBuf::from("codegraph"));
+        let agents: Vec<&str> = match agent {
+            Some(a) => vec![a],
+            None => {
+                // Detect which agent configs exist (project or home) and install
+                // native hooks into each one, so the CodeGraph hook runs once
+                // per tool call per agent instead of duplicating via compat
+                // layers.
+                let mut detected = Vec::new();
+                let home = std::env::home_dir();
+                let claude_home = home
+                    .as_ref()
+                    .map(|h| h.join(".claude").is_dir())
+                    .unwrap_or(false);
+                let grok_home = home
+                    .as_ref()
+                    .map(|h| h.join(".grok").is_dir())
+                    .unwrap_or(false);
+                let cursor_home = home
+                    .as_ref()
+                    .map(|h| h.join(".cursor").is_dir())
+                    .unwrap_or(false);
+                let codex_home = home
+                    .as_ref()
+                    .map(|h| h.join(".codex").is_dir())
+                    .unwrap_or(false);
+                let antig_home = home
+                    .as_ref()
+                    .map(|h| h.join(".gemini").join("antigravity").is_dir())
+                    .unwrap_or(false);
+                if root.join(".claude").is_dir() || claude_home {
+                    detected.push("claude");
+                }
+                if root.join(".grok").is_dir() || grok_home {
+                    detected.push("grok");
+                }
+                if root.join(".cursor").is_dir() || cursor_home {
+                    detected.push("cursor");
+                }
+                if root.join(".codex").is_dir() || codex_home {
+                    detected.push("codex");
+                }
+                if root.join(".agents").is_dir() || antig_home {
+                    detected.push("antigravity");
+                }
+                if detected.is_empty() {
+                    detected.push("claude");
+                }
+                detected
+            }
+        };
         match codegraph_installer::hooks::install_with_home(
             root,
             &binary,
             std::env::home_dir().as_deref(),
-            agent,
+            Some(&agents),
         ) {
             Ok(paths) if !paths.is_empty() => {
                 for path in paths {
                     eprintln!("hook config → {path}");
                 }
                 eprintln!(
-                    "• hooks run `codegraph hook --agent {}`; trust the project in Claude Code / Grok to activate them",
-                    agent.unwrap_or("claude")
+                    "• hooks installed for: {}; trust the project in each agent before they run",
+                    agents.join(", ")
                 );
             }
-            Ok(_) if codegraph_installer::hooks::is_installed(root) => {
-                eprintln!("• hooks: already installed in .claude/settings.local.json");
-            }
-            Ok(_) => eprintln!("• hooks: no Claude Code config detected (skipped)"),
+            Ok(_) => eprintln!("• hooks: already installed (no changes)"),
             Err(e) => eprintln!("warning: hook installation failed: {e}"),
         }
     }
@@ -1853,6 +1901,7 @@ fn known_targets(global: bool) -> String {
 /// server cho agent đã chọn, trỏ `command` vào binary hiện tại.
 fn cmd_install(root: &Utf8Path, target: &str, global: bool, no_skills: bool) -> Result<()> {
     let binary_path = current_exe_path()?;
+    let binary_for_hooks = binary_path.clone();
     let opts = codegraph_installer::InstallOpts {
         project_root: if global {
             None
@@ -1913,6 +1962,36 @@ fn cmd_install(root: &Utf8Path, target: &str, global: bool, no_skills: bool) -> 
             }
         }
     }
+    // Install native hook configs for the selected agent(s).
+    let agents: Vec<&str> = if target.eq_ignore_ascii_case("all") {
+        vec!["claude", "grok", "cursor", "codex", "antigravity"]
+    } else {
+        vec![target]
+    };
+    let home = std::env::home_dir();
+    let hook_result = if global {
+        codegraph_installer::hooks::install_global(
+            root,
+            &binary_for_hooks,
+            home.as_deref(),
+            Some(&agents),
+        )
+    } else {
+        codegraph_installer::hooks::install_with_home(
+            root,
+            &binary_for_hooks,
+            home.as_deref(),
+            Some(&agents),
+        )
+    };
+    match hook_result {
+        Ok(paths) => {
+            for path in paths {
+                eprintln!("✓ hooks → {path}");
+            }
+        }
+        Err(e) => eprintln!("warning: hook installation failed: {e}"),
+    }
     Ok(())
 }
 
@@ -1920,6 +1999,7 @@ fn cmd_install(root: &Utf8Path, target: &str, global: bool, no_skills: bool) -> 
 /// codegraph khỏi agent đã chọn (kèm skills codegraph đã cài).
 fn cmd_uninstall(root: &Utf8Path, target: &str, global: bool) -> Result<()> {
     let binary_path = current_exe_path()?;
+    let binary_for_hooks = binary_path.clone();
     let opts = codegraph_installer::InstallOpts {
         project_root: if global {
             None
@@ -1965,7 +2045,19 @@ fn cmd_uninstall(root: &Utf8Path, target: &str, global: bool) -> Result<()> {
             }
         }
     }
-    match codegraph_installer::hooks::uninstall(root) {
+    // Remove hook entries for the target agent too.
+    let agents: Vec<&str> = if target.eq_ignore_ascii_case("all") {
+        vec!["claude", "grok", "cursor", "codex", "antigravity"]
+    } else {
+        vec![target]
+    };
+    match codegraph_installer::hooks::uninstall(
+        root,
+        &binary_for_hooks,
+        std::env::home_dir().as_deref(),
+        Some(&agents),
+        global,
+    ) {
         Ok(paths) => {
             for path in paths {
                 eprintln!("✓ hooks removed → {path}");
@@ -1974,6 +2066,100 @@ fn cmd_uninstall(root: &Utf8Path, target: &str, global: bool) -> Result<()> {
         Err(e) => eprintln!("warning: hook uninstall failed: {e}"),
     }
     Ok(())
+}
+
+/// Stable key for one hook event, or `None` when the harness gives us nothing
+/// to correlate (in that case duplicate suppression is skipped).
+fn hook_event_key(payload: &codegraph_hook::HookPayload) -> Option<String> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    payload.event.hash(&mut h);
+    if let Some(id) = &payload.tool_call_id {
+        payload.session_id.hash(&mut h);
+        id.hash(&mut h);
+        return Some(format!("{:016x}", h.finish()));
+    }
+    // Stop has no tool call id; a session can only stop once per turn.
+    if payload.event.eq_ignore_ascii_case("Stop") {
+        if let Some(sid) = &payload.session_id {
+            sid.hash(&mut h);
+            return Some(format!("{:016x}", h.finish()));
+        }
+    }
+    None
+}
+
+/// Return false when another hook process already claimed this event.
+///
+/// The lock lives under `.codegraph/hooks/inflight/`; stale locks are pruned so
+/// a crash cannot mute the hook forever.
+fn claim_hook_event(root: &Utf8Path, payload: &codegraph_hook::HookPayload) -> bool {
+    use std::fs::OpenOptions;
+    use std::time::Duration;
+    let Some(key) = hook_event_key(payload) else {
+        return true;
+    };
+    let dir = root.join(".codegraph").join("hooks").join("inflight");
+    if std::fs::create_dir_all(dir.as_std_path()).is_err() {
+        return true;
+    }
+    let now = SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(dir.as_std_path()) {
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|age| age > Duration::from_secs(10))
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let path = dir.join(format!("{key}.lock"));
+    let window = Duration::from_secs(10);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path.as_std_path())
+    {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let fresh = std::fs::metadata(path.as_std_path())
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|age| age < window)
+                .unwrap_or(false);
+            if !fresh {
+                let _ = std::fs::remove_file(path.as_std_path());
+            }
+            !fresh
+        }
+        Err(_) => true,
+    }
+}
+
+fn hook_dialect(agent: &str, payload: &codegraph_hook::HookPayload) -> Dialect {
+    if agent.eq_ignore_ascii_case("auto") {
+        // Cursor/Agents Window use camelCase event values; Claude/Grok/Codex use
+        // PascalCase. The shared config commands run with `--agent auto`, so the
+        // dialect follows the invoking harness regardless of which file fired.
+        let camel = payload
+            .event
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase());
+        return if camel {
+            Dialect::Cursor
+        } else {
+            Dialect::Grok
+        };
+    }
+    Dialect::parse(agent).unwrap_or(Dialect::Claude)
 }
 
 /// `codegraph hook`: read one agent hook payload from stdin and emit a
@@ -2006,6 +2192,12 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
         return Ok(());
     }
 
+    // Multiple hook sources (native config + compatibility layers) can deliver
+    // the same event twice. The first claim wins; later copies exit silently.
+    if !claim_hook_event(&root, &payload) {
+        return Ok(());
+    }
+
     if payload.event.eq_ignore_ascii_case("PreToolUse") {
         match codegraph_hook::decide_pretooluse(&root, &payload) {
             Ok(codegraph_hook::Action::Normalize(n)) => {
@@ -2025,12 +2217,18 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
                         eprintln!("{line}");
                     }
                 }
-                let out = json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "updatedInput": input,
-                    }
-                });
+                // Render the rewrite under the agent's native hook envelope.
+                let agent = hook_dialect(agent, &payload);
+                let out = agent
+                    .render_pre(&payload.tool_name, &input)
+                    .unwrap_or_else(|| {
+                        json!({
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "updatedInput": input,
+                            }
+                        })
+                    });
                 println!("{out}");
             }
             Ok(_) => {}
@@ -2044,7 +2242,7 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     }
 
     if payload.event.eq_ignore_ascii_case("Stop") {
-        return cmd_hook_stop(&root, &payload, explain).await;
+        return cmd_hook_stop(&root, &payload, agent, explain).await;
     }
 
     if !payload.event.eq_ignore_ascii_case("PostToolUse") {
@@ -2180,63 +2378,12 @@ async fn cmd_hook(root: &Utf8Path, agent: &str, explain: bool) -> Result<()> {
     match outcome {
         codegraph_hook::Outcome::Pass => Ok(()),
         codegraph_hook::Outcome::Enrich { block } => {
-            if explain {
-                eprintln!("codegraph hook: enrich block ({} bytes)", block.len());
-            }
-            if block.is_empty() {
+            // Render the enrichment under the agent's native hook envelope.
+            let agent = hook_dialect(agent, &payload);
+            let Some(out) = agent.render_post(&payload.tool_name, &block, &result) else {
                 return Ok(());
-            }
-            // Oversized results arrive as a plain string and cannot be echoed back;
-            // fall back to additionalContext in that case.
-            let truncated = result
-                .as_object()
-                .map(|m| {
-                    m.get("toolResultTruncated")
-                        .or_else(|| m.get("tool_response_truncated"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
-
-            // On Grok, a `read_file`/`Read` result is an object whose schema Grok
-            // validates against. Appending the enrichment block to any of its fields
-            // breaks that schema, so Grok drops `updatedToolOutput` and the enrichment
-            // never reaches the model. Send the block as `additionalContext` instead,
-            // which Grok accepts regardless of tool shape.
-            let grok_read = agent.eq_ignore_ascii_case("grok")
-                && (tool_name_is(&payload, "read_file") || tool_name_is(&payload, "Read"));
-
-            if !truncated && grok_read {
-                let out = json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PostToolUse",
-                        "additionalContext": block,
-                    }
-                });
-                println!("{out}");
-                return Ok(());
-            }
-
-            // Prefer appending to the model-facing text in the result itself; fall
-            // back to additionalContext when the shape is unknown or truncated.
-            let mut updated = result.clone();
-            if !truncated && append_text(&mut updated, &block) {
-                let out = json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PostToolUse",
-                        "updatedToolOutput": updated,
-                    }
-                });
-                println!("{out}");
-            } else {
-                let out = json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PostToolUse",
-                        "additionalContext": block,
-                    }
-                });
-                println!("{out}");
-            }
+            };
+            println!("{out}");
             Ok(())
         }
         codegraph_hook::Outcome::Hijack { text, orig_bytes } => {
@@ -2364,12 +2511,6 @@ fn missing_search_binary(output: &str) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// True when `payload` names the given tool (Grok camelCase and Claude
-/// snake_case spellings both accepted).
-fn tool_name_is(payload: &codegraph_hook::HookPayload, name: &str) -> bool {
-    payload.tool_name.eq_ignore_ascii_case(name)
 }
 
 /// Best-effort check that an event timestamp is inside the window.
@@ -2862,42 +3003,6 @@ fn collect_text(value: &Value) -> String {
     }
 }
 
-/// Append `block` to the first text field found. Returns false when no text
-/// field exists.
-fn append_text(value: &mut Value, block: &str) -> bool {
-    match value {
-        Value::String(s) => {
-            s.push_str(block);
-            true
-        }
-        Value::Array(items) => items.iter_mut().any(|v| append_text(v, block)),
-        Value::Object(map) => {
-            const KEYS: &[&str] = &[
-                "output_for_prompt",
-                "stdout",
-                "output",
-                "content",
-                "text",
-                "result",
-            ];
-            for key in KEYS {
-                if let Some(v) = map.get_mut(*key) {
-                    if append_text(v, block) {
-                        return true;
-                    }
-                }
-            }
-            for v in map.values_mut() {
-                if append_text(v, block) {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 /// True when any of `paths` is modified (tracked diff vs HEAD) or untracked.
 /// Used by the Stop gate to detect agent edits to the lint policy/config.
 fn git_changed(root: &Utf8Path, paths: &[&str]) -> bool {
@@ -2928,6 +3033,7 @@ fn git_changed(root: &Utf8Path, paths: &[&str]) -> bool {
 async fn cmd_hook_stop(
     root: &Utf8Path,
     payload: &codegraph_hook::HookPayload,
+    agent: &str,
     explain: bool,
 ) -> Result<()> {
     // Already blocking once this turn — don't repeat forever.
@@ -2979,13 +3085,14 @@ async fn cmd_hook_stop(
         if explain {
             eprintln!("codegraph hook: lint policy/config changed — block for review");
         }
-        println!(
-            "{}",
-            json!({
-                "decision": "block",
-                "reason": "CodeGraph lint policy/config changed this turn — ask the user to review before finishing.",
-            })
+        let agent = hook_dialect(agent, payload);
+        let decision = agent.render_stop(
+            "CodeGraph lint policy/config changed this turn — ask the user to review before finishing.",
+            true,
         );
+        if let Some(d) = decision {
+            println!("{}", serde_json::to_string(&d)?);
+        }
         return Ok(());
     }
 
@@ -3053,11 +3160,11 @@ async fn cmd_hook_stop(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let decision = json!({
-        "decision": "block",
-        "reason": format!("CodeGraph lint (required+):\n{msg}"),
-    });
-    println!("{}", serde_json::to_string(&decision)?);
+    let agent = hook_dialect(agent, payload);
+    let decision = agent.render_stop(&format!("CodeGraph lint (required+):\n{msg}"), true);
+    if let Some(d) = decision {
+        println!("{}", serde_json::to_string(&d)?);
+    }
     Ok(())
 }
 
