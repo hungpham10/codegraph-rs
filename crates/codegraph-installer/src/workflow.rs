@@ -48,6 +48,7 @@ pub const KNOWN_AGENTS: &[&str] = &[
     "cursor",
     "hermes",
     "antigravity",
+    "grok",
 ];
 
 /// Frontmatter riêng cho từng agent (`.mdc` của Cursor, Antigravity cần
@@ -67,7 +68,7 @@ fn frontmatter(target: &str) -> Option<&'static str> {
 pub fn project_md_path(target: &str, root: &Utf8PathBuf) -> Option<Utf8PathBuf> {
     let p = match target {
         "claude" => root.join("CLAUDE.md"),
-        "codex" | "opencode" | "zcode" => root.join("AGENTS.md"),
+        "codex" | "opencode" | "zcode" | "grok" => root.join("AGENTS.md"),
         "cursor" => root.join(".cursor").join("rules").join("codegraph.mdc"),
         "hermes" => root.join(".hermes").join("AGENTS.md"),
         "antigravity" => root.join(".agents").join("AGENTS.md"),
@@ -133,6 +134,10 @@ mod tests {
         );
         assert_eq!(
             project_md_path("zcode", &root).unwrap(),
+            root.join("AGENTS.md")
+        );
+        assert_eq!(
+            project_md_path("grok", &root).unwrap(),
             root.join("AGENTS.md")
         );
         assert_eq!(

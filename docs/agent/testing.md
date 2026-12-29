@@ -22,6 +22,7 @@ cargo test -p codegraph-sboxes
 cargo test -p codegraph-bench
 cargo test -p codegraph-installer
 cargo test -p codegraph-hook
+cargo test -p codegraph-lint
 cargo test -p codegraph --test hook                 # CLI hook integration
 cargo test -p codegraph-extract --features lang-python   # một ngôn ngữ
 ```

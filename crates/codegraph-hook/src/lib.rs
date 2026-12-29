@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod decide;
+pub mod dialect;
 pub mod enrich;
 pub mod envelope;
 pub mod features;
@@ -27,6 +28,7 @@ pub mod telemetry;
 
 pub use config::{load, HooksConfig, ToolModuleRaw};
 pub use decide::{decide_posttooluse, decide_pretooluse, Action};
+pub use dialect::Dialect;
 pub use enrich::{hijack_block, Outcome};
 pub use envelope::HookPayload;
 pub use features::Features;

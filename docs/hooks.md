@@ -19,17 +19,35 @@ grep/rg output ──► codegraph hook (PostToolUse)
 codegraph init
 ```
 
-`init` indexes the project, writes `.codegraph/index.stamp`, and installs hooks
-for detected Claude Code / Grok Build projects:
+`init` indexes the project, writes `.codegraph/index.stamp`, and installs native
+hook configs for every detected agent (project or home config directory):
 
-- `.claude/settings.local.json` — `PreToolUse`/`PostToolUse` entries that run
-  `codegraph hook --agent claude` directly (Grok Build reads these through its
-  Claude compat layer, so hooks run once instead of twice)
-- Use `codegraph init --agent grok` to run hooks under the Grok dialect
+| Agent | File | Events | Hook output |
+|---|---|---|---|
+| Claude Code | `.claude/settings.local.json` | PascalCase | `updatedInput`, `updatedToolOutput` / `additionalContext` |
+| Grok Build TUI | `.grok/hooks/codegraph.json` | PascalCase | same as Claude (Read uses `additionalContext`) |
+| Grok Agents Window / Cursor | `.cursor/hooks.json` | camelCase | `permission`/`updated_input`, `additional_context`, `followup_message` |
+| Codex CLI | `.codex/hooks.json` | PascalCase | `permissionDecision: "allow"`, `additionalContext` |
+| Antigravity | `.agents/hooks.json` (named `codegraph` entry) | PascalCase | `overwrite.CommandLine`, `overwriteResult`, `decision: "continue"` |
 
-No wrapper file or `.codegraph/hooks/` folder is generated. Pass `--no-hooks`
-to skip hook installation. Agent folders must be trusted (`/hooks-trust` or
-`--trust`) before the harness runs project hooks.
+`codegraph install --target <agent>` writes the same hook config alongside the
+MCP registration; `--global` targets the user's home (`~/.claude/settings.json`,
+`~/.grok/hooks/codegraph.json`, `~/.cursor/hooks.json`, `~/.codex/hooks.json`,
+`~/.gemini/config/hooks.json`). `codegraph uninstall` removes only CodeGraph's
+entries.
+
+Because Grok also reads Claude's settings and `.cursor/hooks.json`, one event can
+arrive from several sources. Shared configs (Claude, Grok, Cursor) invoke
+`codegraph hook --agent auto`, which picks the response dialect from the
+payload's event casing: PascalCase → Claude/Grok envelope, camelCase →
+Cursor/Agents Window envelope. `codegraph hook` also deduplicates by
+`session_id + tool_call_id + event` (Stop: session) under
+`.codegraph/hooks/inflight/`, so a second delivery exits silently.
+
+No wrapper file or `.codegraph/hooks/codegraph-route.sh` is generated. Pass
+`--no-hooks` to skip hook installation. Agent folders must be trusted
+(`/hooks-trust` or `--trust` for Grok; `/hooks` for Codex) before the harness
+runs project hooks.
 
 ## What gets enriched
 

@@ -64,6 +64,7 @@ pub trait AgentTarget: Send + Sync {
 pub fn registry() -> Vec<Arc<dyn AgentTarget>> {
     vec![
         Arc::new(targets::claude::ClaudeTarget),
+        Arc::new(targets::grok::GrokTarget),
         Arc::new(targets::cursor::CursorTarget),
         Arc::new(targets::codex::CodexTarget),
         Arc::new(targets::opencode::OpencodeTarget),

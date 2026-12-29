@@ -56,6 +56,7 @@ pub const RULE_MAX_PARAMS: &str = "style.function.max_parameters";
 pub const RULE_MAX_NESTING: &str = "style.function.max_nesting";
 pub const RULE_MAX_COMPLEXITY: &str = "style.function.max_complexity";
 pub const RULE_NAMING: &str = "style.naming";
+pub const RULE_NO_UNDERSCORE_PREFIX: &str = "style.no_underscore_prefix";
 pub const RULE_BOUNDARY: &str = "architecture.boundary";
 pub const RULE_MISSING_TEST: &str = "testing.missing_test";
 pub const RULE_MISSING_SPEC: &str = "proof.missing_spec";

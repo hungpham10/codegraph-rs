@@ -64,6 +64,8 @@ pub struct HookPayload {
     /// `turnId` / `turn_id` when the harness provides it — sequence of this turn
     /// inside the session.
     pub turn_id: Option<String>,
+    /// `loop_count` (Cursor stop / follow-up) when provided.
+    pub loop_count: Option<u64>,
 }
 
 impl HookPayload {
@@ -85,6 +87,7 @@ impl HookPayload {
             tool_call_id: None,
             prompt_id: None,
             turn_id: None,
+            loop_count: None,
         }
     }
 
@@ -107,12 +110,59 @@ impl HookPayload {
     }
 
     /// Build from a parsed JSON value, tolerating either camelCase (Grok) or
-    /// snake_case (Claude Code) key spellings.
+    /// snake_case (Claude Code) key spellings. Also normalizes Antigravity
+    /// (`toolCall`/`result`/`workspacePaths`), Cursor (`tool_input`/`tool_output`),
+    /// and Codex (`tool_response`) envelopes into the shared shape.
     pub fn from_value(raw: Value) -> Self {
         let obj = match raw.as_object() {
             Some(o) => o,
             None => return Self::empty(),
         };
+
+        // Antigravity sends `toolCall.name` / `toolCall.args` and a string
+        // `result`; Cursor uses `tool_input`/`tool_output`; Codex uses
+        // `tool_response`. Normalize onto the shared keys first.
+        let normalized = if obj.get("tool_name").is_none()
+            && obj.get("toolName").is_none()
+            && obj.get("toolCall").and_then(Value::as_object).is_some()
+        {
+            let mut m = obj.clone();
+            if let Some(tc) = obj.get("toolCall").and_then(Value::as_object) {
+                if let Some(name) = tc.get("name").and_then(Value::as_str) {
+                    m.insert("tool_name".into(), Value::String(name.to_string()));
+                }
+                if let Some(args) = tc.get("args") {
+                    m.insert("tool_input".into(), args.clone());
+                }
+                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    m.insert("tool_call_id".into(), Value::String(id.to_string()));
+                }
+            }
+            if obj.get("tool_input").is_none() {
+                if let Some(args) = obj
+                    .get("toolCall")
+                    .and_then(Value::as_object)
+                    .and_then(|t| t.get("args"))
+                {
+                    m.insert("tool_input".into(), args.clone());
+                }
+            }
+            m
+        } else {
+            obj.clone()
+        };
+        let obj = &normalized;
+
+        // Antigravity `result`/`tool_output`/`tool_response` → `tool_result`;
+        // wrap a string result into a value.
+        let tool_result = obj
+            .get("tool_result")
+            .or_else(|| obj.get("toolResult"))
+            .or_else(|| obj.get("tool_response"))
+            .or_else(|| obj.get("toolResponse"))
+            .or_else(|| obj.get("result"))
+            .or_else(|| obj.get("tool_output"))
+            .cloned();
 
         let event = obj
             .get("hook_event_name")
@@ -129,7 +179,10 @@ impl HookPayload {
             .to_string();
 
         let surface = if tool_name == "run_terminal_command"
+            || tool_name == "run_command"
             || tool_name == "Bash"
+            || tool_name == "Shell"
+            || tool_name == "shell"
             || tool_name.starts_with("bash")
             || tool_name.starts_with("sh")
             || tool_name.starts_with("zsh")
@@ -145,13 +198,6 @@ impl HookPayload {
             .cloned()
             .unwrap_or(Value::Null);
 
-        let tool_result = obj
-            .get("tool_result")
-            .or_else(|| obj.get("toolResult"))
-            .or_else(|| obj.get("tool_response"))
-            .or_else(|| obj.get("toolResponse"))
-            .cloned();
-
         let cwd = obj
             .get("cwd")
             .and_then(Value::as_str)
@@ -159,18 +205,30 @@ impl HookPayload {
 
         let workspace_root = obj
             .get("workspace_root")
-            .or_else(|| obj.get("workspaceRoot"))
             .and_then(Value::as_str)
+            .or_else(|| obj.get("workspaceRoot").and_then(Value::as_str))
+            .or_else(|| {
+                obj.get("workspacePaths")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first().and_then(|v| v.as_str()))
+            })
             .map(Utf8PathBuf::from);
 
         let command = tool_input
             .get("command")
             .and_then(Value::as_str)
-            .map(|s| s.to_string());
+            .map(|s| s.to_string())
+            .or_else(|| {
+                tool_input
+                    .get("CommandLine")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+            });
 
         let stop_hook_active = obj
             .get("stop_hook_active")
             .or_else(|| obj.get("stopHookActive"))
+            .or_else(|| obj.get("continuationActive"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
@@ -184,6 +242,7 @@ impl HookPayload {
         let session_id = obj
             .get("session_id")
             .or_else(|| obj.get("sessionId"))
+            .or_else(|| obj.get("conversationId"))
             .and_then(Value::as_str)
             .map(str::to_string);
 
@@ -217,6 +276,11 @@ impl HookPayload {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let loop_count = obj
+            .get("loop_count")
+            .or_else(|| obj.get("loopCount"))
+            .and_then(Value::as_u64);
+
         Self {
             event,
             surface,
@@ -233,6 +297,7 @@ impl HookPayload {
             tool_call_id,
             prompt_id,
             turn_id,
+            loop_count,
         }
     }
 
@@ -312,6 +377,10 @@ impl Serialize for HookPayload {
             map.serialize_key("turn_id")?;
             map.serialize_value(t)?;
         }
+        if let Some(n) = self.loop_count {
+            map.serialize_key("loop_count")?;
+            map.serialize_value(&n)?;
+        }
         map.end()
     }
 }
@@ -362,6 +431,9 @@ impl From<HookPayload> for Value {
         }
         if let Some(t) = p.turn_id.as_deref() {
             m.insert("turn_id".into(), Value::String(t.to_string()));
+        }
+        if let Some(n) = p.loop_count {
+            m.insert("loop_count".into(), Value::Number(n.into()));
         }
         Value::Object(m)
     }
@@ -432,5 +504,66 @@ mod tests {
     fn malformed_input_is_empty() {
         let p = HookPayload::from_value(serde_json::json!({"not": "a hook"}));
         assert!(p.is_empty());
+    }
+
+    #[test]
+    fn reads_antigravity_payload() {
+        let raw = serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": { "CommandLine": "grep -n foo src/a.rs" }
+            },
+            "result": "src/a.rs:3:foo",
+            "cwd": "/repo",
+            "workspacePaths": ["/repo"],
+            "conversationId": "conv-1"
+        });
+        let p = HookPayload::from_value(raw);
+        assert_eq!(p.event, "PostToolUse");
+        assert_eq!(p.surface, Surface::Shell);
+        assert_eq!(p.tool_name, "run_command");
+        assert_eq!(p.command.as_deref(), Some("grep -n foo src/a.rs"));
+        assert_eq!(p.root().map(|r| r.as_str()), Some("/repo"));
+        assert_eq!(p.tool_call_id.as_deref(), Some("toolu_01"));
+        assert_eq!(p.session_id.as_deref(), Some("conv-1"));
+        assert_eq!(
+            p.tool_result.as_ref().and_then(Value::as_str),
+            Some("src/a.rs:3:foo")
+        );
+    }
+
+    #[test]
+    fn reads_cursor_payload() {
+        let raw = serde_json::json!({
+            "hook_event_name": "postToolUse",
+            "tool_name": "Shell",
+            "tool_input": { "command": "grep -n foo src/a.rs" },
+            "tool_output": "src/a.rs:3:foo",
+            "cwd": "/repo"
+        });
+        let p = HookPayload::from_value(raw);
+        assert_eq!(p.event, "postToolUse");
+        assert_eq!(p.surface, Surface::Shell);
+        assert_eq!(p.command.as_deref(), Some("grep -n foo src/a.rs"));
+        assert_eq!(
+            p.tool_result.as_ref().and_then(Value::as_str),
+            Some("src/a.rs:3:foo")
+        );
+    }
+
+    #[test]
+    fn reads_codex_payload() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "grep -n foo src/a.rs" },
+            "tool_response": { "output": "src/a.rs:3:foo" }
+        });
+        let p = HookPayload::from_value(raw);
+        assert_eq!(p.surface, Surface::Shell);
+        assert_eq!(p.tool_name, "Bash");
+        assert!(p.tool_result.is_some());
     }
 }

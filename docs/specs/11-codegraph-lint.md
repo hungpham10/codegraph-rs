@@ -44,10 +44,12 @@ dropped (no `.codegraph` index required, no staleness).
 | `style.function.max_parameters` | Parameter count parsed from the signature (depth-aware commas, `self` excluded) | warning |
 | `style.function.max_nesting` | Nesting depth heuristic from chain markers | warning |
 | `style.naming` | Name matches a glob per `SymbolKind`, optionally gated on `signature_contains` (e.g. async methods → `*Async`) | warning |
+| `style.no_underscore_prefix` | Variable/parameter names starting with `_` (opt-in via `[[rhai.rule]]`; `allow` globs exempt names) | warning |
 | `architecture.boundary` | Resolved call-graph edges across denied layer boundaries (layers = path globs) | blocking |
 | `testing.missing_test` | Business logic (layer or min-size selectors) with no reference from `test_paths` files — via the call-name index | required |
 
-Rules are per symbol (`check`, `check_calls`, `check_flow`) or per directory
+Rules are per symbol (`check`, `check_calls`, `check_flow`), per identifier
+(`check_ident` for variables and parameters), or per directory
 (`check_dir(dir, files)`), which sees every file in the directory with its
 symbols. Builtin rules are language-agnostic; stack-specific layout rules are
 project-local scripts under `.codegraph/rules/` (the `goshop` fixture is a

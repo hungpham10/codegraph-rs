@@ -7,8 +7,9 @@
 //! entry's `params` are injected as the script's `params` map (template
 //! pattern).
 //!
-//! A script may define up to four hooks:
+//! A script may define up to five hooks:
 //! - `check(sym)` — for any symbol (function, method, class, variable, ...).
+//! - `check_ident(sym)` — variables and parameters only (identifier policy).
 //! - `check_calls(sym, callees, callers)` — functions/methods only; `callees`
 //!   and `callers` are arrays of `{ name, file }` maps.
 //! - `check_flow(sym, markers)` — functions/methods only; `markers` is the
@@ -35,6 +36,7 @@ const CHECK: &str = "check";
 const CHECK_CALLS: &str = "check_calls";
 const CHECK_FLOW: &str = "check_flow";
 const CHECK_DIR: &str = "check_dir";
+const CHECK_IDENT: &str = "check_ident";
 const DESCRIBE: &str = "describe";
 
 /// Symbol kinds handed to `check` (code-like decls; parameters, modules, files
@@ -60,6 +62,8 @@ struct HookSet {
     check_calls: bool,
     check_flow: bool,
     check_dir: bool,
+    /// Runs for variable and parameter symbols only.
+    check_ident: bool,
     describe: bool,
 }
 
@@ -286,6 +290,7 @@ fn compile_rule(engine: &Engine, _id: &str, src: &str) -> anyhow::Result<RhaiRul
             CHECK_CALLS => hooks.check_calls = true,
             CHECK_FLOW => hooks.check_flow = true,
             CHECK_DIR => hooks.check_dir = true,
+            CHECK_IDENT => hooks.check_ident = true,
             DESCRIBE => hooks.describe = true,
             _ => {}
         }
@@ -718,6 +723,7 @@ pub async fn run(
     let needs_calls = insts.iter().any(|i| i.hooks.check_calls);
     let needs_flow = insts.iter().any(|i| i.hooks.check_flow);
     let needs_dir = insts.iter().any(|i| i.hooks.check_dir);
+    let needs_ident = insts.iter().any(|i| i.hooks.check_ident);
 
     let mut violations: Vec<Violation> = Vec::new();
 
@@ -801,6 +807,27 @@ pub async fn run(
                     if let Some(d) = lib.invoke(inst, CHECK_FLOW, &s.name, args) {
                         emit(&mut violations, inst, &s, root, policy, &d);
                     }
+                }
+            }
+        }
+    }
+
+    if needs_ident {
+        // Variable and parameter symbols carry their own source location, so a
+        // rule can judge identifiers without re-parsing the file.
+        for s in collect_symbols(
+            index,
+            &[SymbolKind::Variable, SymbolKind::Parameter],
+            scope,
+            root,
+        ) {
+            let sym = symbol_map(&s, root);
+            for inst in &insts {
+                if !inst.hooks.check_ident || !in_scope(inst, &s, root) {
+                    continue;
+                }
+                if let Some(d) = lib.invoke(inst, CHECK_IDENT, &s.name, (sym.clone(),)) {
+                    emit(&mut violations, inst, &s, root, policy, &d);
                 }
             }
         }
@@ -1048,6 +1075,10 @@ pub fn builtin_scripts() -> &'static [(&'static str, &'static str)] {
             include_str!("../rules_builtin/style.naming.rhai"),
         ),
         (
+            crate::policy::RULE_NO_UNDERSCORE_PREFIX,
+            include_str!("../rules_builtin/style.no_underscore_prefix.rhai"),
+        ),
+        (
             crate::policy::RULE_BOUNDARY,
             include_str!("../rules_builtin/architecture.boundary.rhai"),
         ),
@@ -1106,6 +1137,7 @@ mod tests {
     use super::*;
     use crate::policy::{
         RULE_DENY_CALL, RULE_DENY_SYMBOL, RULE_MAX_LINES, RULE_MAX_PARAMS, RULE_NO_PUBLIC_MODULE,
+        RULE_NO_UNDERSCORE_PREFIX,
     };
     use codegraph_core::ScopeLevel;
 
@@ -1275,6 +1307,76 @@ mod tests {
         let d = lib.invoke(&inst, CHECK_CALLS, &s.name, args).unwrap();
         let msg = interpret_result(&d, &s.name, RULE_DENY_CALL).message;
         assert!(msg.contains("eval"), "msg was: {msg}");
+    }
+
+    #[test]
+    fn no_underscore_prefix_flags_param_and_variable() {
+        let inst = test_instance(RULE_NO_UNDERSCORE_PREFIX, Map::new());
+        let lib = RhaiRuleLib::load(Path::new("."), &[]).unwrap();
+
+        let param = fake_sym("_unused", SymbolKind::Parameter, 3, 3, "_unused: i32");
+        let d = lib
+            .invoke(
+                &inst,
+                CHECK_IDENT,
+                &param.name,
+                (symbol_map(&param, Path::new(".")),),
+            )
+            .expect("underscore param is flagged");
+        let msg = interpret_result(&d, &param.name, RULE_NO_UNDERSCORE_PREFIX).message;
+        assert!(msg.contains("_unused"), "msg was: {msg}");
+
+        let var = fake_sym("_guard", SymbolKind::Variable, 5, 5, "let _guard = g;");
+        assert!(
+            lib.invoke(
+                &inst,
+                CHECK_IDENT,
+                &var.name,
+                (symbol_map(&var, Path::new(".")),)
+            )
+            .is_some(),
+            "underscore variable is flagged"
+        );
+    }
+
+    #[test]
+    fn no_underscore_prefix_allows_plain_wildcard_and_allow_list() {
+        let lib = RhaiRuleLib::load(Path::new("."), &[]).unwrap();
+
+        let plain = test_instance(RULE_NO_UNDERSCORE_PREFIX, Map::new());
+        let name = fake_sym("value", SymbolKind::Variable, 1, 1, "let value = 1;");
+        assert!(lib
+            .invoke(
+                &plain,
+                CHECK_IDENT,
+                &name.name,
+                (symbol_map(&name, Path::new(".")),)
+            )
+            .is_none());
+        let wildcard = fake_sym("_", SymbolKind::Variable, 1, 1, "let _ = f();");
+        assert!(lib
+            .invoke(
+                &plain,
+                CHECK_IDENT,
+                &wildcard.name,
+                (symbol_map(&wildcard, Path::new(".")),)
+            )
+            .is_none());
+
+        let mut params = Map::new();
+        params.insert("allow".into(), Dynamic::from(arr(&["_guard"])));
+        let allowed = test_instance(RULE_NO_UNDERSCORE_PREFIX, params);
+        let guard = fake_sym("_guard", SymbolKind::Variable, 2, 2, "let _guard = g;");
+        assert!(
+            lib.invoke(
+                &allowed,
+                CHECK_IDENT,
+                &guard.name,
+                (symbol_map(&guard, Path::new(".")),)
+            )
+            .is_none(),
+            "allow glob exempts `_guard`"
+        );
     }
 
     #[test]
